@@ -1,0 +1,118 @@
+{
+  "schema": 1,
+  "reviewed_commit": "ab4bb6be2415b02184d7fb3f409cc3a0b3bd60c6",
+  "reviewed_run": 46178007998,
+  "reviewed_job": 141080990721,
+  "lock_sha256": "60862ef1ad2cfab8812323835ad07f16294ccd4b09b6a2b32b7ea5dc5cccc567",
+  "toolchain_commit": "0ef1bc386059596dada8fb65b50425aab2ea637a",
+  "candidate_packages": 174,
+  "compiled_third_party_candidates": 162,
+  "inventory_only_candidates": 12,
+  "notice_payloads": 350,
+  "source_summary": {
+    "ab_glyph@0.2.32": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 62662,
+      "notice_blocks": 0,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 62662,
+      "source_files": 13
+    },
+    "ab_glyph_rasterizer@0.1.10": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 17950,
+      "notice_blocks": 1,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 17950,
+      "source_files": 5
+    },
+    "dpi@0.1.2": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 43205,
+      "notice_blocks": 1,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 43205,
+      "source_files": 2
+    },
+    "fallible-iterator@0.3.0": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 85816,
+      "notice_blocks": 0,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 78426,
+      "source_files": 2
+    },
+    "gl_generator@0.14.0": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 116298,
+      "notice_blocks": 2,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 116298,
+      "source_files": 13
+    },
+    "glutin@0.32.3": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 328819,
+      "notice_blocks": 0,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 328819,
+      "source_files": 34
+    },
+    "glutin_egl_sys@0.7.1": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 11572,
+      "notice_blocks": 0,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 11572,
+      "source_files": 3
+    },
+    "glutin_wgl_sys@0.6.1": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 1981,
+      "notice_blocks": 0,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 1981,
+      "source_files": 2
+    },
+    "khronos_api@3.1.0": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 77339,
+      "notice_blocks": 2,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 77339,
+      "source_files": 4
+    },
+    "owned_ttf_parser@0.25.1": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 11808,
+      "notice_blocks": 0,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 11808,
+      "source_files": 4
+    },
+    "vcpkg@0.2.15": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 73442,
+      "notice_blocks": 0,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 65536,
+      "source_files": 1
+    },
+    "winit@0.30.13": {
+      "additional_full_scan_blocks": 0,
+      "full_source_bytes_scanned": 2151981,
+      "notice_blocks": 4,
+      "possibly_truncated_headers": 0,
+      "prefix_bytes_scanned": 2071836,
+      "source_files": 174
+    }
+  },
+  "technical_disposition": "bounded_review_complete_for_pinned_windows_candidate",
+  "distribution_approved": false,
+  "limitations": [
+    "Conservative candidate inventory rather than exact linked-binary SBOM.",
+    "Source collector is not a complete language lexer.",
+    "Technical review does not grant rights or constitute legal advice.",
+    "No publication without separate owner authorization and legacy disposition."
+  ]
+}

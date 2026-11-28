@@ -16,7 +16,8 @@ PAYLOAD = {"disc-archive.exe", "disc-archive-studio.exe", "README.md",
            "THIRD_PARTY_LICENSES.zip"}
 BINARIES = {"disc-archive.exe", "disc-archive-studio.exe"}
 MAX_ZIP = 128*1024*1024
-REQUIRED_BLOCKERS = {"final_redistribution_review", "legacy_release_disposition", "owner_release_authorization"}
+REQUIRED_BLOCKERS = {"legacy_release_disposition", "owner_release_authorization"}
+REDISTRIBUTION_BLOCKER = "final_redistribution_review"
 BINARY_BLOCKER = "binary_pattern_disposition"
 
 
@@ -128,6 +129,41 @@ def binary_disposition(candidate, exposure, instructions):
         return False
 
 
+def redistribution_disposition(bundle, runtime, baseline):
+    """Bind bounded technical disposition to the independently validated notice ZIP."""
+    try:
+        if (baseline.get("schema") != 1
+                or baseline.get("technical_disposition") != "bounded_review_complete_for_pinned_windows_candidate"
+                or baseline.get("distribution_approved") is not False
+                or baseline.get("lock_sha256") != runtime["lock_sha256"]
+                or baseline.get("toolchain_commit") != "0ef1bc386059596dada8fb65b50425aab2ea637a"):
+            return False
+        notices = read_zip(bundle, MAX_ZIP)
+        if len(notices)-1 != baseline["notice_payloads"] or baseline["notice_payloads"] != 350:
+            return False
+        index = json.loads(notices["attribution/windows-redistribution-index.json"])
+        source = json.loads(notices["attribution/apache-source-notices.json"])
+        if index["lock_sha256"] != runtime["lock_sha256"] or source["lock_sha256"] != runtime["lock_sha256"]:
+            return False
+        rows = index["packages"]
+        if len(rows) != baseline["candidate_packages"] or len({r["package"] for r in rows}) != len(rows):
+            return False
+        if sum(r["build_scope"] == "compiled_candidate" for r in rows) != baseline["compiled_third_party_candidates"]:
+            return False
+        if sum(r["build_scope"] == "inventory_only" for r in rows) != baseline["inventory_only_candidates"]:
+            return False
+        observed = {key:{"source_files":row["source_files"],
+                         "notice_blocks":len(row["notice_blocks"]),
+                         "possibly_truncated_headers":row["possibly_truncated_headers"],
+                         "prefix_bytes_scanned":row["prefix_bytes_scanned"],
+                         "full_source_bytes_scanned":row["full_source_bytes_scanned"],
+                         "additional_full_scan_blocks":row["additional_full_scan_blocks"]}
+                    for key,row in source["packages"].items()}
+        return observed == baseline["source_summary"] and len(observed) == 12
+    except (KeyError, TypeError, ValueError, zipfile.BadZipFile):
+        return False
+
+
 def validate_hold(hold):
     if (hold.get("schema")!=1 or hold.get("repository")!=REPO
             or hold.get("distribution_approved") is not False
@@ -135,7 +171,8 @@ def validate_hold(hold):
             or any(not isinstance(x,str) or not re.fullmatch(r"[a-z_]+",x) for x in hold["blockers"])
             or len(hold["blockers"]) != len(REQUIRED_BLOCKERS)
             or set(hold["blockers"]) != REQUIRED_BLOCKERS
-            or hold.get("binary_policy") != "reviewed_instruction_boundary_v1"):
+            or hold.get("binary_policy") != "reviewed_instruction_boundary_v1"
+            or hold.get("redistribution_policy") != "pinned_notice_review_v1"):
         raise ValueError("invalid or changed publication hold; new gate implementation required")
     return hold["blockers"]
 
@@ -217,9 +254,33 @@ class Tests(unittest.TestCase):
         self.assertFalse(binary_disposition(candidate,exposure,{**instructions,"current":[{**decoded[0],"instruction_evidence":{"unresolved_disassembly":1}},decoded[1]]}))
         self.assertFalse(binary_disposition(candidate,{**exposure,"entries":[{**rows[0],"pattern_counts":{**rows[0]["pattern_counts"],"private_ip":1}},rows[1]]},instructions))
 
+    def test_redistribution_disposition(self):
+        baseline=json.loads((ROOT/"docs/compliance/redistribution-disposition.json").read_text(encoding="utf-8"))
+        lock=baseline["lock_sha256"]
+        rows=[{"package":str(i),"build_scope":"compiled_candidate" if i<162 else "inventory_only"} for i in range(174)]
+        sources={k:{**v,"notice_blocks":[{} for _ in range(v["notice_blocks"])]} for k,v in baseline["source_summary"].items()}
+        items={str(i):b"fixture" for i in range(348)}
+        items["MANIFEST.json"]=b"fixture"
+        items["attribution/windows-redistribution-index.json"]=json.dumps({"lock_sha256":lock,"packages":rows}).encode()
+        items["attribution/apache-source-notices.json"]=json.dumps({"lock_sha256":lock,"packages":sources}).encode()
+        def pack():
+            stream=io.BytesIO()
+            with zipfile.ZipFile(stream,"w") as z:
+                for name,data in items.items():
+                    z.writestr(name,data)
+            return stream.getvalue()
+        runtime={"lock_sha256":lock}
+        self.assertTrue(redistribution_disposition(pack(),runtime,baseline))
+        self.assertFalse(redistribution_disposition(pack(),{"lock_sha256":"wrong"},baseline))
+        self.assertFalse(redistribution_disposition(pack(),runtime,{**baseline,"distribution_approved":True}))
+        key=next(iter(sources))
+        sources[key]["source_files"]+=1
+        items["attribution/apache-source-notices.json"]=json.dumps({"lock_sha256":lock,"packages":sources}).encode()
+        self.assertFalse(redistribution_disposition(pack(),runtime,baseline))
+
     def test_hold(self):
         blockers=sorted(REQUIRED_BLOCKERS)
-        hold={"schema":1,"repository":REPO,"distribution_approved":False,"blockers":blockers,"binary_policy":"reviewed_instruction_boundary_v1"}
+        hold={"schema":1,"repository":REPO,"distribution_approved":False,"blockers":blockers,"binary_policy":"reviewed_instruction_boundary_v1","redistribution_policy":"pinned_notice_review_v1"}
         self.assertEqual(validate_hold(hold),blockers)
         for change in ({"distribution_approved":True},{"blockers":[]},{"repository":"other/repo"},
                        {"blockers":blockers[:-1]},{"blockers":blockers+blockers[:1]},
@@ -265,6 +326,10 @@ if __name__=="__main__":
             report,optional_report(args.exposure_report),optional_report(args.instruction_report))
         if not report["binary_pattern_disposition_satisfied"]:
             report["publication_blockers"].append(BINARY_BLOCKER)
+        baseline=json.loads((ROOT/"docs/compliance/redistribution-disposition.json").read_text(encoding="utf-8"))
+        report["redistribution_review_satisfied"]=redistribution_disposition(args.validated_notice_bundle.read_bytes(),runtime,baseline)
+        if not report["redistribution_review_satisfied"]:
+            report["publication_blockers"].append(REDISTRIBUTION_BLOCKER)
         print("RELEASE_CANDIDATE_VERIFIED "+json.dumps(report,sort_keys=True,separators=(",",":")))
         print("PUBLICATION_BLOCKED")
         if args.require_publication_approval:

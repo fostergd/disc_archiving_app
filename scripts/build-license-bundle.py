@@ -176,11 +176,26 @@ def verify_index(index, inventory, runtime, mappings, fonts, items):
         raise ValueError("redistribution index additional attribution missing")
 
 
+def verify_source_summary(observed, baseline):
+    if (baseline.get("schema") != 1 or baseline.get("lock_sha256") != LOCK_HASH
+            or baseline.get("toolchain_commit") != "0ef1bc386059596dada8fb65b50425aab2ea637a"
+            or baseline.get("technical_disposition") != "bounded_review_complete_for_pinned_windows_candidate"
+            or baseline.get("distribution_approved") is not False
+            or baseline.get("candidate_packages") != 174
+            or baseline.get("compiled_third_party_candidates") != 162
+            or baseline.get("inventory_only_candidates") != 12
+            or baseline.get("notice_payloads") != 350
+            or observed != baseline.get("source_summary")):
+        raise ValueError("source notice coverage differs from reviewed redistribution baseline")
+
+
 @lru_cache(maxsize=1)
 def apache_source_notices():
     module = runpy.run_path(str(ROOT / "scripts/collect-apache-source-notices.py"))
     report = module["report"]()
-    print("APACHE_SOURCE_NOTICE_SUMMARY " + json.dumps(module["summary"](report), sort_keys=True, separators=(",", ":")))
+    observed = module["summary"](report)
+    verify_source_summary(observed, load(ROOT / "docs/compliance/redistribution-disposition.json"))
+    print("APACHE_SOURCE_NOTICE_SUMMARY " + json.dumps(observed, sort_keys=True, separators=(",", ":")))
     return module["encode_report"](report)
 
 
@@ -401,6 +416,17 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(report["additional_full_scan_blocks"], 2)
             self.assertEqual(len(report["notice_blocks"]), 3)
             self.assertNotIn("fn b()", module["encode_report"](report).decode("utf-8"))
+
+    def test_reviewed_source_summary(self):
+        baseline = load(ROOT / "docs/compliance/redistribution-disposition.json")
+        observed = baseline["source_summary"]
+        verify_source_summary(observed, baseline)
+        key = next(iter(observed))
+        changed = {**observed, key:{**observed[key],"notice_blocks":observed[key]["notice_blocks"]+1}}
+        with self.assertRaises(ValueError):
+            verify_source_summary(changed, baseline)
+        with self.assertRaises(ValueError):
+            verify_source_summary(observed, {**baseline,"distribution_approved":True})
 
     def test_path_validation(self):
         for name in ("../bad", "/bad", "a//b", "a\\b", "C:/bad", "a/./b"):
