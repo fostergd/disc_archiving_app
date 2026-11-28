@@ -83,6 +83,20 @@ jobs:
         run: |
           python ./scripts/audit-legacy-preview.py --current-release-directory target/release --runtime-report (Join-Path $env:RUNNER_TEMP 'das-runtime-evidence.json')
           if ($LASTEXITCODE -ne 0) { throw 'Current binary exposure review failed' }
+      - name: Correlate binary pattern with independently verified instruction boundaries
+        if: ${{ github.repository == 'fostergd/disc_archiving_app' && github.ref == 'refs/heads/main' && github.event_name == 'push' && !github.event.repository.private }}
+        shell: powershell
+        run: |
+          python ./scripts/review-binary-instructions.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Instruction evidence regression failed' }
+          rustup component add llvm-tools --toolchain 1.100.0-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned LLVM review tool unavailable' }
+          $sysroot = (rustc +1.100.0-x86_64-pc-windows-msvc --print sysroot).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned LLVM sysroot unavailable' }
+          $objdump = Join-Path $sysroot 'lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-objdump.exe'
+          if (-not (Test-Path -LiteralPath $objdump -PathType Leaf)) { throw 'Pinned llvm-objdump missing' }
+          python ./scripts/review-binary-instructions.py --current-release-directory target/release --objdump $objdump --include-legacy
+          if ($LASTEXITCODE -ne 0) { throw 'Instruction evidence collection incomplete' }
       - name: Inspect pinned Rust standard library copyright declarations
         shell: powershell
         run: |
