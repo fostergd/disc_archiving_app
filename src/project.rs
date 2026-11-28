@@ -16,12 +16,15 @@ pub struct Project {
     pub naming_pattern:String,
     pub inventory:Option<Inventory>,
     pub plan:Option<Plan>,
+    #[serde(default)]
+    pub storage:crate::storage::Settings,
 }
 impl Default for Project {
-    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None}}
+    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default()}}
 }
 impl Project {
     pub fn validate(&self)->Result<()>{
+        self.storage.validate()?;
         if self.version!=PROJECT_VERSION{bail!("Unsupported project version {}",self.version);}
         if self.name.trim().is_empty(){bail!("Project name cannot be empty");}
         if self.capacities.is_empty()||self.capacities.iter().any(|&c|c<=self.reserve){bail!("Invalid project capacities");}
@@ -75,6 +78,18 @@ mod tests{
         let p=sample();save(&path,&p).unwrap();let before=std::fs::read(&path).unwrap();
         let q=load(&path).unwrap();assert_eq!(serde_json::to_value(&p).unwrap(),serde_json::to_value(&q).unwrap());
         assert!(save(&path,&Project::default()).is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
+    }
+    #[test]fn storage_roundtrip_and_legacy_default(){
+        let dir=tempfile::tempdir().unwrap();
+        let mut p=sample();
+        p.storage.scratch=Some(dir.path().canonicalize().unwrap());
+        p.storage.image_output=Some(dir.path().canonicalize().unwrap());
+        let mut json=serde_json::to_value(&p).unwrap();
+        let restored:Project=serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(restored.storage,p.storage);
+        json.as_object_mut().unwrap().remove("storage");
+        let old:Project=serde_json::from_value(json).unwrap();
+        assert_eq!(old.storage,crate::storage::Settings::default());
     }
     #[test]fn reject_omitted_files_and_unknown_version(){
         let mut p=sample();p.plan.as_mut().unwrap().discs.clear();assert!(p.validate().is_err());

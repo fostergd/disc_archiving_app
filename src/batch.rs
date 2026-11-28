@@ -53,11 +53,12 @@ pub fn execute(requests:Vec<Request>,journal:&Path,confirmation:&str,progress:im
         let manifest:crate::image::PreparedDisc=serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&r.manifest)?))?;
         prepared.insert(r.recorder.clone(),(image,manifest));
     }
-    Ok(run_workers(requests,|r|{
+    let settings=crate::storage::current();
+    Ok(run_workers(requests,|r|crate::storage::scoped(settings.clone(),||{
         let (image,manifest)=&prepared[&r.recorder];
         let j=crate::jobs::Journal::open(&journal)?;
         crate::optical::burn_logged_with_progress(&j,manifest,image,&r.recorder,&r.sha256,confirmation,&mut |stage|progress(&r.recorder,stage))
-    }))
+    })))
 }
 #[cfg(test)]
 mod tests{

@@ -41,6 +41,8 @@ try {
     $blocks = [long]::Parse($env:DAS_MAX_BLOCKS, [Globalization.CultureInfo]::InvariantCulture)
     if ($blocks -le 0 -or $blocks -gt [int]::MaxValue) { throw 'Unsupported block count' }
     $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+    if (-not [IO.Directory]::Exists($env:DAS_STASH)) { throw 'Explicit IMAPI stash folder missing' }
+    $fsi.WorkingDirectory = $env:DAS_STASH
     $fsi.FileSystemsToCreate = 4
     $fsi.UDFRevision = 0x0201
     $fsi.VolumeName = $env:DAS_LABEL

@@ -3,10 +3,11 @@ use disc_archive::{scan,plan_mixed,ScanOptions,Inventory,Plan,Strategy,MEDIA};
 use disc_archive::editing;
 use eframe::egui;
 use std::{path::PathBuf,sync::mpsc::{self,Receiver},fs::File,io::{BufReader,BufWriter,Write}};
-enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf), Exported(String), Project(PathBuf,disc_archive::project::Project), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), Jobs(PathBuf,Vec<disc_archive::jobs::Job>,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,Vec<disc_archive::jobs::Job>), Error(String) }
+enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf), Exported(String), Project(PathBuf,disc_archive::project::Project), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), Jobs(PathBuf,Vec<disc_archive::jobs::Job>,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,Vec<disc_archive::jobs::Job>), Error(String) }
 struct Studio {
     burn_requests:Vec<disc_archive::batch::Request>, burn_previews:Vec<disc_archive::optical::BurnPreview>, burn_confirm:bool, burn_progress:Option<Receiver<(String,disc_archive::optical::BurnStage)>>, burn_stages:std::collections::BTreeMap<String,disc_archive::optical::BurnStage>, burn_outcomes:Vec<disc_archive::batch::Outcome>,
     drives:Option<disc_archive::optical::Discovery>,
+    storage:disc_archive::storage::Settings, planning_recorder:Option<String>, storage_report:Option<String>,
     journal_path:Option<PathBuf>, jobs:Vec<disc_archive::jobs::Job>, job_selection:Option<i64>, job_recorder:String, reconcile_note:String, reconcile_confirm:bool, verify_confirm:bool,
     sources:Vec<PathBuf>, source_text:String, extensions:String, exclusions:String, hash:bool,
     capacities:String, reserve:String, strategy:Strategy, inventory:Option<Inventory>, plan:Option<Plan>,
@@ -18,7 +19,7 @@ struct Studio {
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
-    fn default()->Self{Self{burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,journal_path:None,jobs:vec![],job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,sources:vec![],source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
+    fn default()->Self{Self{burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,journal_path:None,jobs:vec![],job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,sources:vec![],source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
         worker:None,status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,project_name:"Untitled archive".into(),project_path:None,status_error:false,image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
@@ -71,7 +72,8 @@ impl Studio{
     fn spawn(&mut self,ctx:&egui::Context,f:impl FnOnce()->anyhow::Result<Work>+Send+'static){
         if self.worker.is_some(){return;}
         let (tx,rx)=mpsc::channel();let ctx=ctx.clone();
-        std::thread::spawn(move||{let result=f().unwrap_or_else(|e|Work::Error(format!("{e:#}")));let _=tx.send(result);ctx.request_repaint();});
+        let settings=self.storage.clone();
+        std::thread::spawn(move||{let result=disc_archive::storage::scoped(settings,f).unwrap_or_else(|e|Work::Error(format!("{e:#}")));let _=tx.send(result);ctx.request_repaint();});
         self.worker=Some(rx);self.status_error=false;self.status="Working in background...".into();
     }
     fn poll(&mut self){
@@ -85,7 +87,7 @@ impl Studio{
                 Work::Plan(p)=>{self.status=format!("{} discs; {} unassigned files",p.discs.len(),p.oversized.len());self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.plan=Some(p);self.comparison.clear();self.dirty=true;self.tab=1;}
                 Work::Comparison(v)=>{self.comparison=v;self.status="Comparison complete".into();self.tab=2;}
                 Work::Duplicates(v)=>{self.status=format!("{} duplicate groups",v.len());self.duplicate_groups=v;self.tab=4;}
-                Work::Project(path,p)=>{self.project_path=Some(path);self.project_name=p.name;self.sources=p.sources;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.inventory=p.inventory;self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status="Project opened".into();}
+                Work::Project(path,p)=>{self.project_path=Some(path);self.storage=p.storage;self.storage_report=None;self.planning_recorder=None;self.project_name=p.name;self.sources=p.sources;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.inventory=p.inventory;self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status="Project opened".into();}
                 Work::Saved(path)=>{self.status=format!("Project saved: {}",path.display());self.project_path=Some(path);self.dirty=false;}
                 Work::Exported(message)=>self.status=message,
                 Work::CatalogOpened(path,projects)=>{self.catalog_path=Some(path);self.catalog_projects=projects;self.catalog_rows.clear();self.catalog_project=None;self.catalog_offset=0;self.catalog_has_next=false;self.catalog_query=None;self.status="Catalog opened".into();self.tab=6;}
@@ -95,6 +97,7 @@ impl Studio{
                 Work::ImageCreated(receipt)=>{self.status=format!("Image created and {} files verified",receipt.verified_files);self.image_path=Some(receipt.output.clone());self.verify_receipt=None;self.image_receipt=Some(receipt);}
                 Work::ImageVerified(receipt)=>{self.status=format!("Image verified: {} files",receipt.files);self.verify_receipt=Some(receipt);}
                 Work::ManifestSaved(path)=>{self.status=format!("Preparation manifest saved: {}",path.display());self.manifest_path=Some(path);self.verify_receipt=None;}
+                Work::DetectedCapacity(d,bytes,plan)=>{self.drives=Some(d);self.capacities=bytes.to_string();self.dirty=true;self.comparison.clear();self.invalidate_burn_preview();self.verify_confirm=false;self.status=format!("Detected {} writable; review revised assignments",gb(bytes));if let Some(p)=plan{self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();self.strategy=p.strategy;self.plan=Some(p);}}
                 Work::Drives(d)=>{self.status=format!("{} recorders detected; {} discovery errors",d.recorders.len(),d.errors.len());self.drives=Some(d);}
                 Work::Jobs(path,jobs,message)=>{if self.journal_path.as_ref()!=Some(&path){self.burn_previews.clear();self.burn_confirm=false;}self.journal_path=Some(path);self.jobs=jobs;self.status=message;self.reconcile_confirm=false;self.verify_confirm=false;}
                 Work::BatchPreview(v)=>{self.burn_previews=v;self.burn_confirm=false;self.status="Batch preview complete; inspect each target before authorizing".into();}
@@ -106,7 +109,7 @@ impl Studio{
     fn snapshot(&self)->anyhow::Result<disc_archive::project::Project>{
         if self.inventory_stale{anyhow::bail!("Rescan changed sources before saving a project with inventory.");}
         let (reserve,strategy)=self.plan.as_ref().map(|p|(p.reserve,p.strategy)).unwrap_or((self.reserve.trim().parse()?,self.strategy));
-        Ok(disc_archive::project::Project{name:self.project_name.clone(),sources:self.sources.clone(),extensions:self.extensions.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),exclusions:self.exclusions.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),hash:self.hash,capacities:caps(&self.capacities)?,reserve,strategy,naming_pattern:self.pattern.clone(),inventory:self.inventory.clone(),plan:self.plan.clone(),..Default::default()})
+        Ok(disc_archive::project::Project{name:self.project_name.clone(),sources:self.sources.clone(),extensions:self.extensions.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),exclusions:self.exclusions.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),hash:self.hash,capacities:caps(&self.capacities)?,reserve,strategy,naming_pattern:self.pattern.clone(),inventory:self.inventory.clone(),plan:self.plan.clone(),storage:self.storage.clone(),..Default::default()})
     }
     fn begin_plan(&mut self,ctx:&egui::Context,compare:bool){
         let result=(||->anyhow::Result<_>{
@@ -499,7 +502,10 @@ impl Studio{
         ui.heading("Prepare verified disc images");
         ui.label("Create UDF 2.01 images and verify their contents. No physical media is written.");
         ui.heading("1. Choose a planned disc");
-        ui.label("Use a local NTFS destination with free space for staging and the image; Windows mounting must be available.");
+        ui.label("Use a local NTFS image destination. Storage preflight checks staging, IMAPI stash and final image space.");
+        ui.label(format!("Scratch: {}",self.storage.scratch.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"Image destination for staging; system temp for helpers".into())));
+        ui.label(format!("Image output: {}",self.storage.image_output.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"Choose when saving".into())));
+        if ui.button("Storage settings").clicked(){self.tab=12;}
         let mut chosen=None;
         if let Some(p)=self.plan.as_ref(){
             if !p.discs.iter().any(|d|d.number==self.image_disc){self.image_disc=p.discs.first().map(|d|d.number).unwrap_or(0);}
@@ -521,7 +527,9 @@ impl Studio{
         }else{ui.label("Open or create a disc plan to generate an image.");if ui.button("Go to disc planner").clicked(){self.tab=1;}}
         if let Some((p,n,label,create))=chosen{
             if create{
-                if let Some(path)=rfd::FileDialog::new().add_filter("UDF image",&["iso"]).set_file_name(format!("{label}.iso")).save_file(){
+                let mut dialog=rfd::FileDialog::new().add_filter("UDF image",&["iso"]).set_file_name(format!("{label}.iso"));
+                if let Some(dir)=&self.storage.image_output{dialog=dialog.set_directory(dir);}
+                if let Some(path)=dialog.save_file(){
                     self.image_receipt=None;self.verify_receipt=None;
                     self.spawn(ctx,move||Ok(Work::ImageCreated(disc_archive::image::create_udf(&p,n,&path)?)));
                 }
@@ -686,11 +694,15 @@ impl Studio{
                     }
                 }
             });
-            ui.label("Capacity sequence in bytes (last capacity repeats)");
-            if ui.add(egui::TextEdit::singleline(&mut self.capacities).desired_width(340.0)).changed(){self.dirty=true;}
-            ui.horizontal_wrapped(|ui|{
-                ui.label("Reserve per disc (bytes)");
-                if ui.add_enabled(self.plan.is_none(),egui::TextEdit::singleline(&mut self.reserve).desired_width(140.0)).changed(){self.dirty=true;}
+            ui.label(format!("Planned media: {}",caps(&self.capacities).map(|v|v.into_iter().map(gb).collect::<Vec<_>>().join(", ")).unwrap_or_else(|_|"Invalid capacity".into())));
+            ui.label(format!("Reserve per disc: {}",self.reserve.parse::<u64>().map(|b|format!("{:.2} MB",b as f64/1e6)).unwrap_or_else(|_|"Invalid reserve".into())));
+            ui.collapsing("Advanced exact capacity and reserve (bytes)",|ui|{
+                ui.label("Capacity sequence; last capacity repeats");
+                if ui.add(egui::TextEdit::singleline(&mut self.capacities).desired_width(340.0)).changed(){self.dirty=true;}
+                ui.horizontal_wrapped(|ui|{
+                    ui.label("Reserve per disc (bytes)");
+                    if ui.add_enabled(self.plan.is_none(),egui::TextEdit::singleline(&mut self.reserve).desired_width(140.0)).changed(){self.dirty=true;}
+                });
             });
             if self.plan.is_some(){ui.label("The current plan's reserve is fixed during replanning.");}
             let prior=self.strategy;
@@ -711,6 +723,43 @@ impl Studio{
                     }
                 }
             });
+        });
+    }
+    fn detected_media_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        studio_card(ui,|ui|{
+            ui.heading("Use inserted media");
+            ui.label("Refresh to inspect recorders. Applying a medium reads its actual writable sectors again; no recording occurs.");
+            if ui.button("Refresh recorders and media").clicked(){self.refresh_drive_snapshot(ctx);return;}
+            let Some(d)=&self.drives else{ui.label("No recorder snapshot yet.");return;};
+            if !d.recorders.iter().any(|r|Some(&r.id)==self.planning_recorder.as_ref()){
+                self.planning_recorder=None;
+            }
+            let selected=self.planning_recorder.as_ref().and_then(|id|d.recorders.iter().find(|r|&r.id==id));
+            let name=selected.map(|r|format!("{} {}",r.product,r.paths.join(", "))).unwrap_or_else(||"Select recorder".into());
+            egui::ComboBox::from_id_salt("planning_recorder").selected_text(name).show_ui(ui,|ui|{
+                for r in &d.recorders{
+                    ui.selectable_value(&mut self.planning_recorder,Some(r.id.clone()),format!("{} {}",r.product,r.paths.join(", ")));
+                }
+            });
+            let reserve=self.plan.as_ref().map(|p|p.reserve).or_else(||self.reserve.parse().ok());
+            let estimate=self.planning_recorder.as_ref().zip(reserve).and_then(|(id,reserve)|disc_archive::optical::planning_capacity(d,id,reserve).ok());
+            if let Some(bytes)=estimate{
+                ui.strong(format!("Reported writable capacity: {}",gb(bytes)));
+            }else{ui.label("Select an eligible blank write-once medium with enough capacity for the reserve.");}
+            let existing=self.plan.is_some();
+            if existing{ui.colored_label(ui.visuals().warn_fg_color,"Applying will replan unlocked discs only. Locked assignments stay unchanged; old images are not resized.");}
+            if ui.add_enabled(estimate.is_some(),primary_button(if existing{"Detect and replan unlocked discs"}else{"Detect and use writable capacity"})).clicked(){
+                let id=self.planning_recorder.clone().unwrap();
+                let reserve=reserve.unwrap();let old=self.plan.clone();let strategy=self.strategy;let pattern=self.pattern.clone();
+                self.drives=None;self.invalidate_burn_preview();self.verify_confirm=false;
+                self.spawn(ctx,move||{
+                    let d=disc_archive::optical::discover()?;
+                    let bytes=disc_archive::optical::planning_capacity(&d,&id,reserve)?;
+                    let plan=old.as_ref().map(|p|editing::replan(p,&[bytes],strategy,Some(&pattern))).transpose()?;
+                    Ok(Work::DetectedCapacity(d,bytes,plan))
+                });
+            }
+            ui.weak("If the disc is swapped, apply the new medium again. The writer independently rejects an image that does not fit.");
         });
     }
     fn planner_readiness_ui(&mut self,ui:&mut egui::Ui){
@@ -748,6 +797,7 @@ impl Studio{
             self.planner_readiness_ui(ui);
             self.planner_media_ui(ui,ctx);
         }
+        self.detected_media_ui(ui,ctx);
         let Some(p)=self.plan.as_mut() else{return;};
         ui.add_space(8.0);
         let assigned:usize=p.discs.iter().map(|d|d.files.len()).sum();
@@ -874,6 +924,46 @@ impl Studio{
 
 }
 impl Studio{
+    fn storage_ui(&mut self,ui:&mut egui::Ui){
+        workspace_heading(ui,"SETTINGS / STORAGE","Project storage","Choose where large image staging and temporary helper files are created.");
+        studio_card(ui,|ui|{
+            ui.heading("Scratch and IMAPI working files");
+            ui.label(self.storage.scratch.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||format!("Default: image destination for staging; {} for helpers",std::env::temp_dir().display())));
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("Choose scratch folder").clicked(){if let Some(p)=rfd::FileDialog::new().pick_folder(){self.storage.scratch=Some(p);self.dirty=true;self.storage_report=None;self.invalidate_burn_preview();}}
+                if ui.add_enabled(self.storage.scratch.is_some(),egui::Button::new("Use default")).clicked(){self.storage.scratch=None;self.dirty=true;self.storage_report=None;self.invalidate_burn_preview();}
+            });
+            ui.label("The app creates private per-operation directories, including IMAPI stash and native helper TEMP/TMP. It does not delete unrelated files. Interrupted operations may leave work folders.");
+        });
+        studio_card(ui,|ui|{
+            ui.heading("Image output");
+            ui.label(self.storage.image_output.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"Choose an output folder when saving each image".into()));
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("Choose default image folder").clicked(){if let Some(p)=rfd::FileDialog::new().pick_folder(){self.storage.image_output=Some(p);self.dirty=true;self.storage_report=None;}}
+                if ui.add_enabled(self.storage.image_output.is_some(),egui::Button::new("Ask when saving")).clicked(){self.storage.image_output=None;self.dirty=true;self.storage_report=None;}
+            });
+            ui.label("The final ISO is built beside its chosen destination so verified publication can use a no-overwrite hard link. Use local NTFS.");
+        });
+        if ui.button("Check available storage").clicked(){
+            let probe=|p:&std::path::Path|match disc_archive::storage::free_bytes(p){Ok(b)=>format!("{}: {} free",p.display(),gb(b)),Err(e)=>format!("{}: {e:#}",p.display())};
+            let helper_default=std::env::temp_dir();
+            let mut lines=vec![probe(self.storage.scratch.as_deref().unwrap_or(&helper_default))];
+            if let Some(p)=&self.storage.image_output{lines.push(probe(p));}
+            else{lines.push("Image destination is checked when selected.".into());}
+            self.storage_report=Some(lines.join("\n"));
+        }
+        if let Some(report)=&self.storage_report{ui.label(report);}
+        if let Some(p)=&self.plan{
+            if let Some(d)=p.discs.iter().find(|d|d.number==self.image_disc).or_else(||p.discs.first()){
+                let payload=d.files.iter().fold(0u64,|sum,f|sum.saturating_add(f.bytes));
+                let limit=d.capacity.saturating_sub(p.reserve);
+                if let Ok((scratch,output))=disc_archive::storage::requirements(payload,limit,false){
+                    ui.label(format!("Disc {} conservative estimate: {} scratch and {} image output; combine when on the same volume.",d.label,gb(scratch),gb(output)));
+                }
+            }
+        }
+        ui.weak("Settings are saved with a project revision. Project/catalog/journal paths remain explicitly chosen; project saves use a temporary sibling for safe publication. Free-space checks are snapshots, not reservations.");
+    }
     fn render(&mut self,ctx:&egui::Context){
         let initial_tab=self.tab;
         self.poll();
@@ -962,6 +1052,7 @@ impl Studio{
                 8=>self.drives_ui(ui,ctx),
                 9=>self.jobs_ui(ui,ctx),
                 10=>self.burn_ui(ui,ctx),
+                12=>self.storage_ui(ui),
                 5=>{ui.heading("Close project");ui.label("Closing the project discards all unsaved project settings, inventory and plan. Saved files, catalogs and journals are not deleted.");if self.dirty{ui.strong("Unsaved changes remain.");if ui.button("Save new project revision").clicked(){self.save_project_dialog(ctx);}}if ui.add_enabled(self.worker.is_none(),egui::Button::new("Confirm close project")).clicked(){*self=Self::default();}if ui.button("Cancel").clicked(){self.tab=11;}},
                 _=>{ui.label("Closing disc plan discards unsaved edits.");if ui.button("Confirm close plan").clicked(){self.plan=None;self.selected=None;self.dirty=true;self.tab=0;self.status="Plan closed".into();}if ui.button("Cancel").clicked(){self.tab=1;}}
             });});
@@ -1054,6 +1145,7 @@ const NAVIGATION:&[(&str,&[(usize,&str)])]=&[
     ("WORKSPACE",&[(11,"Overview"),(0,"Sources"),(1,"Disc planner"),(2,"Compare strategies"),(4,"Duplicate review")]),
     ("OPTICAL MEDIA",&[(7,"Create images"),(8,"Optical drives"),(10,"Burn discs"),(9,"Burn journal & verify")]),
     ("LIBRARY",&[(6,"Archive catalog")]),
+    ("SETTINGS",&[(12,"Storage")]),
 ];
 fn accent(dark:bool)->egui::Color32{
     if dark{egui::Color32::from_rgb(93,190,255)}else{egui::Color32::from_rgb(0,92,166)}
@@ -1141,7 +1233,7 @@ fn studio_palette_and_responsive_tiles(){
 fn navigation_preserves_every_workspace(){
     let mut ids:Vec<_>=NAVIGATION.iter().flat_map(|(_,pages)|pages.iter().map(|(id,_)|*id)).collect();
     ids.sort_unstable();
-    assert_eq!(ids,vec![0,1,2,4,6,7,8,9,10,11]);
+    assert_eq!(ids,vec![0,1,2,4,6,7,8,9,10,11,12]);
     assert_eq!(Studio::default().tab,11);
 }
 fn main()->eframe::Result<()>{

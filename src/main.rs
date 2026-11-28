@@ -5,7 +5,11 @@ use std::{fs::File, io::{BufReader, BufWriter, Write}, path::PathBuf};
 
 #[derive(Parser)]
 #[command(version, about="Archive planning, verified UDF images and experimental write-once optical recording")]
-struct Cli { #[command(subcommand)] command: Command }
+struct Cli {
+    /// Existing absolute scratch directory for staging, IMAPI stash and helper work.
+    #[arg(long,global=true)] scratch_dir: Option<PathBuf>,
+    #[command(subcommand)] command: Command
+}
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode { Sequential, Folder, Maximum, Hybrid }
 impl From<Mode> for Strategy {
@@ -56,7 +60,11 @@ fn write_new<T:serde::Serialize>(path:PathBuf,value:&T)->Result<()> {
     serde_json::to_writer_pretty(&mut out,value)?; out.flush()?; Ok(())
 }
 fn run()->Result<()> {
-    match Cli::parse().command {
+    let cli=Cli::parse();
+    disc_archive::storage::scoped(disc_archive::storage::Settings{scratch:cli.scratch_dir,image_output:None},||run_command(cli.command))
+}
+fn run_command(command:Command)->Result<()>{
+    match command {
         Command::Media=>{for (name,bytes) in MEDIA {println!("{name}: {bytes} bytes");}},
         Command::Scan{sources,output,extension,exclude,hash}=>{
             let i=scan(&sources,&ScanOptions{extensions:extension,exclude,hash})?;

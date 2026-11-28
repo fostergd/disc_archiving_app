@@ -423,3 +423,4 @@ pub mod optical;
 pub mod jobs;
 
 pub mod batch;
+pub mod storage;

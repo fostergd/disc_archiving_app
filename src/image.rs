@@ -130,7 +130,14 @@ pub fn create_udf(p:&Plan,number:usize,output:&Path)->Result<ImageReceipt>{
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let parent=parent.canonicalize()?;
     let final_path=checked_output_path(&parent,output)?;
-    let work=tempfile::Builder::new().prefix("das-image-").tempdir_in(&parent)?;
+    let usable=prepared.capacity.checked_sub(prepared.reserve).context("Invalid reserve")?;
+    let payload=prepared.files.iter().try_fold(0u64,|sum,f|sum.checked_add(f.bytes).context("Payload size overflow"))?;
+    let scratch=crate::storage::scratch_root(&parent)?;
+    crate::storage::check_image_space(&scratch,&parent,payload,usable)?;
+    let work=tempfile::Builder::new().prefix("das-stage-").tempdir_in(&scratch)?;
+    let output_work=tempfile::Builder::new().prefix("das-image-").tempdir_in(&parent)?;
+    let stash=work.path().join("stash");
+    std::fs::create_dir(&stash)?;
     let stage=work.path().join("stage");
     std::fs::create_dir(&stage)?;
     for f in &prepared.files{
@@ -156,12 +163,12 @@ pub fn create_udf(p:&Plan,number:usize,output:&Path)->Result<ImageReceipt>{
     // No user path or label is interpolated into PowerShell source.
     let script=work.path().join("build.ps1");
     std::fs::write(&script,include_str!("imapi_image.ps1"))?;
-    let image=work.path().join("image.iso");
-    let usable=prepared.capacity.checked_sub(prepared.reserve).context("Invalid reserve")?;
-    let result=Command::new("powershell.exe")
+    let image=output_work.path().join("image.iso");
+    crate::storage::check_image_space(&scratch,&parent,0,usable)?;
+    let result=crate::storage::helper_env(&mut Command::new("powershell.exe"),work.path())
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
         .arg(&script)
-        .env("DAS_STAGE",&stage).env("DAS_IMAGE",&image)
+        .env("DAS_STAGE",&stage).env("DAS_IMAGE",&image).env("DAS_STASH",&stash)
         .env("DAS_LABEL",&prepared.label).env("DAS_MAX_BLOCKS",(usable/2048).to_string())
         .output().context("Starting Windows IMAPI image helper")?;
     if !result.status.success(){bail!("IMAPI image generation failed: {}",String::from_utf8_lossy(&result.stderr));}
@@ -242,12 +249,12 @@ pub fn verify_udf(p:&PreparedDisc,image:&Path)->Result<VerificationReceipt>{
     let bytes=meta.len();
     if !meta.is_file()||bytes==0||bytes%2048!=0||bytes>p.capacity-p.reserve{bail!("Invalid image size");}
     let sha256=digest(&image)?;
-    let work=tempfile::Builder::new().prefix("das-verify-").tempdir()?;
+    let work=crate::storage::helper_temp("das-verify-")?;
     let script=work.path().join("verify.ps1");
     let manifest=work.path().join("manifest.json");
     std::fs::write(&script,include_str!("imapi_verify.ps1"))?;
     std::fs::write(&manifest,serde_json::to_vec(p)?)?;
-    let result=Command::new("powershell.exe")
+    let result=crate::storage::helper_env(&mut Command::new("powershell.exe"),work.path())
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
         .arg(&script).env("DAS_VERIFY_IMAGE",&image).env("DAS_VERIFY_MANIFEST",&manifest)
         .output().context("Starting mounted image verifier")?;

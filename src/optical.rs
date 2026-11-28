@@ -42,6 +42,17 @@ impl Media{
         u64::try_from(self.free_sectors).ok()?.checked_mul(2048)
     }
 }
+/// Exact writable bytes for a particular inspected blank medium, before planner reserve.
+pub fn planning_capacity(d:&Discovery,id:&str,reserve:u64)->Result<u64>{
+    use anyhow::Context;
+    d.validate()?;
+    let r=d.recorders.iter().find(|r|r.id==id).context("Selected recorder not found")?;
+    let m=r.media.as_ref().context("Selected recorder has no inspected medium")?;
+    if !m.blank_candidate(){bail!("Selected medium is not eligible blank write-once media");}
+    let bytes=m.free_bytes().context("Invalid reported capacity")?;
+    if bytes<=reserve{bail!("Reported writable capacity does not exceed planner reserve");}
+    Ok(bytes)
+}
 #[derive(Debug,Serialize,Deserialize)]
 pub struct Discovery{
     pub recorders:Vec<Recorder>,
@@ -61,10 +72,10 @@ impl Discovery{
 pub fn discover()->Result<Discovery>{
     use anyhow::Context;
     use std::process::Command;
-    let work=tempfile::Builder::new().prefix("das-optical-").tempdir()?;
+    let work=crate::storage::helper_temp("das-optical-")?;
     let script=work.path().join("discover.ps1");
     std::fs::write(&script,include_str!("imapi_discover.ps1"))?;
-    let result=Command::new("powershell.exe")
+    let result=crate::storage::helper_env(&mut Command::new("powershell.exe"),work.path())
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
         .arg(script).output().context("Starting IMAPI recorder discovery")?;
     if !result.status.success(){bail!("Recorder discovery failed: {}",String::from_utf8_lossy(&result.stderr));}
@@ -217,12 +228,12 @@ fn burn(manifest:&crate::image::PreparedDisc,image:&std::path::Path,id:&str,hash
     progress(BurnStage::InspectingRecorder);
     let discovery=discover()?;
     let media=eligible(&discovery,id,verified.image_bytes)?;
-    let work=tempfile::Builder::new().prefix("das-burn-").tempdir()?;
+    let work=crate::storage::helper_temp("das-burn-")?;
     let script=work.path().join("burn.ps1");
     std::fs::write(&script,include_str!("imapi_burn.ps1"))?;
     use std::io::{BufRead,BufReader,Read};
     use std::process::Stdio;
-    let mut child=Command::new("powershell.exe")
+    let mut child=crate::storage::helper_env(&mut Command::new("powershell.exe"),work.path())
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
         .arg(script).env("DAS_BURN_IMAGE",&image).env("DAS_BURN_ID",id)
         .env("DAS_BURN_HASH",hash).env("DAS_BURN_BYTES",verified.image_bytes.to_string())
@@ -351,12 +362,12 @@ pub fn verify_disc(manifest:&crate::image::PreparedDisc,id:&str)->Result<DiscRea
     crate::image::validate_manifest(manifest)?;
     let _guard=crate::jobs::RecorderGuard::acquire(id)?;
     let payload_bytes=manifest.files.iter().try_fold(0u64,|sum,f|sum.checked_add(f.bytes).context("Payload size overflow"))?;
-    let work=tempfile::Builder::new().prefix("das-readback-").tempdir()?;
+    let work=crate::storage::helper_temp("das-readback-")?;
     let script=work.path().join("readback.ps1");
     let path=work.path().join("manifest.json");
     std::fs::write(&script,include_str!("imapi_readback.ps1"))?;
     std::fs::write(&path,serde_json::to_vec(manifest)?)?;
-    let result=std::process::Command::new("powershell.exe")
+    let result=crate::storage::helper_env(&mut std::process::Command::new("powershell.exe"),work.path())
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
         .arg(script).env("DAS_READBACK_ID",id).env("DAS_READBACK_MANIFEST",path)
         .output().context("Starting physical readback verifier")?;
@@ -381,4 +392,18 @@ pub fn verify_logged_disc(journal:&crate::jobs::Journal,attempt:i64,recorder:&st
         Ok(receipt)=>{journal.record_readback(attempt,recorder,true,&serde_json::to_string(&receipt)?)?;Ok(receipt)}
         Err(e)=>{journal.record_readback(attempt,recorder,false,&format!("{e:#}"))?;Err(e)}
     }
+}
+
+#[cfg(test)]
+#[test]
+fn detected_planning_capacity_uses_free_sectors(){
+    let media=Media{physical_type:9,supported:true,physically_blank:true,heuristically_blank:true,status:2,free_sectors:2_000_000,total_sectors:2_200_000};
+    let mut d=Discovery{recorders:vec![Recorder{id:"dvd".into(),vendor:"fixture".into(),product:"fixture".into(),revision:"".into(),paths:vec![],profiles:vec![],media:Some(media),inspection_error:None}],errors:vec![]};
+    assert_eq!(planning_capacity(&d,"dvd",50_000_000).unwrap(),4_096_000_000);
+    assert!(planning_capacity(&d,"wrong",0).is_err());
+    assert!(planning_capacity(&d,"dvd",4_096_000_000).is_err());
+    d.recorders[0].media.as_mut().unwrap().status=0;
+    assert!(planning_capacity(&d,"dvd",0).is_err());
+    let m=d.recorders[0].media.as_mut().unwrap();m.status=2;m.physical_type=5;
+    assert!(planning_capacity(&d,"dvd",0).is_err());
 }
