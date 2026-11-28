@@ -42,8 +42,30 @@ pub fn helper_temp(prefix:&str)->Result<tempfile::TempDir>{
     let root=scratch_root(&std::env::temp_dir())?;
     tempfile::Builder::new().prefix(prefix).tempdir_in(&root).with_context(||format!("Cannot create private work folder under {}",root.display()))
 }
+// Windows PowerShell 5.1 Add-Type uses .NET Framework temporary paths,
+// which reject the verbatim prefix returned by Rust canonicalize.
+// Keep native filesystem paths unchanged; translate only helper boundaries.
+pub(crate) fn legacy_helper_path(path:&Path)->PathBuf{
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt,OsStringExt};
+        let wide:Vec<u16>=path.as_os_str().encode_wide().collect();
+        let prefix:Vec<u16>=r"\\?\".encode_utf16().collect();
+        let unc:Vec<u16>=r"\\?\UNC\".encode_utf16().collect();
+        if wide.starts_with(&unc){
+            let mut normal=vec![92,92];
+            normal.extend_from_slice(&wide[unc.len()..]);
+            return PathBuf::from(std::ffi::OsString::from_wide(&normal));
+        }
+        if wide.starts_with(&prefix) && wide.get(5)==Some(&58) && wide.get(6)==Some(&92){
+            return PathBuf::from(std::ffi::OsString::from_wide(&wide[prefix.len()..]));
+        }
+    }
+    path.to_path_buf()
+}
 pub fn helper_env<'a>(command:&'a mut Command,work:&Path)->&'a mut Command{
-    command.env("TEMP",work).env("TMP",work)
+    let work=legacy_helper_path(work);
+    command.env("TEMP",&work).env("TMP",&work)
 }
 
 #[cfg(windows)]
@@ -119,6 +141,18 @@ mod tests{
         }).unwrap();
         assert_eq!(current(),old);
         assert!(Settings{scratch:Some("relative".into()),image_output:None}.validate().is_err());
+    }
+    #[cfg(windows)]
+    #[test]fn helper_paths_use_legacy_drive_and_unc_syntax(){
+        assert_eq!(legacy_helper_path(Path::new(r"\\?\C:\scratch\work")),PathBuf::from(r"C:\scratch\work"));
+        assert_eq!(legacy_helper_path(Path::new(r"\\?\UNC\server\share\work")),PathBuf::from(r"\\server\share\work"));
+        let d=tempfile::tempdir().unwrap();
+        let canonical=d.path().canonicalize().unwrap();
+        let mut cmd=Command::new("powershell.exe");
+        helper_env(&mut cmd,&canonical);
+        let env=cmd.get_envs().find(|(k,_)|*k=="TEMP").unwrap().1.unwrap();
+        assert_eq!(Path::new(env).canonicalize().unwrap(),canonical);
+        assert!(!env.to_string_lossy().starts_with(r"\\?\"));
     }
     #[test]fn storage_requirements_checked(){
         assert_eq!(requirements(10,20,false).unwrap(),(30,20));

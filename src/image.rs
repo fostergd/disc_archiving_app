@@ -168,7 +168,7 @@ pub fn create_udf(p:&Plan,number:usize,output:&Path)->Result<ImageReceipt>{
     let result=crate::storage::helper_env(&mut Command::new("powershell.exe"),work.path())
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
         .arg(&script)
-        .env("DAS_STAGE",&stage).env("DAS_IMAGE",&image).env("DAS_STASH",&stash)
+        .env("DAS_STAGE",crate::storage::legacy_helper_path(&stage)).env("DAS_IMAGE",crate::storage::legacy_helper_path(&image)).env("DAS_STASH",crate::storage::legacy_helper_path(&stash))
         .env("DAS_LABEL",&prepared.label).env("DAS_MAX_BLOCKS",(usable/2048).to_string())
         .output().context("Starting Windows IMAPI image helper")?;
     if !result.status.success(){bail!("IMAPI image generation failed: {}",String::from_utf8_lossy(&result.stderr));}
