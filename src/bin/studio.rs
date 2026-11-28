@@ -132,53 +132,70 @@ impl Studio{
         self.spawn(ctx,move||{let db=disc_archive::catalog::Catalog::open(&path,false)?;Ok(Work::CatalogResults(db.search(&term,project,101,offset)?,offset,term,project))});
     }
     fn overview_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        ui.add_space(12.0);
-        ui.label(egui::RichText::new("Your archive workspace").size(28.0).strong());
-        ui.label("Create an archive from files or folders, or resume a saved project.");
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui|{
-            if ui.add_sized([180.0,42.0],egui::Button::new("Start selecting files")).clicked(){self.tab=0;}
-            let can_open=!self.dirty&&self.plan.is_none()&&self.inventory.is_none();
-            if ui.add_enabled(can_open,egui::Button::new("Open saved project").min_size(egui::vec2(180.0,42.0))).clicked(){
-                if let Some(path)=rfd::FileDialog::new().add_filter("Archive project",&["json"]).pick_file(){
-                    self.spawn(ctx,move||{let project=disc_archive::project::load(&path)?;Ok(Work::Project(path,project))});
-                }
-            }
-        });
-        ui.add_space(14.0);
-        ui.group(|ui|{
-            ui.heading(&self.project_name);
+        workspace_heading(ui,"ARCHIVE WORKSPACE","Your archive workspace","Create a new optical archive or continue a saved project.");
+        studio_card(ui,|ui|{
+            ui.label(egui::RichText::new("CURRENT PROJECT").color(accent(ui.visuals().dark_mode)).small().strong());
+            ui.label(egui::RichText::new(&self.project_name).size(26.0).strong());
             ui.label(self.project_path.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"No saved project revision".into()));
-            if self.dirty{ui.strong("Unsaved project changes");}
-            if ui.button("Save new project revision").clicked(){self.save_project_dialog(ctx);}
+            if self.dirty{ui.colored_label(ui.visuals().warn_fg_color,"Unsaved project changes");}
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui|{
-                ui.label(format!("{} sources",self.sources.len()));
-                ui.separator();
-                ui.label(match &self.inventory{Some(i)=>format!("{} inventoried files",i.files.len()),None=>"Not scanned".into()});
-                ui.separator();
-                ui.label(match &self.plan{Some(p)=>format!("{} planned discs",p.discs.len()),None=>"Not planned".into()});
+                if ui.add(primary_button("Start selecting files").min_size(egui::vec2(180.0,40.0))).clicked(){self.tab=0;}
+                let can_open=!self.dirty&&self.plan.is_none()&&self.inventory.is_none();
+                if ui.add_enabled(can_open,egui::Button::new("Open saved project").min_size(egui::vec2(170.0,40.0))).clicked(){
+                    if let Some(path)=rfd::FileDialog::new().add_filter("Archive project",&["json"]).pick_file(){
+                        self.spawn(ctx,move||{let project=disc_archive::project::load(&path)?;Ok(Work::Project(path,project))});
+                    }
+                }
+                if ui.button("Save new project revision").clicked(){self.save_project_dialog(ctx);}
             });
         });
-        ui.add_space(14.0);
-        ui.heading("Archive workflow");
-        for (id,title,description) in [
-            (0,"1. Select and scan sources","Choose files, folders or network shares; inventory without changing original files."),
-            (1,"2. Plan disc distribution","Choose media capacity, compare allocation strategies and adjust assignments."),
-            (7,"3. Create and verify images","Generate UDF images and preparation manifests; validate contents before writing."),
-            (10,"4. Burn discs","Experimental physical writing. Explicit authorization and a burn journal are required."),
-            (9,"5. Verify and review jobs","Read back written discs and review persistent job history."),
-            (6,"6. Search your archive","Browse planned and historically verified catalog entries."),
-        ]{
-            ui.add_space(5.0);
-            ui.group(|ui|{
-                ui.horizontal(|ui|{
-                    ui.vertical(|ui|{ui.strong(title);ui.label(description);});
-                });
-                if ui.push_id(id,|ui|ui.button("Open workspace")).inner.clicked(){self.tab=id;}
+        ui.add_space(8.0);
+        let metrics=[
+            ("SOURCES",self.sources.len().to_string()),
+            ("INVENTORIED FILES",self.inventory.as_ref().map(|i|i.files.len().to_string()).unwrap_or_else(||"Not scanned".into())),
+            ("PLANNED DISCS",self.plan.as_ref().map(|p|p.discs.len().to_string()).unwrap_or_else(||"Not planned".into())),
+        ];
+        let n=tile_columns(ui.available_width());
+        for row in metrics.chunks(n){
+            ui.columns(n,|cols|{
+                for ((label,value),col) in row.iter().zip(cols.iter_mut()){
+                    studio_card(col,|ui|{
+                        ui.label(egui::RichText::new(*label).small().strong().weak());
+                        ui.label(egui::RichText::new(value).size(22.0).strong());
+                    });
+                }
             });
         }
         ui.add_space(12.0);
-        ui.label(egui::RichText::new("Preview notice: physical optical writing has not yet passed hardware acceptance.").weak());
+        ui.heading("Archive workflow");
+        let tiles=[
+            (0,"01","Select and scan","Choose files, folders or network shares. Originals are not changed."),
+            (1,"02","Plan disc distribution","Choose media capacity, compare strategies and adjust assignments."),
+            (7,"03","Create and verify images","Generate UDF images and preparation manifests."),
+            (10,"04","Burn discs","Experimental writing requires a journal and explicit authorization."),
+            (9,"05","Verify and review jobs","Read back written discs and review persistent job history."),
+            (6,"06","Search your archive","Browse planned and historically verified catalog entries."),
+        ];
+        for row in tiles.chunks(n){
+            ui.columns(n,|cols|{
+                for ((id,number,title,description),col) in row.iter().zip(cols.iter_mut()){
+                    studio_card(col,|ui|{
+                        ui.set_min_height(138.0);
+                        ui.label(egui::RichText::new(*number).size(24.0).color(accent(ui.visuals().dark_mode)).strong());
+                        ui.label(egui::RichText::new(*title).size(19.0).strong());
+                        ui.label(*description);
+                        ui.add_space(4.0);
+                        if ui.push_id(*id,|ui|ui.add(primary_button("Open workspace"))).inner.clicked(){self.tab=*id;}
+                    });
+                }
+            });
+            ui.add_space(6.0);
+        }
+        studio_card(ui,|ui|{
+            ui.colored_label(ui.visuals().warn_fg_color,"WINDOWS PREVIEW");
+            ui.label("Physical optical writing has not yet passed hardware acceptance. Use disposable fixtures and expendable media.");
+        });
     }
     fn catalog_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         use disc_archive::catalog::Catalog;
@@ -547,21 +564,30 @@ impl Studio{
         }
     }
     fn sources_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        ui.label(egui::RichText::new("01 / SOURCES").small().weak().strong());
-        ui.heading("Select your archive files");
-        ui.label("Choose what to archive. Scanning reads files and metadata; originals are never modified.");
+        workspace_heading(ui,"01 / SOURCES","Select your archive files","Choose what to archive. Scanning reads files and metadata; originals are never modified.");
+        if ui.available_width()>=850.0 {
+            ui.columns(2,|cols|{
+                self.source_selection_ui(&mut cols[0],ctx);
+                studio_card(&mut cols[1],|ui|self.source_results_ui(ui,ctx));
+            });
+        }else{
+            self.source_selection_ui(ui,ctx);
+            studio_card(ui,|ui|self.source_results_ui(ui,ctx));
+        }
+    }
+    fn source_selection_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         let editable=self.plan.is_none();
         if !editable{ui.label("This plan uses the current inventory. Close the plan explicitly before changing its sources.");}
         ui.add_enabled_ui(editable,|ui|{
             ui.add_space(8.0);
-            ui.group(|ui|{
-                ui.set_min_height(96.0);
+            studio_card(ui,|ui|{
+                ui.set_min_height(126.0);
                 ui.vertical_centered(|ui|{
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new("Drop files or folders here").size(20.0).strong());
                     ui.label("Local drives, mapped drives and network shares");
                     ui.horizontal_wrapped(|ui|{
-                        if ui.button("Browse folders").clicked(){if let Some(v)=rfd::FileDialog::new().pick_folders(){for p in v{self.add(p);}}}
+                        if ui.add(primary_button("Browse folders")).clicked(){if let Some(v)=rfd::FileDialog::new().pick_folders(){for p in v{self.add(p);}}}
                         if ui.button("Browse files").clicked(){if let Some(v)=rfd::FileDialog::new().pick_files(){for p in v{self.add(p);}}}
                     });
                 });
@@ -596,14 +622,16 @@ impl Studio{
                 if ui.add(egui::TextEdit::multiline(&mut self.exclusions).desired_rows(3).desired_width(340.0)).changed(){self.source_changed();}
             });
             ui.add_space(8.0);
-            if ui.add_enabled(!self.sources.is_empty(),egui::Button::new(if self.inventory.is_some(){"Rescan selected sources"}else{"Scan selected sources"}).min_size(egui::vec2(190.0,36.0))).clicked(){
+            if ui.add_enabled(!self.sources.is_empty(),primary_button(if self.inventory.is_some(){"Rescan selected sources"}else{"Scan selected sources"}).min_size(egui::vec2(190.0,36.0))).clicked(){
                 let roots=self.sources.clone();
                 let options=ScanOptions{extensions:self.extensions.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
                     exclude:self.exclusions.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),hash:self.hash};
                 self.spawn(ctx,move||Ok(Work::Inventory(scan(&roots,&options)?)));
             }
         });
-        ui.add_space(10.0);
+    }
+    fn source_results_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        ui.heading("Inventory and scan results");
         if self.inventory_stale{
             ui.group(|ui|{ui.strong("Sources or scan options changed");ui.label("The previous inventory is retained for reference only. Rescan before planning or saving a project.");});
         }
@@ -636,27 +664,24 @@ impl Studio{
             ui.collapsing("Excluded paths",|ui|{
                 egui::ScrollArea::vertical().id_salt("exclusions").max_height(180.).show_rows(ui,30.,i.excluded.len(),|ui,range|{for j in range{ui.label(&i.excluded[j]);}});
             });
-        }else{ui.label("Scan selected sources to see file counts, exclusions and any errors.");}
+        }else{
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new("Ready when you are").size(20.0).strong());
+            ui.label("Scan selected sources to see file counts, exclusions, total size and any errors.");
+            ui.add_space(10.0);
+            ui.weak("File checksums are optional. Enable SHA-256 for duplicate content review.");
+            ui.set_min_height(180.0);
+        }
         if let Some(files)=duplicates{self.spawn(ctx,move||Ok(Work::Duplicates(disc_archive::duplicates(&files))));}
     }
-    fn planner_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        ui.label(egui::RichText::new("02 / DISC PLANNER").small().weak().strong());
-        ui.heading("Plan your optical archive");
-        ui.label("Choose media, compare distribution methods and review every assigned file before creating images.");
-        if !self.inventory_ready()&&self.plan.is_none(){
-            ui.group(|ui|{
-                ui.strong("A scanned inventory is required");
-                ui.label("Scan valid sources or import a saved inventory from the Project menu.");
-                if ui.button("Go to sources").clicked(){self.tab=0;}
-            });
-        }
-        ui.group(|ui|{
+    fn planner_media_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        studio_card(ui,|ui|{
             ui.heading("Media and distribution");
             ui.label("Choose a media preset or enter your own capacities.");
             ui.horizontal_wrapped(|ui|{
                 for &(name,bytes) in MEDIA{
                     let selected=self.capacities==bytes.to_string();
-                    if ui.add(egui::Button::new(name).selected(selected)).clicked(){
+                    if ui.add(egui::Button::new(name).selected(selected).min_size(egui::vec2(52.0,32.0))).clicked(){
                         self.capacities=bytes.to_string();self.dirty=true;
                     }
                 }
@@ -677,7 +702,7 @@ impl Studio{
             if prior!=self.strategy{self.dirty=true;}
             ui.label(strategy_description(self.strategy));
             ui.horizontal_wrapped(|ui|{
-                if ui.add_enabled(self.inventory_ready()&&self.plan.is_none(),egui::Button::new("Create disc plan").min_size(egui::vec2(160.,36.))).clicked(){self.begin_plan(ctx,false);}
+                if ui.add_enabled(self.inventory_ready()&&self.plan.is_none(),primary_button("Create disc plan").min_size(egui::vec2(160.,36.))).clicked(){self.begin_plan(ctx,false);}
                 if ui.add_enabled(self.inventory_ready(),egui::Button::new("Compare strategies")).clicked(){self.begin_plan(ctx,true);}
                 if ui.add_enabled(self.plan.is_some(),egui::Button::new("Replan unlocked discs")).clicked(){
                     match caps(&self.capacities){
@@ -687,12 +712,48 @@ impl Studio{
                 }
             });
         });
+    }
+    fn planner_readiness_ui(&mut self,ui:&mut egui::Ui){
+        studio_card(ui,|ui|{
+            ui.heading("Archive readiness");
+            ui.label(egui::RichText::new("01  Inventory").small().strong().weak());
+            if self.inventory_ready(){
+                ui.label(egui::RichText::new("Ready to plan").size(21.0).strong().color(accent(ui.visuals().dark_mode)));
+            }else if self.plan.is_some(){ui.strong("Existing plan loaded");}
+            else{
+                ui.colored_label(ui.visuals().warn_fg_color,"A scanned inventory is required");
+                ui.label("Scan valid sources or import a saved inventory from the Project menu.");
+                if ui.add(primary_button("Go to sources")).clicked(){self.tab=0;}
+            }
+            if let Some(i)=&self.inventory{
+                ui.label(format!("{} files | {}",i.files.len(),gb(i.files.iter().fold(0u64,|sum,f|sum.saturating_add(f.bytes)))));
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("02  Distribution").small().strong().weak());
+            if let Some(p)=&self.plan{ui.strong(format!("{} planned discs",p.discs.len()));ui.label(format!("{} unassigned files",p.oversized.len()));}
+            else{ui.label("Choose media and distribution method to create a plan.");}
+            ui.separator();
+            ui.label(egui::RichText::new("03  Images").small().strong().weak());
+            ui.label("Review assignments and verify images before writing.");
+        });
+    }
+    fn planner_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        workspace_heading(ui,"02 / DISC PLANNER","Plan your optical archive","Choose media, compare distribution methods and review every assigned file before creating images.");
+        if ui.available_width()>=850.0{
+            ui.columns(2,|cols|{
+                self.planner_media_ui(&mut cols[0],ctx);
+                self.planner_readiness_ui(&mut cols[1]);
+            });
+        }else{
+            self.planner_readiness_ui(ui);
+            self.planner_media_ui(ui,ctx);
+        }
         let Some(p)=self.plan.as_mut() else{return;};
         ui.add_space(8.0);
         let assigned:usize=p.discs.iter().map(|d|d.files.len()).sum();
         let used:u128=p.discs.iter().map(|d|d.estimated_used as u128).sum();
         let usable:u128=p.discs.iter().map(|d|d.capacity.saturating_sub(p.reserve) as u128).sum();
-        ui.group(|ui|{
+        studio_card(ui,|ui|{
             ui.heading("Distribution overview");
             ui.horizontal_wrapped(|ui|{
                 ui.strong(format!("{} discs",p.discs.len()));ui.separator();
@@ -762,7 +823,7 @@ impl Studio{
         egui::ScrollArea::vertical().id_salt("files").max_height(260.).show_rows(ui,30.,visible.len(),|ui,range|{
             for j in range{let f=visible[j];if ui.selectable_label(self.move_path==f.archive,format!("{} | {}",f.archive,gb(f.bytes))).clicked(){self.move_path=f.archive.clone();}}
         });
-        ui.group(|ui|{
+        studio_card(ui,|ui|{
             ui.heading("Move a file to another disc");
             ui.label("Select a file above or enter its exact archive path. Locked discs cannot be changed.");
             ui.add(egui::TextEdit::singleline(&mut self.move_path).hint_text("Archive path").desired_width(340.0));
@@ -822,11 +883,11 @@ impl Studio{
             let dropped=ctx.input(|i|i.raw.dropped_files.clone());
             for f in dropped{if let Some(p)=f.path{self.add(p);if self.plan.is_none(){self.tab=0;}}}
         }
-        egui::TopBottomPanel::top("top").show(ctx,|ui|{
+        egui::TopBottomPanel::top("top").frame(chrome_frame(ctx)).show(ctx,|ui|{
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui|{
                 ui.vertical(|ui|{
-                    ui.label(egui::RichText::new("DISC ARCHIVE STUDIO").size(22.0).strong());
+                    ui.label(egui::RichText::new("DISC ARCHIVE STUDIO").size(25.0).strong().color(accent(ui.visuals().dark_mode)));
                     ui.label(egui::RichText::new("Archive workspace  /  Windows preview").small().weak());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
@@ -857,7 +918,7 @@ impl Studio{
             });
             ui.add_space(6.0);
         });
-        egui::TopBottomPanel::bottom("status").show(ctx,|ui|{
+        egui::TopBottomPanel::bottom("status").frame(chrome_frame(ctx)).show(ctx,|ui|{
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui|{
                 if self.worker.is_some(){ui.spinner();ui.strong("Working");}else{ui.strong("Status");}
@@ -865,7 +926,7 @@ impl Studio{
             });
             ui.add_space(4.0);
         });
-        egui::SidePanel::left("workspace_navigation").exact_width(navigation_width(ctx.screen_rect().width())).resizable(false).show(ctx,|ui|{
+        egui::SidePanel::left("workspace_navigation").exact_width(navigation_width(ctx.screen_rect().width())).resizable(false).frame(chrome_frame(ctx)).show(ctx,|ui|{
             ui.add_space(12.0);
             egui::ScrollArea::vertical().id_salt("workspace_navigation_scroll").show(ui,|ui|{
                 ui.add_enabled_ui(self.worker.is_none(),|ui|{
@@ -873,13 +934,13 @@ impl Studio{
                         ui.add_space(9.0);
                         ui.label(egui::RichText::new(*section).small().strong().weak());
                         for &(id,label) in *pages{
-                            if ui.add_sized([ui.available_width(),32.0],egui::Button::new(label).selected(self.tab==id)).clicked(){self.tab=id;}
+                            if ui.add_sized([ui.available_width(),36.0],egui::Button::new(egui::RichText::new(label).strong()).selected(self.tab==id)).clicked(){self.tab=id;}
                         }
                     }
                 });
             });
         });
-        egui::CentralPanel::default().show(ctx,|ui|{
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(18))).show(ctx,|ui|{
             if self.burn_progress.is_some(){ui.heading("Active burning jobs");for (id,stage) in &self.burn_stages{
                 ui.label(id);
                 match stage{
@@ -890,7 +951,7 @@ impl Studio{
                     _=>{ui.label(format!("{stage:?}"));}
                 }
             }}
-            ui.add_enabled_ui(self.worker.is_none(),|ui|{egui::ScrollArea::vertical().show(ui,|ui|match self.tab{
+            ui.add_enabled_ui(self.worker.is_none(),|ui|{egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|match self.tab{
                 11=>self.overview_ui(ui,ctx),
                 0=>self.sources_ui(ui,ctx),
                 1=>self.planner_ui(ui,ctx),
@@ -994,20 +1055,86 @@ const NAVIGATION:&[(&str,&[(usize,&str)])]=&[
     ("OPTICAL MEDIA",&[(7,"Create images"),(8,"Optical drives"),(10,"Burn discs"),(9,"Burn journal & verify")]),
     ("LIBRARY",&[(6,"Archive catalog")]),
 ];
+fn accent(dark:bool)->egui::Color32{
+    if dark{egui::Color32::from_rgb(93,190,255)}else{egui::Color32::from_rgb(0,92,166)}
+}
+fn tile_columns(width:f32)->usize{
+    if width>=900.0{3}else if width>=560.0{2}else{1}
+}
+fn primary_button(label:&str)->egui::Button<'_>{
+    egui::Button::new(egui::RichText::new(label).strong().color(egui::Color32::WHITE))
+        .fill(egui::Color32::from_rgb(0,103,181))
+}
+fn workspace_heading(ui:&mut egui::Ui,section:&str,title:&str,description:&str){
+    ui.label(egui::RichText::new(section).color(accent(ui.visuals().dark_mode)).small().strong());
+    ui.label(egui::RichText::new(title).size(29.0).strong());
+    ui.label(description);
+    ui.add_space(12.0);
+}
+fn studio_card<R>(ui:&mut egui::Ui,contents:impl FnOnce(&mut egui::Ui)->R)->egui::InnerResponse<R>{
+    let visuals=ui.visuals();
+    egui::Frame::new().fill(visuals.faint_bg_color)
+        .stroke(visuals.widgets.noninteractive.bg_stroke)
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui,|ui|{
+            ui.set_min_width(ui.available_width().max(0.0));
+            contents(ui)
+        })
+}
+fn chrome_frame(ctx:&egui::Context)->egui::Frame{
+    let style=ctx.style();
+    let fill=if style.visuals.dark_mode{egui::Color32::from_rgb(19,25,35)}else{egui::Color32::from_rgb(227,234,244)};
+    egui::Frame::side_top_panel(&style).fill(fill).inner_margin(egui::Margin::same(12))
+}
 fn apply_theme(ctx:&egui::Context,dark:bool){
-    let mut style=(*ctx.style()).clone();
-    let mut visuals=if dark{egui::Visuals::dark()}else{egui::Visuals::light()};
-    visuals.panel_fill=if dark{egui::Color32::from_rgb(24,31,43)}else{egui::Color32::from_rgb(246,248,252)};
-    visuals.window_fill=visuals.panel_fill;
-    visuals.selection.bg_fill=if dark{egui::Color32::from_rgb(44,80,125)}else{egui::Color32::from_rgb(210,229,255)};
-    style.visuals=visuals;
+    let theme=if dark{egui::Theme::Dark}else{egui::Theme::Light};
+    let mut style=(*ctx.style_of(theme)).clone();
+    let rgb=egui::Color32::from_rgb;
+    let mut v=if dark{egui::Visuals::dark()}else{egui::Visuals::light()};
+    let (surface,card,input,border,text,control,hover,active,selected)=if dark{
+        (rgb(12,17,25),rgb(29,39,53),rgb(16,23,33),rgb(61,78,98),rgb(237,243,250),rgb(42,55,73),rgb(53,76,101),rgb(31,102,164),rgb(23,83,138))
+    }else{
+        (rgb(240,245,251),rgb(255,255,255),rgb(247,250,254),rgb(163,180,201),rgb(22,39,60),rgb(218,228,241),rgb(199,222,244),rgb(170,207,242),rgb(184,218,250))
+    };
+    v.panel_fill=surface;v.window_fill=card;v.faint_bg_color=card;v.extreme_bg_color=input;
+    v.window_stroke=egui::Stroke::new(1.0,border);
+    v.selection.bg_fill=selected;v.selection.stroke=egui::Stroke::new(1.0,text);
+    v.widgets.noninteractive.bg_stroke=egui::Stroke::new(1.0,border);
+    v.widgets.noninteractive.fg_stroke=egui::Stroke::new(1.0,text);
+    for (widget,fill) in [(&mut v.widgets.inactive,control),(&mut v.widgets.hovered,hover),(&mut v.widgets.active,active),(&mut v.widgets.open,hover)]{
+        widget.bg_fill=fill;widget.weak_bg_fill=fill;
+        widget.bg_stroke=egui::Stroke::new(1.0,border);
+        widget.fg_stroke=egui::Stroke::new(1.0,text);
+        widget.corner_radius=egui::CornerRadius::same(6);
+    }
+    v.window_corner_radius=egui::CornerRadius::same(8);
+    v.menu_corner_radius=egui::CornerRadius::same(6);
+    style.visuals=v;
     style.spacing.item_spacing=egui::vec2(10.0,8.0);
     style.spacing.button_padding=egui::vec2(12.0,7.0);
-    style.spacing.interact_size=egui::vec2(40.0,28.0);
+    style.spacing.interact_size=egui::vec2(40.0,30.0);
     for (kind,size) in [(egui::TextStyle::Body,15.0),(egui::TextStyle::Button,15.0),(egui::TextStyle::Heading,21.0),(egui::TextStyle::Small,12.0)]{
         style.text_styles.insert(kind,egui::FontId::proportional(size));
     }
-    ctx.set_style(style);
+    ctx.set_style_of(theme,style);
+    ctx.set_theme(theme);
+}
+#[cfg(test)]
+#[test]
+fn studio_palette_and_responsive_tiles(){
+    assert_eq!(tile_columns(480.0),1);
+    assert_eq!(tile_columns(650.0),2);
+    assert_eq!(tile_columns(1100.0),3);
+    let ctx=egui::Context::default();
+    for dark in [true,false,true]{
+        apply_theme(&ctx,dark);
+        let _=ctx.run(egui::RawInput::default(),|ctx|{
+            assert_eq!(ctx.style().visuals.dark_mode,dark);
+            assert_ne!(ctx.style().visuals.panel_fill,ctx.style().visuals.faint_bg_color);
+            assert_eq!(ctx.style().text_styles[&egui::TextStyle::Body].size,15.0);
+        });
+    }
 }
 #[cfg(test)]
 #[test]
@@ -1018,7 +1145,7 @@ fn navigation_preserves_every_workspace(){
     assert_eq!(Studio::default().tab,11);
 }
 fn main()->eframe::Result<()>{
-    eframe::run_native("Disc Archive Studio",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1200.,850.]).with_min_inner_size([800.,600.]),..Default::default()},Box::new(|cc|{apply_theme(&cc.egui_ctx,false);Ok(Box::<Studio>::default())}))
+    eframe::run_native("Disc Archive Studio",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1200.,850.]).with_min_inner_size([800.,600.]),..Default::default()},Box::new(|cc|{apply_theme(&cc.egui_ctx,true);Ok(Box::<Studio>::default())}))
 }
 
  // A count match alone is not authorization: bind every displayed preview to its target and checksum.
@@ -1081,7 +1208,7 @@ mod redesigned_workspace_smoke_tests{
         let mut pages:Vec<_>=NAVIGATION.iter().flat_map(|(_,pages)|pages.iter().map(|(id,_)|*id)).collect();
         pages.extend([3,5]);
         for dark in [false,true]{
-            for width in [800.,1200.]{
+            for width in [800.,1200.,1600.]{
                 for populated in [false,true]{
                     for &tab in &pages{
                         let ctx=egui::Context::default();
