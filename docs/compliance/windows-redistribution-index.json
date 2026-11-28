@@ -464,22 +464,38 @@
     {
       "package": "fallible-iterator@0.3.0",
       "declared_license": "MIT/Apache-2.0",
-      "proposed_terms": "MIT/Apache-2.0 (retain both; verify upstream alternative wording)",
+      "proposed_terms": "MIT and Apache-2.0 obligations retained conservatively; no exclusive election",
       "build_scope": "compiled_candidate",
       "notice_paths": [
         "registry/fallible-iterator@0.3.0/LICENSE-APACHE",
         "registry/fallible-iterator@0.3.0/LICENSE-MIT"
-      ]
+      ],
+      "license_choice_evidence": {
+        "repository": "sfackler/rust-fallible-iterator",
+        "ref": "v0.3.0",
+        "path": "Cargo.toml",
+        "blob": "000e1bff821ec843bff40a8ce6369ba5d4ef24d0",
+        "disposition": "retain_both_without_exclusive_election",
+        "summary": "Exact-version manifest declares MIT/Apache-2.0; retrieved README/source introduction does not expressly describe the election."
+      }
     },
     {
       "package": "fallible-streaming-iterator@0.1.9",
       "declared_license": "MIT/Apache-2.0",
-      "proposed_terms": "MIT/Apache-2.0 (retain both; verify upstream alternative wording)",
+      "proposed_terms": "MIT",
       "build_scope": "compiled_candidate",
       "notice_paths": [
         "registry/fallible-streaming-iterator@0.1.9/LICENSE-APACHE",
         "registry/fallible-streaming-iterator@0.1.9/LICENSE-MIT"
-      ]
+      ],
+      "license_choice_evidence": {
+        "repository": "sfackler/fallible-streaming-iterator",
+        "ref": "v0.1.9",
+        "path": "README.md",
+        "blob": "f0854028e031828df8ea46cfe5d2b4a9ac80c035",
+        "disposition": "mit_election",
+        "summary": "Release README expressly offers the MIT and Apache-2.0 alternatives."
+      }
     },
     {
       "package": "fastrand@2.5.0",
@@ -1061,12 +1077,20 @@
     {
       "package": "quick-error@2.0.1",
       "declared_license": "MIT/Apache-2.0",
-      "proposed_terms": "MIT/Apache-2.0 (retain both; verify upstream alternative wording)",
+      "proposed_terms": "MIT",
       "build_scope": "inventory_only",
       "notice_paths": [
         "registry/quick-error@2.0.1/LICENSE-APACHE",
         "registry/quick-error@2.0.1/LICENSE-MIT"
-      ]
+      ],
+      "license_choice_evidence": {
+        "repository": "tailhook/quick-error",
+        "ref": "v2.0.1",
+        "path": "README.rst",
+        "blob": "67773e8ab9f5455f010ee7e563b7f69f7caab672",
+        "disposition": "mit_election",
+        "summary": "Release README explicitly offers the choice; inventory-only candidate."
+      }
     },
     {
       "package": "quote@1.0.47",
@@ -1131,13 +1155,21 @@
     {
       "package": "same-file@1.0.6",
       "declared_license": "Unlicense/MIT",
-      "proposed_terms": "Unlicense/MIT (retain both; verify upstream alternative wording)",
+      "proposed_terms": "MIT",
       "build_scope": "compiled_candidate",
       "notice_paths": [
         "registry/same-file@1.0.6/COPYING",
         "registry/same-file@1.0.6/LICENSE-MIT",
         "registry/same-file@1.0.6/UNLICENSE"
-      ]
+      ],
+      "license_choice_evidence": {
+        "repository": "BurntSushi/same-file",
+        "ref": "1.0.6",
+        "path": "README.md",
+        "blob": "2c45fdf8dd793da26bcd1bcc866fd685f1cc6ab7",
+        "disposition": "mit_election",
+        "summary": "Release README states alternative MIT or Unlicense terms."
+      }
     },
     {
       "package": "scopeguard@1.2.0",
@@ -1441,33 +1473,57 @@
     {
       "package": "vcpkg@0.2.15",
       "declared_license": "MIT/Apache-2.0",
-      "proposed_terms": "MIT/Apache-2.0 (retain both; verify upstream alternative wording)",
+      "proposed_terms": "MIT and Apache-2.0 obligations retained conservatively; no exclusive election",
       "build_scope": "compiled_candidate",
       "notice_paths": [
         "registry/vcpkg@0.2.15/LICENSE-APACHE",
         "registry/vcpkg@0.2.15/LICENSE-MIT"
-      ]
+      ],
+      "license_choice_evidence": {
+        "repository": "mcgoo/vcpkg-rs",
+        "ref": "e7d37e095ef2aa85c80242aa3850d442832b7b54",
+        "path": "README.md",
+        "blob": "f5aa3b98ac1d5d4e06ce070fdc932e70f29bf593",
+        "disposition": "retain_both_without_exclusive_election",
+        "summary": "Registry VCS metadata identifies this commit. README refers to both license texts without explicitly stating the election."
+      }
     },
     {
       "package": "version_check@0.9.5",
       "declared_license": "MIT/Apache-2.0",
-      "proposed_terms": "MIT/Apache-2.0 (retain both; verify upstream alternative wording)",
+      "proposed_terms": "MIT",
       "build_scope": "compiled_candidate",
       "notice_paths": [
         "registry/version_check@0.9.5/LICENSE-APACHE",
         "registry/version_check@0.9.5/LICENSE-MIT"
-      ]
+      ],
+      "license_choice_evidence": {
+        "repository": "SergioBenitez/version_check",
+        "ref": "v0.9.5",
+        "path": "README.md",
+        "blob": "8637d2ab1db3de20b5a6fd7341f2797166b79a20",
+        "disposition": "mit_election",
+        "summary": "Release README explicitly allows either license."
+      }
     },
     {
       "package": "walkdir@2.5.1",
       "declared_license": "Unlicense/MIT",
-      "proposed_terms": "Unlicense/MIT (retain both; verify upstream alternative wording)",
+      "proposed_terms": "MIT",
       "build_scope": "compiled_candidate",
       "notice_paths": [
         "registry/walkdir@2.5.1/COPYING",
         "registry/walkdir@2.5.1/LICENSE-MIT",
         "registry/walkdir@2.5.1/UNLICENSE"
-      ]
+      ],
+      "license_choice_evidence": {
+        "repository": "BurntSushi/walkdir",
+        "ref": "2.5.1",
+        "path": "README.md",
+        "blob": "61390c787418cc2793ec7527501deb8f04e90f1d",
+        "disposition": "mit_election",
+        "summary": "Release README states alternative MIT or Unlicense terms."
+      }
     },
     {
       "package": "webbrowser@1.2.7",
@@ -1502,12 +1558,20 @@
     {
       "package": "winapi@0.3.9",
       "declared_license": "MIT/Apache-2.0",
-      "proposed_terms": "MIT/Apache-2.0 (retain both; verify upstream alternative wording)",
+      "proposed_terms": "MIT",
       "build_scope": "compiled_candidate",
       "notice_paths": [
         "registry/winapi@0.3.9/LICENSE-APACHE",
         "registry/winapi@0.3.9/LICENSE-MIT"
-      ]
+      ],
+      "license_choice_evidence": {
+        "repository": "retep998/winapi-rs",
+        "ref": "0.3.9",
+        "path": "build.rs",
+        "blob": "6220504953186f7f34af76489ffe69e7aefbeb42",
+        "disposition": "mit_election",
+        "summary": "Exact-version build source header expressly offers MIT or Apache-2.0 at the recipient's option."
+      }
     },
     {
       "package": "winapi-util@0.1.11",

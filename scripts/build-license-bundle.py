@@ -151,6 +151,24 @@ def verify_index(index, inventory, runtime, mappings, fonts, items):
                 or len(row["notice_paths"]) != len(expected_paths)
                 or not expected_paths <= set(items)):
             raise ValueError("redistribution index package evidence mismatch: "+key)
+        if "/" in row["declared_license"]:
+            evidence = row.get("license_choice_evidence")
+            if not isinstance(evidence, dict):
+                raise ValueError("legacy declaration evidence missing: "+key)
+            disposition = evidence.get("disposition")
+            if disposition == "mit_election":
+                choice_ok = row["proposed_terms"] == "MIT"
+            elif disposition == "retain_both_without_exclusive_election":
+                choice_ok = (row["declared_license"] == "MIT/Apache-2.0"
+                             and row["proposed_terms"] == "MIT and Apache-2.0 obligations retained conservatively; no exclusive election")
+            else:
+                choice_ok = False
+            blob = evidence.get("blob", "")
+            if (not choice_ok or not isinstance(blob, str) or len(blob) != 40
+                    or any(c not in "0123456789abcdef" for c in blob)
+                    or not all(isinstance(evidence.get(k), str) and evidence[k]
+                               for k in ("repository", "ref", "path", "summary"))):
+                raise ValueError("legacy declaration disposition mismatch: "+key)
     if not set(index["additional_attribution"]) <= set(items):
         raise ValueError("redistribution index additional attribution missing")
 
@@ -311,6 +329,23 @@ class BundleTests(unittest.TestCase):
                 verify_index(altered, inventory, runtime, [], [], {path:b"fixture"})
         with self.assertRaises(ValueError):
             verify_index(index, inventory, runtime, [], [], {})
+
+    def test_legacy_declaration_disposition(self):
+        pkg = {"name":"a","version":"1","license":"MIT/Apache-2.0","legal_files":[{"path":"LICENSE-MIT"},{"path":"LICENSE-APACHE"}]}
+        inventory = {"lock_sha256":"fixture","packages":[pkg]}
+        runtime = {"compiled_packages":[{"name":"a","version":"1"},{"name":"disc-archive","version":"0.1.0"}],"candidate_only_packages":[]}
+        paths = ["registry/a@1/LICENSE-MIT","registry/a@1/LICENSE-APACHE"]
+        items = {path:b"fixture" for path in paths}
+        evidence = {"repository":"example/repo","ref":"v1","path":"README.md","blob":"a"*40,"summary":"fixture","disposition":"mit_election"}
+        row = {"package":"a@1","declared_license":"MIT/Apache-2.0","proposed_terms":"MIT","build_scope":"compiled_candidate","notice_paths":paths,"license_choice_evidence":evidence}
+        index = {"schema":1,"lock_sha256":"fixture","distribution_approved":False,"packages":[row],"additional_attribution":[]}
+        verify_index(index, inventory, runtime, [], [], items)
+        for bad in ({**row,"license_choice_evidence":None},{**row,"proposed_terms":"Apache-2.0"},{**row,"license_choice_evidence":{**evidence,"blob":"invalid"}}):
+            with self.assertRaises(ValueError):
+                verify_index({**index,"packages":[bad]}, inventory, runtime, [], [], items)
+        both = {**row,"proposed_terms":"MIT and Apache-2.0 obligations retained conservatively; no exclusive election",
+                "license_choice_evidence":{**evidence,"disposition":"retain_both_without_exclusive_election"}}
+        verify_index({**index,"packages":[both]}, inventory, runtime, [], [], items)
 
     def test_path_validation(self):
         for name in ("../bad", "/bad", "a//b", "a\\b", "C:/bad", "a/./b"):
