@@ -1,4 +1,4 @@
-"""Preserve leading source-level legal notices from pinned Apache-scope candidates."""
+"""Preserve leading and non-leading source-level legal notices from pinned Apache-scope candidates."""
 import base64
 import hashlib
 import json
@@ -8,6 +8,8 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 LIMIT = 65536
+FULL_FILE_LIMIT = 16*1024*1024
+FULL_PACKAGE_LIMIT = 256*1024*1024
 SOURCE_SUFFIXES = {".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".inl", ".idl", ".s", ".asm"}
 COMMENT = re.compile(rb"\s*(/\*.*?\*/|(?://[^\n]*(?:\n|$))+)", re.S)
 LEGAL = re.compile(rb"copyright|SPDX-License-Identifier|licensed under|license, version|permission is hereby granted|redistribution and use|public\s+domain|without warranty", re.I)
@@ -36,12 +38,28 @@ def header_blocks(raw):
     return out, incomplete
 
 
+# Whole-file pass for line-start comments (including indentation and
+# contiguous line-comment groups). Deliberately not a language lexer; avoid
+# pretending that strings, macros, or arbitrary inline comments are parsed.
+FULL_COMMENT = re.compile(rb"^[ \t]*(/\*[\s\S]*?\*/|//[^\r\n]*(?:\r\n|\n|$)(?:[ \t]*//[^\r\n]*(?:\r\n|\n|$))*)", re.M)
+
+
+def source_blocks(raw):
+    leading, truncated = header_blocks(raw)
+    scan = raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
+    full = [m.group(1) for m in FULL_COMMENT.finditer(scan) if LEGAL.search(m.group(1))]
+    # Preserve the original leading scanner's exact blocks as well.
+    return list(dict.fromkeys(leading + full)), truncated, len(set(full)-set(leading))
+
+
 def package_report(directory):
     directory = directory.resolve()
     rows = {}
     count = 0
     scanned = 0
     incomplete = 0
+    full_scanned = 0
+    nonleading = 0
     for path in sorted(directory.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in SOURCE_SUFFIXES:
             continue
@@ -50,14 +68,19 @@ def package_report(directory):
         count += 1
         if count > 30000:
             raise ValueError("source notice file count exceeds bound")
-        # One extra byte identifies a prefix truncated at the stated bound.
+        if path.stat().st_size > FULL_FILE_LIMIT:
+            raise ValueError("full source notice file exceeds bound")
         with path.open("rb") as stream:
-            raw = stream.read(LIMIT+1)
+            raw = stream.read(FULL_FILE_LIMIT+1)
+        if len(raw) > FULL_FILE_LIMIT:
+            raise ValueError("full source notice file exceeds bound")
+        full_scanned += len(raw)
         scanned += min(len(raw), LIMIT)
-        if scanned > 256*1024*1024:
-            raise ValueError("source notice scan exceeds bound")
-        blocks, truncated = header_blocks(raw)
+        if full_scanned > FULL_PACKAGE_LIMIT:
+            raise ValueError("full source notice package exceeds bound")
+        blocks, truncated, additional = source_blocks(raw)
         incomplete += int(truncated)
+        nonleading += additional
         relative = path.relative_to(directory).as_posix()
         for block in blocks:
             key = digest(block)
@@ -73,6 +96,7 @@ def package_report(directory):
     if count == 0:
         raise ValueError("no source files inspected for package")
     return {"source_files":count, "prefix_bytes_scanned":scanned,
+            "full_source_bytes_scanned":full_scanned, "additional_full_scan_blocks":nonleading,
             "possibly_truncated_headers":incomplete,
             "notice_blocks":[{**row,"sources":sorted(row["sources"])}
                              for _,row in sorted(rows.items())]}
@@ -108,7 +132,7 @@ def report():
     if set(packages) != set(expected):
         raise ValueError("source notice candidate coverage mismatch")
     return {"schema":1,"lock_sha256":lock,
-            "scope":"Leading C/Rust-style comments in source files from all 12 pinned Apache-obligation candidates, at most 64 KiB per file; not proof of exact linkage or complete source compliance",
+            "scope":"Leading plus line-start C/Rust-style legal comments throughout selected source files from 12 pinned Apache-obligation candidates, up to 16 MiB per file and 256 MiB per package; not a language lexer or proof of exact linkage",
             "distribution_approved":False,"packages":packages}
 
 
@@ -119,5 +143,7 @@ def encode_report(value):
 def summary(value):
     return {key:{"source_files":row["source_files"],"notice_blocks":len(row["notice_blocks"]),
                  "possibly_truncated_headers":row["possibly_truncated_headers"],
-                 "prefix_bytes_scanned":row["prefix_bytes_scanned"]}
+                 "prefix_bytes_scanned":row["prefix_bytes_scanned"],
+                 "full_source_bytes_scanned":row["full_source_bytes_scanned"],
+                 "additional_full_scan_blocks":row["additional_full_scan_blocks"]}
             for key,row in sorted(value["packages"].items())}

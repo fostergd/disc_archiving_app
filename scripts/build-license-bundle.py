@@ -381,6 +381,27 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(match["sources"], ["a.rs","b.rs"])
             self.assertNotIn("fn a()", module["encode_report"](report).decode("utf-8"))
 
+    def test_apache_full_source_notice_collection(self):
+        module = runpy.run_path(str(ROOT / "scripts/collect-apache-source-notices.py"))
+        early = b"// Copyright fixture\r\n"
+        late = b"/* Copyright second\r\n * Licensed under Apache-2.0 */"
+        tail = b"// SPDX-License-Identifier: Apache-2.0\n"
+        raw = early + b"fn a() {}\n" + b"\n"*70000 + b"  " + late + b"\nfn b() {}\n    " + tail
+        blocks, truncated, additional = module["source_blocks"](raw)
+        self.assertIn(early, blocks)
+        self.assertIn(late, blocks)
+        self.assertIn(tail, blocks)
+        self.assertFalse(truncated)
+        self.assertEqual(additional, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"fixture.rs").write_bytes(raw)
+            report = module["package_report"](root)
+            self.assertEqual(report["full_source_bytes_scanned"], len(raw))
+            self.assertEqual(report["additional_full_scan_blocks"], 2)
+            self.assertEqual(len(report["notice_blocks"]), 3)
+            self.assertNotIn("fn b()", module["encode_report"](report).decode("utf-8"))
+
     def test_path_validation(self):
         for name in ("../bad", "/bad", "a//b", "a\\b", "C:/bad", "a/./b"):
             with self.assertRaises(ValueError):
