@@ -7,6 +7,8 @@ import tempfile
 import subprocess
 import unittest
 import zipfile
+import runpy
+from functools import lru_cache
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK_HASH = "60862ef1ad2cfab8812323835ad07f16294ccd4b09b6a2b32b7ea5dc5cccc567"
@@ -14,6 +16,7 @@ MANIFEST = "MANIFEST.json"
 EXTRA = {
     "attribution/embedded-evidence.json",
     "attribution/windows-redistribution-index.json",
+    "attribution/apache-source-notices.json",
     "attribution/EMBEDDED_ATTRIBUTION_REVIEW.md",
     "upstream/angle-7403dd2/LICENSE",
     "upstream/angle-7403dd2/provenance.json",
@@ -173,6 +176,14 @@ def verify_index(index, inventory, runtime, mappings, fonts, items):
         raise ValueError("redistribution index additional attribution missing")
 
 
+@lru_cache(maxsize=1)
+def apache_source_notices():
+    module = runpy.run_path(str(ROOT / "scripts/collect-apache-source-notices.py"))
+    report = module["report"]()
+    print("APACHE_SOURCE_NOTICE_SUMMARY " + json.dumps(module["summary"](report), sort_keys=True, separators=(",", ":")))
+    return module["encode_report"](report)
+
+
 def verify_bytes(items, expected):
     toolchain = toolchain_notices()
     baseline = load(ROOT / "docs/compliance/toolchain-notice-baseline.json")
@@ -209,6 +220,8 @@ def verify_bytes(items, expected):
                  load(ROOT / "docs/compliance/upstream/missing-registry-provenance.json")["mappings"],
                  load(ROOT / "docs/compliance/upstream/egui-0.31.1/provenance.json")["notices"],
                  items)
+    if items["attribution/apache-source-notices.json"] != apache_source_notices():
+        raise ValueError("Apache source notice report differs from pinned source")
     if not items["README.txt"].startswith(b"REVIEW ONLY"):
         raise ValueError("review-only warning missing")
 
@@ -259,6 +272,7 @@ def build(notice_dir, embedded, destination):
             raise ValueError("collected notice changed")
         items[name] = raw
     items["attribution/embedded-evidence.json"] = embedded.read_bytes()
+    items["attribution/apache-source-notices.json"] = apache_source_notices()
     items["attribution/windows-redistribution-index.json"] = (ROOT / "docs/compliance/windows-redistribution-index.json").read_bytes()
     items["attribution/EMBEDDED_ATTRIBUTION_REVIEW.md"] = (ROOT / "docs/compliance/EMBEDDED_ATTRIBUTION_REVIEW.md").read_bytes()
     for name in ("LICENSE", "provenance.json"):
@@ -346,6 +360,26 @@ class BundleTests(unittest.TestCase):
         both = {**row,"proposed_terms":"MIT and Apache-2.0 obligations retained conservatively; no exclusive election",
                 "license_choice_evidence":{**evidence,"disposition":"retain_both_without_exclusive_election"}}
         verify_index({**index,"packages":[both]}, inventory, runtime, [], [], items)
+
+    def test_apache_source_notice_collection(self):
+        module = runpy.run_path(str(ROOT / "scripts/collect-apache-source-notices.py"))
+        header = b"// Copyright fixture\r\n// Licensed under Apache-2.0\r\n"
+        blocks, incomplete = module["header_blocks"](header+b"\nfn fixture() {}\n// Copyright not leading\n")
+        self.assertEqual(blocks, [header])
+        self.assertFalse(incomplete)
+        self.assertEqual(module["header_blocks"](b"/* unrelated */\nint x;")[0], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"a.rs").write_bytes(header+b"fn a() {}")
+            (root/"b.rs").write_bytes(header+b"fn b() {}")
+            (root/"c.h").write_bytes(b"/* public domain */\n")
+            report = module["package_report"](root)
+            self.assertEqual(report["source_files"], 3)
+            self.assertEqual(len(report["notice_blocks"]), 2)
+            match = next(row for row in report["notice_blocks"] if row["text"] == header.decode("utf-8"))
+            self.assertEqual(match["sha256"], digest(header))
+            self.assertEqual(match["sources"], ["a.rs","b.rs"])
+            self.assertNotIn("fn a()", module["encode_report"](report).decode("utf-8"))
 
     def test_path_validation(self):
         for name in ("../bad", "/bad", "a//b", "a\\b", "C:/bad", "a/./b"):

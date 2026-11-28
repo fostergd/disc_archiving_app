@@ -1802,6 +1802,7 @@
     "attribution/EMBEDDED_ATTRIBUTION_REVIEW.md",
     "upstream/angle-7403dd2/LICENSE",
     "toolchain/distribution/COPYRIGHT.html",
-    "toolchain/distribution/COPYRIGHT-library.html"
+    "toolchain/distribution/COPYRIGHT-library.html",
+    "attribution/apache-source-notices.json"
   ]
 }
