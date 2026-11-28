@@ -3,11 +3,6 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-    inputs:
-      publish_preview:
-        description: Upload the Windows preview executable (requires available artifact quota)
-        type: boolean
-        default: false
 permissions:
   contents: read
   actions: read
@@ -48,6 +43,8 @@ jobs:
       - name: Run attribution parser regression tests before dependency builds
         shell: powershell
         run: |
+          python ./scripts/publish-public-preview.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Public preview gate regression failed' }
           python ./scripts/inspect-embedded-license-evidence.py --self-test
           if ($LASTEXITCODE -ne 0) { throw 'Attribution parser regression failed' }
           python ./scripts/build-license-bundle.py --self-test
@@ -128,11 +125,3 @@ jobs:
           # The expected native failure has been checked above; clear it for the runner's final exit-code check.
           $global:LASTEXITCODE = 0
           Write-Output 'Verified explicit publication request denied after successful candidate validation'
-      - name: Publish requested preview
-        if: ${{ github.event.repository.private && github.event_name == 'workflow_dispatch' && inputs.publish_preview }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: disc-archive-windows-x64-preview
-          path: ${{ runner.temp }}/das-portable
-          if-no-files-found: error
-          retention-days: 3

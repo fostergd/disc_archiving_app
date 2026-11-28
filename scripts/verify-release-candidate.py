@@ -298,6 +298,7 @@ if __name__=="__main__":
     parser.add_argument("--exposure-report",type=Path)
     parser.add_argument("--instruction-report",type=Path)
     parser.add_argument("--require-publication-approval",action="store_true")
+    parser.add_argument("--output",type=Path)
     args=parser.parse_args()
     if args.self_test:
         if not unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful():
@@ -330,6 +331,9 @@ if __name__=="__main__":
         report["redistribution_review_satisfied"]=redistribution_disposition(args.validated_notice_bundle.read_bytes(),runtime,baseline)
         if not report["redistribution_review_satisfied"]:
             report["publication_blockers"].append(REDISTRIBUTION_BLOCKER)
+        if args.output is not None:
+            with args.output.open("x",encoding="utf-8") as stream:
+                json.dump(report,stream,sort_keys=True)
         print("RELEASE_CANDIDATE_VERIFIED "+json.dumps(report,sort_keys=True,separators=(",",":")))
         print("PUBLICATION_BLOCKED")
         if args.require_publication_approval:

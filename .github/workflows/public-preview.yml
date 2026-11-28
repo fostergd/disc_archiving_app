@@ -1,0 +1,158 @@
+name: Publish reviewed public Windows preview
+on:
+  workflow_dispatch:
+    inputs:
+      expected_main_sha:
+        description: Exact 40-character main SHA with successful push CI
+        required: true
+        type: string
+      confirmation:
+        description: Type PUBLISH REVIEWED WINDOWS PREVIEW
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-windows-preview
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: ${{ github.repository == 'fostergd/disc_archiving_app' && github.ref == 'refs/heads/main' && github.actor == 'fostergd' && github.triggering_actor == 'fostergd' && !github.event.repository.private && inputs.expected_main_sha == github.sha && inputs.confirmation == 'PUBLISH REVIEWED WINDOWS PREVIEW' }}
+    runs-on: windows-2022
+    permissions:
+      contents: write
+      actions: read
+    env:
+      EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+      RELEASE_CONFIRMATION: ${{ inputs.confirmation }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify owner approval, exact main CI and legacy disposition
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python ./scripts/publish-public-preview.py --preflight
+          if ($LASTEXITCODE -ne 0) { throw 'Owner release preflight denied' }
+      - name: Screen full reachable Git history (counts only)
+        shell: powershell
+        run: |
+          python ./scripts/audit-reachable-history.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'History audit self-test failed' }
+          python ./scripts/audit-reachable-history.py
+          if ($LASTEXITCODE -ne 0) { throw 'History screen requires review' }
+      - name: Inspect legacy public release without executing or uploading assets
+        if: ${{ github.repository == 'fostergd/disc_archiving_app' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !github.event.repository.private }}
+        shell: powershell
+        run: |
+          python ./scripts/audit-legacy-preview.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Legacy preview audit regression failed' }
+          python ./scripts/audit-legacy-preview.py
+          if ($LASTEXITCODE -ne 0) { throw 'Legacy preview identity review failed' }
+      - name: Review accessible Actions history and artifact inventory (read only)
+        if: ${{ github.repository == 'fostergd/disc_archiving_app' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !github.event.repository.private }}
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python ./scripts/audit-actions-history.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Actions history audit regression failed' }
+          python ./scripts/audit-actions-history.py
+          if ($LASTEXITCODE -ne 0) { throw 'Actions history audit tool failed' }
+      - run: rustup toolchain install 1.100.0-x86_64-pc-windows-msvc --profile minimal
+      - name: Run attribution parser regression tests before dependency builds
+        shell: powershell
+        run: |
+          python ./scripts/publish-public-preview.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Public preview gate regression failed' }
+          python ./scripts/inspect-embedded-license-evidence.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Attribution parser regression failed' }
+          python ./scripts/build-license-bundle.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Notice bundle regression failed' }
+          python ./scripts/inspect-release-runtime.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Runtime evidence regression failed' }
+          python ./scripts/inspect-rust-library-notices.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Rust library notice parser regression failed' }
+      - name: Inventory exact Windows dependency licenses (no artifact upload)
+        shell: powershell
+        run: ./scripts/inventory-windows-licenses.ps1 -OutputDirectory (Join-Path $env:RUNNER_TEMP 'das-license-review')
+      - name: Collect and validate pinned upstream notice evidence (no upload)
+        shell: powershell
+        run: ./scripts/collect-windows-license-evidence.ps1 -OutputDirectory (Join-Path $env:RUNNER_TEMP 'das-notice-evidence')
+      - run: cargo test --locked --all-targets --features gui
+      - name: Build locked release and capture Cargo build-script outputs
+        shell: powershell
+        run: |
+          python ./scripts/inspect-embedded-license-evidence.py --capture-release-build --build-messages (Join-Path $env:RUNNER_TEMP 'das-release-build.jsonl')
+          if ($LASTEXITCODE -ne 0) { throw 'Locked release build failed' }
+      - name: Inspect embedded fonts, SQLite and generated binding evidence (no upload)
+        shell: powershell
+        run: |
+          python ./scripts/inspect-embedded-license-evidence.py --build-messages (Join-Path $env:RUNNER_TEMP 'das-release-build.jsonl') --output-directory (Join-Path $env:RUNNER_TEMP 'das-embedded-evidence')
+          if ($LASTEXITCODE -ne 0) { throw 'Embedded attribution evidence failed' }
+      - name: Inspect actual compiled dependency candidates and executable imports
+        shell: powershell
+        run: |
+          python ./scripts/inspect-release-runtime.py --build-messages (Join-Path $env:RUNNER_TEMP 'das-release-build.jsonl') --output (Join-Path $env:RUNNER_TEMP 'das-runtime-evidence.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Runtime evidence inspection failed' }
+      - name: Screen newly built Windows executables without execution (counts only)
+        shell: powershell
+        run: |
+          python ./scripts/audit-legacy-preview.py --current-release-directory target/release --runtime-report (Join-Path $env:RUNNER_TEMP 'das-runtime-evidence.json') --output (Join-Path $env:RUNNER_TEMP 'das-exposure.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Current binary exposure review failed' }
+      - name: Correlate binary pattern with independently verified instruction boundaries
+        if: ${{ github.repository == 'fostergd/disc_archiving_app' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !github.event.repository.private }}
+        shell: powershell
+        run: |
+          python ./scripts/review-binary-instructions.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Instruction evidence regression failed' }
+          rustup component add llvm-tools --toolchain 1.100.0-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned LLVM review tool unavailable' }
+          $sysroot = (rustc +1.100.0-x86_64-pc-windows-msvc --print sysroot).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned LLVM sysroot unavailable' }
+          $objdump = Join-Path $sysroot 'lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-objdump.exe'
+          if (-not (Test-Path -LiteralPath $objdump -PathType Leaf)) { throw 'Pinned llvm-objdump missing' }
+          python ./scripts/review-binary-instructions.py --current-release-directory target/release --objdump $objdump --include-legacy --output (Join-Path $env:RUNNER_TEMP 'das-instructions.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Instruction evidence collection incomplete' }
+      - name: Inspect pinned Rust standard library copyright declarations
+        shell: powershell
+        run: |
+          python ./scripts/inspect-rust-library-notices.py
+          if ($LASTEXITCODE -ne 0) { throw 'Rust library copyright review failed' }
+      - name: Assemble and validate review-only license bundle (no upload)
+        shell: powershell
+        run: |
+          python ./scripts/build-license-bundle.py --notice-directory (Join-Path $env:RUNNER_TEMP 'das-notice-evidence') --embedded-report (Join-Path $env:RUNNER_TEMP 'das-embedded-evidence/embedded-evidence.json') --output (Join-Path $env:RUNNER_TEMP 'THIRD_PARTY_LICENSES.zip')
+          if ($LASTEXITCODE -ne 0) { throw 'Review notice bundle validation failed' }
+      - run: target/release/disc-archive.exe --help
+      - name: Verify GUI executable exists
+        run: if (-not (Test-Path target/release/disc-archive-studio.exe)) { throw 'GUI executable missing' }
+      - name: Assemble and validate portable preview
+        shell: powershell
+        run: |
+          ./scripts/build-and-test-portable.ps1 -Destination (Join-Path $env:RUNNER_TEMP 'das-portable') -NoticeBundle (Join-Path $env:RUNNER_TEMP 'THIRD_PARTY_LICENSES.zip')
+          ./scripts/new-preview-zip.ps1 -PackageDirectory (Join-Path $env:RUNNER_TEMP 'das-portable') -OutputDirectory (Join-Path $env:RUNNER_TEMP 'das-zip-validation') -RequireNoticeBundle
+      - name: Bind final portable ZIP to inspected executables and verify publication hold
+        shell: powershell
+        run: |
+          python ./scripts/verify-release-candidate.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Release candidate regression failed' }
+          python ./scripts/verify-release-candidate.py --directory (Join-Path $env:RUNNER_TEMP 'das-zip-validation') --runtime-report (Join-Path $env:RUNNER_TEMP 'das-runtime-evidence.json') --validated-notice-bundle (Join-Path $env:RUNNER_TEMP 'THIRD_PARTY_LICENSES.zip') --exposure-report (Join-Path $env:RUNNER_TEMP 'das-exposure.json') --instruction-report (Join-Path $env:RUNNER_TEMP 'das-instructions.json') --output (Join-Path $env:RUNNER_TEMP 'das-candidate.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Release candidate identity failed' }
+          $denied = @(python ./scripts/verify-release-candidate.py --directory (Join-Path $env:RUNNER_TEMP 'das-zip-validation') --runtime-report (Join-Path $env:RUNNER_TEMP 'das-runtime-evidence.json') --validated-notice-bundle (Join-Path $env:RUNNER_TEMP 'THIRD_PARTY_LICENSES.zip') --exposure-report (Join-Path $env:RUNNER_TEMP 'das-exposure.json') --instruction-report (Join-Path $env:RUNNER_TEMP 'das-instructions.json') --require-publication-approval)
+          $deniedExit = $LASTEXITCODE
+          if ($deniedExit -ne 1 -or $denied -cnotcontains 'PUBLICATION_BLOCKED' -or @($denied | Where-Object { $_ -cmatch '^RELEASE_CANDIDATE_VERIFIED ' }).Count -ne 1) { throw 'Explicit publication denial regression failed' }
+          # The expected native failure has been checked above; clear it for the runner's final exit-code check.
+          $global:LASTEXITCODE = 0
+          Write-Output 'Verified explicit publication request denied after successful candidate validation'
+      - name: Publish only the verified candidate through a new draft
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python ./scripts/publish-public-preview.py --directory (Join-Path $env:RUNNER_TEMP 'das-zip-validation') --candidate-report (Join-Path $env:RUNNER_TEMP 'das-candidate.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Public preview gate failed; inspect any new draft before retrying' }
