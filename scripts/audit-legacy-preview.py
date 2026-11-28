@@ -215,7 +215,7 @@ def registry_candidates(runtime_report):
     return packages
 
 
-def inspect_current(directory, runtime_report=None):
+def inspect_current(directory, runtime_report=None, output=None):
     entries = []
     emails = set()
     for name in sorted(n for n in PAYLOAD if n.endswith(".exe")):
@@ -237,6 +237,9 @@ def inspect_current(directory, runtime_report=None):
               "publication_approved": False}
     if runtime_report is not None:
         report["email_source_comparison"] = compare_email_sources(emails, registry_candidates(runtime_report))
+    if output is not None:
+        with output.open("x",encoding="utf-8") as stream:
+            json.dump(report,stream,sort_keys=True)
     print("CURRENT_BINARY_EXPOSURE_REVIEW " + json.dumps(report, sort_keys=True, separators=(",", ":")))
     if any(row["pattern_counts"][k] for row in entries for k in ("private_key","github_token","aws_key")):
         raise ValueError("possible credential in current executable; review required")
@@ -358,13 +361,14 @@ if __name__ == "__main__":
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--current-release-directory", type=Path)
     parser.add_argument("--runtime-report", type=Path)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.self_test:
         if not unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful():
             raise SystemExit(1)
     elif args.current_release_directory:
         try:
-            inspect_current(args.current_release_directory, args.runtime_report)
+            inspect_current(args.current_release_directory, args.runtime_report, args.output)
         except (ValueError, OSError):
             print("CURRENT_BINARY_EXPOSURE_REVIEW_INCOMPLETE: review required")
             raise SystemExit(1) from None

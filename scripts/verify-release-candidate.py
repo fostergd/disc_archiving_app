@@ -16,8 +16,8 @@ PAYLOAD = {"disc-archive.exe", "disc-archive-studio.exe", "README.md",
            "THIRD_PARTY_LICENSES.zip"}
 BINARIES = {"disc-archive.exe", "disc-archive-studio.exe"}
 MAX_ZIP = 128*1024*1024
-REQUIRED_BLOCKERS = {"final_redistribution_review", "binary_pattern_disposition",
-                     "legacy_release_disposition", "owner_release_authorization"}
+REQUIRED_BLOCKERS = {"final_redistribution_review", "legacy_release_disposition", "owner_release_authorization"}
+BINARY_BLOCKER = "binary_pattern_disposition"
 
 
 def digest(raw):
@@ -79,13 +79,63 @@ def verify_package(raw, sidecar, runtime, expected_docs, expected_notice_bundle)
             "distribution_approved":False}
 
 
+def binary_disposition(candidate, exposure, instructions):
+    """Reviewed incidental-byte policy, not blanket privacy clearance."""
+    if exposure is None or instructions is None:
+        return False
+    try:
+        if exposure["publication_approved"] is not False or instructions["distribution_approved"] is not False:
+            return False
+        rows = exposure["entries"]
+        decoded = instructions["current"]
+        if len(rows) != 2 or len(decoded) != 2 or {r["name"] for r in rows} != BINARIES or {r["name"] for r in decoded} != BINARIES:
+            return False
+        by_name = {r["name"]:r for r in decoded}
+        for row in rows:
+            name = row["name"]
+            evidence = by_name[name]
+            counts = row["pattern_counts"]
+            classes = row["review_classes"]
+            context = row["email_binary_context"]
+            expected_hash = candidate["payload_sha256"][name]
+            if row["sha256"] != expected_hash or evidence["sha256"] != expected_hash:
+                return False
+            if set(counts) != {"private_key","github_token","aws_key","private_ip","local_user_path","email"}:
+                return False
+            if any(type(n) is not int or n < 0 for n in counts.values()):
+                return False
+            if any(counts[k] for k in ("private_key","github_token","aws_key","private_ip")):
+                return False
+            if set(classes) - {"email_unclassified","hosted_runner_registry_prefix","hosted_runner_toolchain_prefix"}:
+                return False
+            if classes.get("email_unclassified",0) != counts["email"] or sum(classes.get(k,0) for k in ("hosted_runner_registry_prefix","hosted_runner_toolchain_prefix")) != counts["local_user_path"]:
+                return False
+            n = counts["email"]
+            if n not in (0,1) or context["counts_agree"] is not True or context["original_pattern_occurrences"] != n or context["context_occurrences"] != n:
+                return False
+            if context["context_counts"] != ({"byte_executable_section_other_boundaries":1} if n else {}):
+                return False
+            if evidence["occurrences"] != n or evidence["instruction_evidence"] != ({"crosses_verified_instruction_boundary":1} if n else {}):
+                return False
+        source = exposure["email_source_comparison"]
+        total = source["distinct_email_patterns"]
+        return (total == int(any(r["pattern_counts"]["email"] for r in rows))
+                and source["distinct_patterns_without_candidate_source_match"] == total
+                and source["distinct_patterns_with_candidate_source_match"] == 0
+                and source["matching_candidate_packages"] == []
+                and source["scanned_bytes"] > 0 and source["skipped_files"] == 0)
+    except (KeyError,TypeError,ValueError):
+        return False
+
+
 def validate_hold(hold):
     if (hold.get("schema")!=1 or hold.get("repository")!=REPO
             or hold.get("distribution_approved") is not False
             or not isinstance(hold.get("blockers"),list)
             or any(not isinstance(x,str) or not re.fullmatch(r"[a-z_]+",x) for x in hold["blockers"])
             or len(hold["blockers"]) != len(REQUIRED_BLOCKERS)
-            or set(hold["blockers"]) != REQUIRED_BLOCKERS):
+            or set(hold["blockers"]) != REQUIRED_BLOCKERS
+            or hold.get("binary_policy") != "reviewed_instruction_boundary_v1"):
         raise ValueError("invalid or changed publication hold; new gate implementation required")
     return hold["blockers"]
 
@@ -146,9 +196,30 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"differs from validated archive"):
             verify_package(changed,changed_sidecar,runtime,docs,bundle)
 
+    def test_binary_disposition(self):
+        raw,sidecar,runtime,docs,bundle=self.fixture()
+        candidate=verify_package(raw,sidecar,runtime,docs,bundle)
+        rows=[]
+        decoded=[]
+        for name in sorted(BINARIES):
+            sha=candidate["payload_sha256"][name]
+            rows.append({"name":name,"sha256":sha,
+                         "pattern_counts":{"private_key":0,"github_token":0,"aws_key":0,"private_ip":0,"local_user_path":2,"email":1},
+                         "review_classes":{"email_unclassified":1,"hosted_runner_registry_prefix":2},
+                         "email_binary_context":{"counts_agree":True,"original_pattern_occurrences":1,"context_occurrences":1,
+                                                 "context_counts":{"byte_executable_section_other_boundaries":1}}})
+            decoded.append({"name":name,"sha256":sha,"occurrences":1,"instruction_evidence":{"crosses_verified_instruction_boundary":1}})
+        exposure={"publication_approved":False,"entries":rows,"email_source_comparison":{"distinct_email_patterns":1,"distinct_patterns_without_candidate_source_match":1,"distinct_patterns_with_candidate_source_match":0,"matching_candidate_packages":[],"scanned_bytes":100,"skipped_files":0}}
+        instructions={"distribution_approved":False,"current":decoded}
+        self.assertTrue(binary_disposition(candidate,exposure,instructions))
+        self.assertFalse(binary_disposition(candidate,exposure,None))
+        self.assertFalse(binary_disposition(candidate,exposure,{**instructions,"current":[{**decoded[0],"sha256":"0"*64},decoded[1]]}))
+        self.assertFalse(binary_disposition(candidate,exposure,{**instructions,"current":[{**decoded[0],"instruction_evidence":{"unresolved_disassembly":1}},decoded[1]]}))
+        self.assertFalse(binary_disposition(candidate,{**exposure,"entries":[{**rows[0],"pattern_counts":{**rows[0]["pattern_counts"],"private_ip":1}},rows[1]]},instructions))
+
     def test_hold(self):
         blockers=sorted(REQUIRED_BLOCKERS)
-        hold={"schema":1,"repository":REPO,"distribution_approved":False,"blockers":blockers}
+        hold={"schema":1,"repository":REPO,"distribution_approved":False,"blockers":blockers,"binary_policy":"reviewed_instruction_boundary_v1"}
         self.assertEqual(validate_hold(hold),blockers)
         for change in ({"distribution_approved":True},{"blockers":[]},{"repository":"other/repo"},
                        {"blockers":blockers[:-1]},{"blockers":blockers+blockers[:1]},
@@ -163,6 +234,8 @@ if __name__=="__main__":
     parser.add_argument("--directory",type=Path)
     parser.add_argument("--runtime-report",type=Path)
     parser.add_argument("--validated-notice-bundle",type=Path)
+    parser.add_argument("--exposure-report",type=Path)
+    parser.add_argument("--instruction-report",type=Path)
     parser.add_argument("--require-publication-approval",action="store_true")
     args=parser.parse_args()
     if args.self_test:
@@ -181,7 +254,17 @@ if __name__=="__main__":
         report=verify_package(zip_path.read_bytes(),sidecar.read_bytes(),runtime,docs,
                               args.validated_notice_bundle.read_bytes())
         hold=json.loads((ROOT/"docs/compliance/public-release-hold.json").read_text(encoding="utf-8"))
-        report["publication_blockers"]=validate_hold(hold)
+        report["publication_blockers"]=list(validate_hold(hold))
+        def optional_report(path):
+            if path is None or not path.is_file():
+                return None
+            if path.stat().st_size > 1024*1024:
+                raise ValueError("binary report exceeds bound")
+            return json.loads(path.read_text(encoding="utf-8"))
+        report["binary_pattern_disposition_satisfied"]=binary_disposition(
+            report,optional_report(args.exposure_report),optional_report(args.instruction_report))
+        if not report["binary_pattern_disposition_satisfied"]:
+            report["publication_blockers"].append(BINARY_BLOCKER)
         print("RELEASE_CANDIDATE_VERIFIED "+json.dumps(report,sort_keys=True,separators=(",",":")))
         print("PUBLICATION_BLOCKED")
         if args.require_publication_approval:

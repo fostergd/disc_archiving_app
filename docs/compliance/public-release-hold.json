@@ -5,10 +5,10 @@
   "channel": "unsigned Windows x64 preview",
   "blockers": [
     "final_redistribution_review",
-    "binary_pattern_disposition",
     "legacy_release_disposition",
     "owner_release_authorization"
   ],
-  "historical_review": "82 completed run attempts screened in CI 46171639981; 1 active at checkpoint; artifact inventory empty; deleted/inaccessible material not established",
-  "policy": "No publication from this record. A separately reviewed release gate and explicit owner approval are required."
+  "historical_review": "83 completed run attempts screened in CI 46172754960; 1 active at checkpoint; artifact inventory empty; deleted/inaccessible material not established",
+  "policy": "No publication from this record. A separately reviewed release gate and explicit owner approval are required.",
+  "binary_policy": "reviewed_instruction_boundary_v1"
 }

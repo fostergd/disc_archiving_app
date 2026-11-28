@@ -81,7 +81,7 @@ jobs:
       - name: Screen newly built Windows executables without execution (counts only)
         shell: powershell
         run: |
-          python ./scripts/audit-legacy-preview.py --current-release-directory target/release --runtime-report (Join-Path $env:RUNNER_TEMP 'das-runtime-evidence.json')
+          python ./scripts/audit-legacy-preview.py --current-release-directory target/release --runtime-report (Join-Path $env:RUNNER_TEMP 'das-runtime-evidence.json') --output (Join-Path $env:RUNNER_TEMP 'das-exposure.json')
           if ($LASTEXITCODE -ne 0) { throw 'Current binary exposure review failed' }
       - name: Correlate binary pattern with independently verified instruction boundaries
         if: ${{ github.repository == 'fostergd/disc_archiving_app' && github.ref == 'refs/heads/main' && github.event_name == 'push' && !github.event.repository.private }}
@@ -95,7 +95,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Pinned LLVM sysroot unavailable' }
           $objdump = Join-Path $sysroot 'lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-objdump.exe'
           if (-not (Test-Path -LiteralPath $objdump -PathType Leaf)) { throw 'Pinned llvm-objdump missing' }
-          python ./scripts/review-binary-instructions.py --current-release-directory target/release --objdump $objdump --include-legacy
+          python ./scripts/review-binary-instructions.py --current-release-directory target/release --objdump $objdump --include-legacy --output (Join-Path $env:RUNNER_TEMP 'das-instructions.json')
           if ($LASTEXITCODE -ne 0) { throw 'Instruction evidence collection incomplete' }
       - name: Inspect pinned Rust standard library copyright declarations
         shell: powershell
@@ -120,9 +120,9 @@ jobs:
         run: |
           python ./scripts/verify-release-candidate.py --self-test
           if ($LASTEXITCODE -ne 0) { throw 'Release candidate regression failed' }
-          python ./scripts/verify-release-candidate.py --directory (Join-Path $env:RUNNER_TEMP 'das-zip-validation') --runtime-report (Join-Path $env:RUNNER_TEMP 'das-runtime-evidence.json') --validated-notice-bundle (Join-Path $env:RUNNER_TEMP 'THIRD_PARTY_LICENSES.zip')
+          python ./scripts/verify-release-candidate.py --directory (Join-Path $env:RUNNER_TEMP 'das-zip-validation') --runtime-report (Join-Path $env:RUNNER_TEMP 'das-runtime-evidence.json') --validated-notice-bundle (Join-Path $env:RUNNER_TEMP 'THIRD_PARTY_LICENSES.zip') --exposure-report (Join-Path $env:RUNNER_TEMP 'das-exposure.json') --instruction-report (Join-Path $env:RUNNER_TEMP 'das-instructions.json')
           if ($LASTEXITCODE -ne 0) { throw 'Release candidate identity failed' }
-          $denied = @(python ./scripts/verify-release-candidate.py --directory (Join-Path $env:RUNNER_TEMP 'das-zip-validation') --runtime-report (Join-Path $env:RUNNER_TEMP 'das-runtime-evidence.json') --validated-notice-bundle (Join-Path $env:RUNNER_TEMP 'THIRD_PARTY_LICENSES.zip') --require-publication-approval)
+          $denied = @(python ./scripts/verify-release-candidate.py --directory (Join-Path $env:RUNNER_TEMP 'das-zip-validation') --runtime-report (Join-Path $env:RUNNER_TEMP 'das-runtime-evidence.json') --validated-notice-bundle (Join-Path $env:RUNNER_TEMP 'THIRD_PARTY_LICENSES.zip') --exposure-report (Join-Path $env:RUNNER_TEMP 'das-exposure.json') --instruction-report (Join-Path $env:RUNNER_TEMP 'das-instructions.json') --require-publication-approval)
           $deniedExit = $LASTEXITCODE
           if ($deniedExit -ne 1 -or $denied -cnotcontains 'PUBLICATION_BLOCKED' -or @($denied | Where-Object { $_ -cmatch '^RELEASE_CANDIDATE_VERIFIED ' }).Count -ne 1) { throw 'Explicit publication denial regression failed' }
           # The expected native failure has been checked above; clear it for the runner's final exit-code check.

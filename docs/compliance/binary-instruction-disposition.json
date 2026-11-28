@@ -1,0 +1,39 @@
+{
+  "source_commit": "ab45f4bdf781ecfef461ef9656e8b1680d5acea7",
+  "run_id": 46172754960,
+  "job_id": 141064617155,
+  "disposition": "incidental machine-code byte pattern supported; conditional technical disposition, not comprehensive privacy clearance",
+  "current": [
+    {
+      "name": "disc-archive.exe",
+      "sha256": "218ac05f6ae0f0133cbb4a16c6e7cea4cad652c7c11679e4bc27dd1afc0d163e"
+    },
+    {
+      "name": "disc-archive-studio.exe",
+      "sha256": "8b58e3aa87ae9e391e9c9bbdb7d07d7bd50581053efe9a08a1421a6de4796cd8"
+    }
+  ],
+  "legacy": [
+    {
+      "name": "disc-archive.exe",
+      "sha256": "c9d0e9896038fe59a77ed2294a3f53b74ca7394ca61a8c050cf10428ffccb529"
+    },
+    {
+      "name": "disc-archive-studio.exe",
+      "sha256": "6371344c7faaa16202db9fc7135e291f346970fdbb45afa6a493d1e1b2c013fc"
+    }
+  ],
+  "each_sample": {
+    "occurrences": 1,
+    "instruction_evidence": {
+      "crosses_verified_instruction_boundary": 1
+    }
+  },
+  "source_comparison": {
+    "scanned_bytes": 151921043,
+    "distinct_patterns": 1,
+    "matching_patterns": 0,
+    "skipped_files": 0
+  },
+  "future_policy": "Require exact candidate SHA binding to fresh counts-only exposure and instruction reports; restore binary blocker for missing, changed or unresolved evidence. No new release approved."
+}

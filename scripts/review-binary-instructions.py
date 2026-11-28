@@ -140,7 +140,7 @@ def classify_binary(path, objdump):
             "occurrences":count,"instruction_evidence":dict(sorted(counts.items()))}
 
 
-def inspect(directory, objdump, include_legacy):
+def inspect(directory, objdump, include_legacy, output=None):
     names = ("disc-archive.exe","disc-archive-studio.exe")
     report = {"scope":"x64 exception-table function mapping and independently byte-verified linear instruction decoding; evidence only, not automatic clearance",
               "distribution_approved":False,"current":[classify_binary(directory/n,objdump) for n in names],
@@ -161,6 +161,9 @@ def inspect(directory, objdump, include_legacy):
                     path.write_bytes(z.read(name))
                     report["legacy"].append(classify_binary(path,objdump))
             report["legacy_status"] = "inspected"
+    if output is not None:
+        with output.open("x",encoding="utf-8") as stream:
+            json.dump(report,stream,sort_keys=True)
     print("BINARY_INSTRUCTION_EVIDENCE "+json.dumps(report,sort_keys=True,separators=(",",":")))
 
 
@@ -212,13 +215,14 @@ if __name__ == "__main__":
     parser.add_argument("--current-release-directory",type=Path)
     parser.add_argument("--objdump",type=Path)
     parser.add_argument("--include-legacy",action="store_true")
+    parser.add_argument("--output",type=Path)
     args = parser.parse_args()
     if args.self_test:
         if not unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful():
             raise SystemExit(1)
     elif args.current_release_directory and args.objdump:
         try:
-            inspect(args.current_release_directory,args.objdump,args.include_legacy)
+            inspect(args.current_release_directory,args.objdump,args.include_legacy,args.output)
         except (ValueError,OSError,struct.error,zipfile.BadZipFile):
             print("BINARY_INSTRUCTION_EVIDENCE_INCOMPLETE: review required")
             raise SystemExit(1) from None
