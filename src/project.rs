@@ -44,6 +44,18 @@ impl Project {
         Ok(())
     }
 }
+/// Normalize a user-chosen project filename, without modifying the parent directory.
+pub fn normalized_save_path(path:&Path)->Result<PathBuf>{
+    let name=path.file_name().context("Choose a project filename")?;
+    let mut stem=Path::new(name);
+    while stem.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("json")||ext.eq_ignore_ascii_case("das")){
+        stem=Path::new(stem.file_stem().context("Invalid project filename")?);
+    }
+    let mut name=stem.as_os_str().to_os_string();
+    if name.is_empty(){bail!("Choose a project filename");}
+    name.push(".json.das");
+    Ok(path.with_file_name(name))
+}
 // Write to a temporary sibling, flush it, and publish without overwriting.
 // A failed save never replaces an earlier project.
 pub fn save(path:&Path,p:&Project)->Result<()>{
@@ -74,10 +86,24 @@ mod tests{
         editing::set_lock(p.plan.as_mut().unwrap(),1,true).unwrap();p
     }
     #[test]fn roundtrip_and_no_clobber(){
-        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("archive.das.json");
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("archive.json.das");
         let p=sample();save(&path,&p).unwrap();let before=std::fs::read(&path).unwrap();
         let q=load(&path).unwrap();assert_eq!(serde_json::to_value(&p).unwrap(),serde_json::to_value(&q).unwrap());
         assert!(save(&path,&Project::default()).is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
+    }
+    #[test]fn preferred_filename_and_legacy_readability(){
+        let dir=tempfile::tempdir().unwrap();
+        for name in ["archive","archive.json","archive.das","archive.das.json","archive.json.das","archive.JSON.DAS","archive.json.das.das"]{
+            assert_eq!(normalized_save_path(&dir.path().join(name)).unwrap(),dir.path().join("archive.json.das"));
+        }
+        assert_eq!(normalized_save_path(&dir.path().join("archive.v2")).unwrap(),dir.path().join("archive.v2.json.das"));
+        let legacy=dir.path().join("legacy.das.json");
+        save(&legacy,&sample()).unwrap();
+        assert!(load(&legacy).is_ok());
+        let preferred=normalized_save_path(&legacy).unwrap();
+        save(&preferred,&load(&legacy).unwrap()).unwrap();
+        assert!(legacy.exists());
+        assert!(save(&preferred,&sample()).is_err());
     }
     #[test]fn storage_roundtrip_and_legacy_default(){
         let dir=tempfile::tempdir().unwrap();

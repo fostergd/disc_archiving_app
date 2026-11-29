@@ -127,10 +127,10 @@ impl Studio{
     fn save_project_dialog(&mut self,ctx:&egui::Context){
         match self.snapshot(){
             Ok(project)=>{
-                let mut dialog=rfd::FileDialog::new().add_filter("Archive project",&["json"]).set_file_name("archive.das.json");
+                let mut dialog=rfd::FileDialog::new().add_filter("Disc Archive project",&["das"]).set_file_name("archive.json.das");
                 if let Some(parent)=self.project_path.as_ref().and_then(|p|p.parent()){dialog=dialog.set_directory(parent);}
                 if let Some(path)=dialog.save_file(){
-                    self.spawn(ctx,move||{disc_archive::project::save(&path,&project)?;Ok(Work::Saved(path))});
+                    self.spawn(ctx,move||{let path=disc_archive::project::normalized_save_path(&path)?;disc_archive::project::save(&path,&project)?;Ok(Work::Saved(path))});
                 }
             }
             Err(e)=>{self.status=format!("{e:#}");self.status_error=true;}
@@ -224,7 +224,7 @@ impl Studio{
                 if ui.add(primary_button("Start selecting files").min_size(egui::vec2(180.0,40.0))).clicked(){self.tab=0;}
                 let can_open=!self.dirty&&self.plan.is_none()&&self.inventory.is_none();
                 if ui.add_enabled(can_open,egui::Button::new("Open saved project").min_size(egui::vec2(170.0,40.0))).clicked(){
-                    if let Some(path)=rfd::FileDialog::new().add_filter("Archive project",&["json"]).pick_file(){
+                    if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){
                         self.spawn(ctx,move||{let project=disc_archive::project::load(&path)?;Ok(Work::Project(path,project))});
                     }
                 }
@@ -305,7 +305,7 @@ impl Studio{
         ui.heading("2. Import a project snapshot");
         ui.horizontal_wrapped(|ui|{
             if ui.button("Import saved project").clicked(){
-                if let Some(project)=rfd::FileDialog::new().add_filter("Archive project",&["json"]).pick_file(){
+                if let Some(project)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){
                     let path=path.clone();
                     self.spawn(ctx,move||{let p=disc_archive::project::load(&project)?;let mut db=Catalog::open(&path,true)?;let id=db.import(&p)?;Ok(Work::CatalogImported(id,db.projects()?))});
                 }
@@ -385,7 +385,9 @@ impl Studio{
             }
         });
         ui.heading("2. Assign images to recorders");
-        ui.label("Each assignment needs an exact recorder, ISO, preparation manifest and approved image checksum.");
+        ui.label("Concurrent recording: assign one distinct verified ISO to each recorder (1 to 16 recorders). Each assignment needs an exact recorder, preparation manifest and approved image checksum.");
+        ui.strong(format!("{} recorder assignments",self.burn_requests.len()));
+        ui.weak("Independent workers run concurrently after explicit batch authorization. Physical multi-drive acceptance is still pending.");
         if self.drives.is_none(){ui.label("Refresh recorders to see currently detected devices.");}
         let mut changed=false;
         if ui.button("Load explicit batch assignments (JSON)").clicked(){
@@ -396,7 +398,7 @@ impl Studio{
                 }
             }
         }
-        if ui.add_enabled(self.burn_requests.len()<16,egui::Button::new("Add recorder assignment")).clicked(){
+        if ui.add_enabled(self.burn_requests.len()<16,egui::Button::new("Add recorder assignment (parallel burn)")).clicked(){
             self.burn_requests.push(batch::Request{recorder:String::new(),image:PathBuf::new(),manifest:PathBuf::new(),sha256:String::new()});changed=true;
         }
         if ui.button("Refresh recorders").clicked(){self.refresh_drive_snapshot(ctx);return;}
@@ -549,6 +551,7 @@ impl Studio{
         ui.label(egui::RichText::new("OPTICAL MEDIA / DEVICES").small().weak().strong());
         ui.heading("Optical drives and inserted media");
         ui.label("Read-only snapshot. Refresh after changing media. No writing or eject controls are available.");
+        if ui.button("Open Disc planner / Follow inserted media").clicked(){self.tab=1;return;}
         if ui.button("Refresh recorders and media").clicked(){
             self.refresh_drive_snapshot(ctx);return;
         }
@@ -806,13 +809,14 @@ impl Studio{
     }
     fn detected_media_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         studio_card(ui,|ui|{
-            ui.heading("Use inserted media");
-            ui.label("Refresh to inspect recorders. Applying a medium reads its actual writable sectors again; no recording occurs.");
-            if ui.button("Refresh recorders and media").clicked(){self.refresh_drive_snapshot(ctx);return;}
-            if ui.checkbox(&mut self.follow_media,"Follow inserted media (read-only checks every 15 seconds)").changed(){
+            ui.heading("Inserted media / automatic capacity");
+            ui.label("Use the selected recorder's reported writable space. This is read-only; no recording occurs.");
+            if ui.checkbox(&mut self.follow_media,"Follow inserted media").changed(){
                 self.media_checked=None;self.media_message.clear();
                 if !self.follow_media{self.auto_replan_media=false;}
             }
+            ui.weak("Read-only refresh every 15 seconds while Disc planner is open.");
+            if ui.button("Refresh recorders and media").clicked(){self.refresh_drive_snapshot(ctx);return;}
             let auto_allowed=self.auto_replan_allowed();
             if !auto_allowed{self.auto_replan_media=false;}
             if ui.add_enabled(self.follow_media&&auto_allowed,egui::Checkbox::new(&mut self.auto_replan_media,"Automatically replan unlocked discs before image/burn work")).changed(){
@@ -825,6 +829,9 @@ impl Studio{
             }
             let Some(d)=&self.drives else{ui.label("No recorder snapshot yet. Refresh to select a recorder.");return;};
             let previous=self.planning_recorder.clone();
+            if self.planning_recorder.is_none()&&d.recorders.len()==1{
+                self.planning_recorder=Some(d.recorders[0].id.clone());
+            }
             let selected=self.planning_recorder.as_ref().and_then(|id|d.recorders.iter().find(|r|&r.id==id));
             let name=selected.map(|r|format!("{} {}",r.product,r.paths.join(", "))).unwrap_or_else(||"Select recorder".into());
             egui::ComboBox::from_id_salt("planning_recorder").selected_text(name).show_ui(ui,|ui|{
@@ -836,7 +843,9 @@ impl Studio{
             let reserve=self.plan.as_ref().map(|p|p.reserve).or_else(||self.reserve.trim().parse().ok());
             let estimate=self.planning_recorder.as_ref().zip(reserve).and_then(|(id,reserve)|disc_archive::optical::planning_capacity(d,id,reserve).ok());
             if let Some(bytes)=estimate{
-                ui.strong(format!("Reported writable capacity: {}",gb(bytes)));
+                let medium=self.planning_recorder.as_ref().and_then(|id|d.recorders.iter().find(|r|&r.id==id)).and_then(|r|r.media.as_ref()).map(|m|m.type_name()).unwrap_or("Unknown");
+                ui.strong(format!("{medium} | {} writable",gb(bytes)));
+                if let Some(reserve)=reserve{ui.label(format!("{} after planner reserve",gb(bytes.saturating_sub(reserve))));}
                 if let Some(p)=&self.plan{
                     let mismatch=p.discs.iter().filter(|disc|disc.capacity!=bytes).count();
                     if mismatch>0{ui.colored_label(ui.visuals().warn_fg_color,format!("{mismatch} planned discs use a different capacity. Review locked discs and regenerate any affected images."));}
@@ -884,16 +893,17 @@ impl Studio{
     }
     fn planner_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         workspace_heading(ui,"02 / DISC PLANNER","Plan your optical archive","Choose media, compare distribution methods and review every assigned file before creating images.");
+        // The recorder controls must appear in the first visible portion of the planner.
         if ui.available_width()>=850.0{
             ui.columns(2,|cols|{
                 self.planner_media_ui(&mut cols[0],ctx);
-                self.planner_readiness_ui(&mut cols[1]);
+                self.detected_media_ui(&mut cols[1],ctx);
             });
         }else{
-            self.planner_readiness_ui(ui);
+            self.detected_media_ui(ui,ctx);
             self.planner_media_ui(ui,ctx);
         }
-        self.detected_media_ui(ui,ctx);
+        self.planner_readiness_ui(ui);
         let Some(p)=self.plan.as_mut() else{return;};
         ui.add_space(8.0);
         let assigned:usize=p.discs.iter().map(|d|d.files.len()).sum();
@@ -1086,7 +1096,7 @@ impl Studio{
             ui.add_enabled_ui(self.worker.is_none(),|ui|{
                 ui.horizontal_wrapped(|ui|{
                     ui.menu_button("Project",|ui|{
-                    if ui.add_enabled(!self.dirty&&self.plan.is_none()&&self.inventory.is_none(),egui::Button::new("Open project")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Archive project",&["json"]).pick_file(){self.spawn(ctx,move||{let project=disc_archive::project::load(&path)?;Ok(Work::Project(path,project))});}}
+                    if ui.add_enabled(!self.dirty&&self.plan.is_none()&&self.inventory.is_none(),egui::Button::new("Open project")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){self.spawn(ctx,move||{let project=disc_archive::project::load(&path)?;Ok(Work::Project(path,project))});}}
                     if ui.button("Save new project revision").clicked(){self.save_project_dialog(ctx);}
                     if ui.button("Close project").clicked(){self.tab=5;}
                     if ui.add_enabled(self.plan.is_none()&&self.inventory.is_none()&&self.sources.is_empty(),egui::Button::new("Load inventory")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){

@@ -28,14 +28,14 @@ Start at Overview and follow the grouped sidebar. Project commands are consolida
 disc-archive.exe scan "D:\Videos" --output inventory.json --hash
 disc-archive.exe plan inventory.json --output plan.json --mode hybrid
 disc-archive.exe validate plan.json
-disc-archive.exe project-pack inventory.json plan.json --output archive.das.json
+disc-archive.exe project-pack inventory.json plan.json --output archive.json.das
 disc-archive.exe image-prepare plan.json 1 --output disc001.prepared.json
 disc-archive.exe image-create plan.json 1 --output DISC_001.iso
 disc-archive.exe image-verify disc001.prepared.json DISC_001.iso
 disc-archive.exe drives
 disc-archive.exe jobs-create jobs.sqlite
 disc-archive.exe catalog-create archive.sqlite
-disc-archive.exe catalog-import archive.sqlite archive.das.json
+disc-archive.exe catalog-import archive.sqlite archive.json.das
 ```
 
 Use --help on individual subcommands for arguments. Physical operations are deliberately not included as runnable examples; follow the acceptance checklist first.
@@ -62,9 +62,9 @@ GUI preview: cargo run --features gui --bin disc-archive-studio. Windows CI buil
 
 Phase 3B: searchable full inventory, exclusion browsing, report-only SHA-256 duplicate groups, unsaved-plan close confirmation, worker-based plan export, and safeguards against replacing an open plan. Loaded plans are conservatively marked unsaved. GUI behavior requires interactive Windows acceptance; duplicate detection never deletes or excludes files automatically.
 
-Phase 4A: versioned .das.json project snapshots store source selections, filters, hashing preference, capacity settings, inventory, and plan including locks and assignments. Save Project As writes a new revision without replacing an existing file; temporary sibling files are flushed before publication. Open Project requires an empty workspace. Projects validate inventory/plan agreement and reject unknown versions. CLI: project-pack inventory.json plan.json --output archive.das.json, project-check archive.das.json, project-extract archive.das.json --plan restored.json. Project paths are local/private. Burn progress and SQLite catalog integration remain future work.
+Phase 4A: versioned .json.das project snapshots store source selections, filters, hashing preference, capacity settings, inventory, and plan including locks and assignments. Save Project As writes a new revision without replacing an existing file; temporary sibling files are flushed before publication. Open Project requires an empty workspace. Projects validate inventory/plan agreement and reject unknown versions. CLI: project-pack inventory.json plan.json --output archive.json.das, project-check archive.json.das, project-extract archive.json.das --plan restored.json. Project paths are local/private. Burn progress and SQLite catalog integration remain future work.
 
-Phase 4B.1: local bundled SQLite catalog, with transactional imports of validated project snapshots, project listing and paginated literal substring searches across archive paths and stored hashes. `catalog-create archive.sqlite`, `catalog-import archive.sqlite archive.das.json`, `catalog-projects archive.sqlite`, `catalog-search archive.sqlite Movie --limit 100 --offset 0`. Each import creates a distinct snapshot, not an update or duplicate-removal operation. Assignments are explicitly planned/unassigned, never evidence of burning. Source access is unnecessary for catalog searches. Catalog GUI and physical verification status are subsequent increments. SQLite is bundled, so no separately installed database server is required. Catalogs contain private source paths.
+Phase 4B.1: local bundled SQLite catalog, with transactional imports of validated project snapshots, project listing and paginated literal substring searches across archive paths and stored hashes. `catalog-create archive.sqlite`, `catalog-import archive.sqlite archive.json.das`, `catalog-projects archive.sqlite`, `catalog-search archive.sqlite Movie --limit 100 --offset 0`. Each import creates a distinct snapshot, not an update or duplicate-removal operation. Assignments are explicitly planned/unassigned, never evidence of burning. Source access is unnecessary for catalog searches. Catalog GUI and physical verification status are subsequent increments. SQLite is bundled, so no separately installed database server is required. Catalogs contain private source paths.
 
 Phase 4B.2: the desktop Catalog tab creates and opens local SQLite catalogs, imports saved projects or the current plan as distinct snapshots, filters by project, and searches literal paths or hashes in 100-result pages. Database operations run on the existing background worker. All catalog records remain planned/unassigned until optical recording and verification are implemented. GUI interaction still requires Windows acceptance.
 
@@ -117,3 +117,6 @@ The inspected x64 CLI and GUI import vcruntime140.dll and Windows Universal CRT/
 
 ## Public Windows preview release
 Public binary release is manual and owner-only. Follow PUBLICATION_CHECKLIST.md. The public workflow rebuilds and checks the exact approved main SHA after successful push CI, rechecks the legacy preview's draft/empty asset state, and verifies a new draft's ZIP and checksum by server metadata and downloaded byte comparison before publication. No Actions artifact upload or automatic release. Do not use the historical legacy preview (missing accompanying notices). The release is unsigned and not yet interactively or physically accepted.
+
+
+New desktop project saves use `name.json.das` (JSON content, `.das` final extension). The Open/Import project dialogs accept both `.das` and historical `.json` project files. Existing files are not renamed automatically. The CLI `project-pack --output` continues to honor its explicitly supplied output filename.
