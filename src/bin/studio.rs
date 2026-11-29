@@ -1463,8 +1463,23 @@ fn navigation_preserves_every_workspace(){
     assert_eq!(ids,vec![0,1,2,4,6,7,8,9,10,11,12]);
     assert_eq!(Studio::default().tab,11);
 }
+fn studio_icon()->egui::IconData{
+    egui::IconData{rgba:include_bytes!(concat!(env!("OUT_DIR"),"/studio.rgba")).to_vec(),width:64,height:64}
+}
+#[cfg(test)]
+#[test]
+fn generated_icon_has_expected_dimensions_and_ico_entries(){
+    let icon=studio_icon();
+    assert_eq!((icon.width,icon.height,icon.rgba.len()),(64,64,64*64*4));
+    let ico=include_bytes!(concat!(env!("OUT_DIR"),"/studio.ico"));
+    assert_eq!(&ico[..6],&[0,0,1,0,5,0]);
+    for (i,size) in [16u8,24,32,48,64].into_iter().enumerate(){
+        assert_eq!(ico[6+i*16],size);
+        assert_eq!(ico[7+i*16],size);
+    }
+}
 fn main()->eframe::Result<()>{
-    eframe::run_native("Disc Archive Studio",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1200.,850.]).with_min_inner_size([800.,600.]),..Default::default()},Box::new(|cc|{apply_theme(&cc.egui_ctx,Appearance::Dark);Ok(Box::<Studio>::default())}))
+    eframe::run_native("Disc Archive Studio",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1200.,850.]).with_min_inner_size([800.,600.]).with_icon(std::sync::Arc::new(studio_icon())),..Default::default()},Box::new(|cc|{apply_theme(&cc.egui_ctx,Appearance::Dark);Ok(Box::<Studio>::default())}))
 }
 
  // A count match alone is not authorization: bind every displayed preview to its target and checksum.
