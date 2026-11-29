@@ -125,8 +125,9 @@ try {
     if (-not $format.IsCurrentMediaSupported($rec)) { throw 'Unsupported current medium' }
     $kind = [int]$format.CurrentPhysicalMediaType
     if ($kind -ne [int]$env:DAS_BURN_MEDIA -or $kind -notin @(2,6,8,9,11,18)) { throw 'Media type changed or is not supported write-once media' }
-    if (-not $format.MediaPhysicallyBlank -or -not $format.MediaHeuristicallyBlank) { throw 'Medium is not blank' }
-    if ([int]$format.CurrentMediaStatus -ne 2) { throw 'Unsafe media status' }
+    if (-not $format.MediaPhysicallyBlank) { throw 'Drive does not report physically blank media' }
+    $mediaStatus = [int]$format.CurrentMediaStatus
+    if (($mediaStatus -band 2) -eq 0 -or ($mediaStatus -band (-bnot 10)) -ne 0) { throw ('Unsafe media status: 0x{0:X4}' -f $mediaStatus) }
     $free = [long]$format.FreeSectorsOnMedia
     if ($free -le 0 -or $free -gt [long]$format.TotalSectorsOnMedia -or ($bytes / 2048) -gt $free) { throw 'Insufficient writable capacity' }
     $format.ForceMediaToBeClosed = $true

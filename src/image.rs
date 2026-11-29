@@ -2,14 +2,14 @@
 use super::*;
 use serde::Serialize;
 
-#[derive(Debug,Serialize,Deserialize)]
+#[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct PreparedFile {
     pub source:PathBuf,
     pub archive:String,
     pub bytes:u64,
     pub sha256:String,
 }
-#[derive(Debug,Serialize,Deserialize)]
+#[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct PreparedDisc {
     pub number:usize,
     pub label:String,

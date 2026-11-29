@@ -44,15 +44,21 @@ pub fn execute(requests:Vec<Request>,journal:&Path,confirmation:&str,progress:im
     validate(&requests,confirmation)?;
     // Validate all input manifests and paths before launching any worker.
     let journal=journal.canonicalize()?;
-    drop(crate::jobs::Journal::open(&journal)?);
+    let history=crate::jobs::Journal::open(&journal)?;
     let mut images=HashSet::new();
-    let mut prepared=std::collections::HashMap::new();
+    let mut prepared:std::collections::HashMap<String,(PathBuf,crate::image::PreparedDisc)>=std::collections::HashMap::new();
     for r in &requests{
         let image=r.image.canonicalize()?;
         if !images.insert(image.to_string_lossy().to_lowercase()){bail!("Use distinct image paths for simultaneous jobs");}
         let manifest:crate::image::PreparedDisc=serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&r.manifest)?))?;
+        history.check_overlap(&manifest)?;
+        for (_,prior) in prepared.values(){
+            if let Some(path)=crate::jobs::overlap(prior,&manifest){bail!("Duplicate file across batch assignments: {path}");}
+            if prior.number==manifest.number||prior.label.eq_ignore_ascii_case(&manifest.label){bail!("Duplicate disc number or label across batch assignments");}
+        }
         prepared.insert(r.recorder.clone(),(image,manifest));
     }
+    drop(history);
     let settings=crate::storage::current();
     Ok(run_workers(requests,|r|crate::storage::scoped(settings.clone(),||{
         let (image,manifest)=&prepared[&r.recorder];

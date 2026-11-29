@@ -23,12 +23,85 @@ impl RecorderGuard{
         Ok(Self{_file:file})
     }
 }
-#[derive(Debug,Serialize)]
+#[derive(Debug,Clone,Serialize)]
 pub struct Job{
     pub id:i64,pub recorder:String,pub image:String,pub sha256:String,pub disc_number:i64,
     pub label:String,pub state:String,pub detail:String,pub started:String,pub finished:Option<String>,pub reconciliation:Option<String>,pub reconciled_at:Option<String>,pub verification_status:Option<String>,
 }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,serde::Deserialize)]
+pub struct Link{pub path:std::path::PathBuf,pub identity:String}
+#[derive(Debug,Clone)]
+pub struct ArchiveRecord{pub job:Job,pub manifest:Option<crate::image::PreparedDisc>}
+#[derive(Debug)]
+pub struct Snapshot{pub link:Link,pub records:Vec<ArchiveRecord>}
+impl Snapshot{
+    pub fn jobs(&self)->Vec<Job>{self.records.iter().map(|r|r.job.clone()).collect()}
+}
+impl Link{
+    pub fn validate(&self)->Result<()>{
+        if !self.path.is_absolute()||self.identity.len()!=32||!self.identity.bytes().all(|b|b.is_ascii_hexdigit()){
+            bail!("Invalid project journal link");
+        }
+        Ok(())
+    }
+    pub fn open(&self)->Result<Journal>{
+        self.validate()?;
+        let j=Journal::open(&self.path)?;
+        if j.identity()?!=self.identity{bail!("Linked journal identity mismatch; restore the original journal");}
+        Ok(j)
+    }
+    pub fn snapshot(&self)->Result<Snapshot>{self.open()?.snapshot(&self.path)}
+}
+pub fn overlap(a:&crate::image::PreparedDisc,b:&crate::image::PreparedDisc)->Option<String>{
+    let paths:std::collections::HashSet<_>=a.files.iter().map(|f|f.archive.to_lowercase()).collect();
+    let sources:std::collections::HashSet<_>=a.files.iter().map(|f|f.source.to_string_lossy().to_lowercase()).collect();
+    b.files.iter().find(|f|paths.contains(&f.archive.to_lowercase())||sources.contains(&f.source.to_string_lossy().to_lowercase())).map(|f|f.archive.clone())
+}
 impl Journal{
+    // Stable identity survives reopening and copying the journal as a backup.
+    // Keep schema version compatible with previous readers.
+    fn identity(&self)->Result<String>{
+        self.db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS journal_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), token TEXT NOT NULL); INSERT OR IGNORE INTO journal_identity VALUES (1,lower(hex(randomblob(16)))); COMMIT;")?;
+        Ok(self.db.query_row("SELECT token FROM journal_identity WHERE singleton=1",[],|r|r.get(0))?)
+    }
+    pub fn snapshot(&self,path:&Path)->Result<Snapshot>{
+        let link=Link{path:path.canonicalize()?,identity:self.identity()?};link.validate()?;
+        let mut records=Vec::new();
+        let mut q=self.db.prepare("SELECT json FROM manifests WHERE attempt_id=?1")?;
+        for job in self.list()?{
+            let manifest=match q.query_row([job.id],|r|r.get::<_,String>(0)){
+                Ok(json)=>{let m=serde_json::from_str(&json)?;crate::image::validate_manifest(&m)?;Some(m)}
+                Err(rusqlite::Error::QueryReturnedNoRows)=>None,
+                Err(e)=>return Err(e.into()),
+            };
+            records.push(ArchiveRecord{job,manifest});
+        }
+        Ok(Snapshot{link,records})
+    }
+    // Check the live journal, not a stale GUI list. Written and unreconciled
+    // attempts block duplicate archive paths or source paths regardless of
+    // disc number, recorder, latest readback result or filename casing.
+    pub fn check_overlap(&self,manifest:&crate::image::PreparedDisc)->Result<()>{
+        crate::image::validate_manifest(manifest)?;
+        let mut q=self.db.prepare("SELECT a.id,a.label,m.json FROM attempts a LEFT JOIN manifests m ON m.attempt_id=a.id WHERE a.state='written_unverified' OR (a.state IN ('in_progress','outcome_unknown') AND NOT EXISTS(SELECT 1 FROM reconciliations r WHERE r.attempt_id=a.id))")?;
+        let mut rows=q.query([])?;
+        while let Some(row)=rows.next()?{
+            let id:i64=row.get(0)?;let label:String=row.get(1)?;let json:Option<String>=row.get(2)?;
+            let json=json.context(format!("Attempt #{id} ({label}) has no bound manifest; inspect journal before continuing"))?;
+            let prior:crate::image::PreparedDisc=serde_json::from_str(&json)?;
+            crate::image::validate_manifest(&prior)?;
+            if let Some(path)=overlap(&prior,manifest){bail!("Already written or unresolved: {path} in attempt #{id} ({label}); review the project disc history");}
+            if prior.number==manifest.number||prior.label.eq_ignore_ascii_case(&manifest.label){bail!("Disc number or label already used by attempt #{id} ({label}); review project disc history");}
+        }
+        Ok(())
+    }
+    pub(crate) fn begin_bound(&self,recorder:&str,image:&Path,sha256:&str,manifest:&crate::image::PreparedDisc)->Result<i64>{
+        let tx=rusqlite::Transaction::new_unchecked(&self.db,rusqlite::TransactionBehavior::Immediate)?;
+        self.check_overlap(manifest)?;
+        let id=self.begin(recorder,image,sha256,manifest.number,&manifest.label)?;
+        self.bind_manifest(id,manifest)?;
+        tx.commit()?;Ok(id)
+    }
     pub fn create(path:&Path)->Result<Self>{
         std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
         let db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -173,4 +246,29 @@ mod tests{
     let j=Journal::open(&p).unwrap();
     assert_eq!(j.list().unwrap()[0].reconciliation.as_deref(),Some("Inspected and removed media"));
     assert!(j.begin("DRIVE-A",Path::new("image.iso"),&h,1,"DISC_001").is_ok());
+}
+
+#[cfg(test)]
+#[test]fn project_link_and_repeat_guard(){
+    use crate::image::{PreparedDisc,PreparedFile};
+    let t=tempfile::tempdir().unwrap();let path=t.path().join("archive.sqlite.daj");
+    let j=Journal::create(&path).unwrap();let h="a".repeat(64);
+    let m=PreparedDisc{number:1,label:"DISC_001".into(),capacity:10000,reserve:0,estimated_used:2048,files:vec![PreparedFile{source:"source.bin".into(),archive:"Media/file.bin".into(),bytes:1,sha256:h.clone()}]};
+    let link=j.snapshot(&path).unwrap().link;
+    let id=j.begin_bound("A",Path::new("image.iso"),&h,&m).unwrap();
+    let mut next=m.clone();next.number=2;next.label="DISC_002".into();
+    assert!(j.begin_bound("B",Path::new("other.iso"),&h,&next).is_err());
+    j.finish(id,true,"written").unwrap();drop(j);
+    let j=link.open().unwrap();assert!(j.check_overlap(&next).is_err());
+    j.record_readback(id,"A",false,"mismatch").unwrap();
+    assert!(j.check_overlap(&next).is_err());
+    j.record_readback(id,"A",true,"matched").unwrap();
+    let snap=link.snapshot().unwrap();
+    assert_eq!(snap.records[0].job.verification_status.as_deref(),Some("content_verified"));
+    assert_eq!(snap.records[0].manifest.as_ref().unwrap().files[0].archive,"Media/file.bin");
+    next.files[0].archive="Media/other.bin".into();next.files[0].source="other.bin".into();
+    assert!(j.check_overlap(&next).is_ok());
+    let wrong=t.path().join("wrong.sqlite");Journal::create(&wrong).unwrap();
+    let wrong=Link{path:wrong.canonicalize().unwrap(),identity:link.identity.clone()};
+    assert!(wrong.open().is_err());
 }

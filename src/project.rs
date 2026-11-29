@@ -18,13 +18,16 @@ pub struct Project {
     pub plan:Option<Plan>,
     #[serde(default)]
     pub storage:crate::storage::Settings,
+    #[serde(default)]
+    pub recording_history:Option<crate::jobs::Link>,
 }
 impl Default for Project {
-    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default()}}
+    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None}}
 }
 impl Project {
     pub fn validate(&self)->Result<()>{
         self.storage.validate()?;
+        if let Some(link)=&self.recording_history{link.validate()?;}
         if self.version!=PROJECT_VERSION{bail!("Unsupported project version {}",self.version);}
         if self.name.trim().is_empty(){bail!("Project name cannot be empty");}
         if self.capacities.is_empty()||self.capacities.iter().any(|&c|c<=self.reserve){bail!("Invalid project capacities");}
@@ -113,4 +116,15 @@ mod tests{
         let mut p=sample();p.plan.as_mut().unwrap().discs.clear();assert!(p.validate().is_err());
         let mut p=sample();p.version+=1;assert!(p.validate().is_err());
     }
+}
+
+#[cfg(test)]
+#[test]fn recording_history_link_roundtrip(){
+    let t=tempfile::tempdir().unwrap();let journal=t.path().join("archive.sqlite.daj");
+    let j=crate::jobs::Journal::create(&journal).unwrap();
+    let mut p=Project::default();p.recording_history=Some(j.snapshot(&journal).unwrap().link);
+    let file=t.path().join("archive.json.das");save(&file,&p).unwrap();
+    assert_eq!(load(&file).unwrap().recording_history,p.recording_history);
+    let mut json=serde_json::to_value(&p).unwrap();json.as_object_mut().unwrap().remove("recording_history");
+    assert!(serde_json::from_value::<Project>(json).unwrap().recording_history.is_none());
 }

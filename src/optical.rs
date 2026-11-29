@@ -30,10 +30,21 @@ impl Media{
         match self.physical_type{2=>"CD-R",6=>"DVD+R",8=>"DVD+R DL",9=>"DVD-R",11=>"DVD-R DL",18=>"BD-R",_=>"Other / unsupported"}
     }
     pub fn write_once(&self)->bool{matches!(self.physical_type,2|6|8|9|11|18)}
-    pub fn blank_candidate(&self)->bool{
-        self.supported&&self.write_once()&&self.physically_blank&&self.heuristically_blank
-        &&self.free_sectors>0&&self.total_sectors>=self.free_sectors
-        &&self.status==2 // require explicit IMAPI blank state
+    // IMAPI status is a bitmask, not an exclusive enumeration. Require
+    // the blank bit and permit only the final-session informational bit;
+    // reject all other flags, including appendable or overwrite-only.
+    pub fn rejection(&self)->Option<String>{
+        if !self.supported{return Some("IMAPI does not support this medium".into());}
+        if !self.write_once(){return Some(format!("Physical type {} ({}) is not supported write-once media",self.physical_type,self.type_name()));}
+        if !self.physically_blank{return Some("Drive does not report physically blank media".into());}
+        if self.status&2==0 || self.status& !0x000a !=0{return Some(format!("IMAPI status 0x{:04X}: requires blank bit and no unsafe or conflicting flags",self.status));}
+        if self.free_sectors<=0||self.total_sectors<self.free_sectors{return Some(format!("Invalid sector counts: {} free / {} total",self.free_sectors,self.total_sectors));}
+        if self.free_bytes().is_none(){return Some("Reported capacity overflow".into());}
+        None
+    }
+    pub fn blank_candidate(&self)->bool{self.rejection().is_none()}
+    pub fn details(&self)->String{
+        format!("{} (type {}) | supported: {} | physically blank: {} | heuristically blank: {} | status 0x{:04X} | sectors {} free / {} total",self.type_name(),self.physical_type,self.supported,self.physically_blank,self.heuristically_blank,self.status,self.free_sectors,self.total_sectors)
     }
     pub fn fits_image(&self,bytes:u64)->bool{
         self.blank_candidate()&&bytes>0&&bytes%2048==0&&self.free_bytes().is_some_and(|free|bytes<=free)
@@ -48,7 +59,7 @@ pub fn planning_capacity(d:&Discovery,id:&str,reserve:u64)->Result<u64>{
     d.validate()?;
     let r=d.recorders.iter().find(|r|r.id==id).context("Selected recorder not found")?;
     let m=r.media.as_ref().context("Selected recorder has no inspected medium")?;
-    if !m.blank_candidate(){bail!("Selected medium is not eligible blank write-once media");}
+    if let Some(reason)=m.rejection(){bail!("Media not eligible: {reason}; {}",m.details());}
     let bytes=m.free_bytes().context("Invalid reported capacity")?;
     if bytes<=reserve{bail!("Reported writable capacity does not exceed planner reserve");}
     Ok(bytes)
@@ -93,6 +104,13 @@ mod tests{
         for n in [2,6,8,9,11,18]{assert!(media(n).blank_candidate());}
         for n in [0,1,3,4,5,7,10,12,13,14,15,16,17,19,20,21,22]{assert!(!media(n).blank_candidate());}
         let mut m=media(18);m.physically_blank=false;assert!(!m.blank_candidate());
+        let mut m=media(18);m.heuristically_blank=false;m.status=0x000a;
+        assert!(m.blank_candidate());assert!(m.rejection().is_none());
+        for status in [0x0003,0x0006,0x0402,0x0802,0x1002,0x2002,0x4002,0x8002,0x0102]{
+            m.status=status;assert!(!m.blank_candidate());assert!(m.rejection().is_some());
+        }
+        m.status=2;m.free_sectors=23_652_352;m.total_sectors=23_652_352;
+        assert_eq!(m.free_bytes(),Some(48_440_016_896));assert!(m.blank_candidate());
         let mut m=media(18);m.free_sectors=-1;assert_eq!(m.free_bytes(),None);assert!(!m.blank_candidate());
         let mut m=media(18);m.status=0x8000;assert!(!m.blank_candidate());
         let m=media(18);assert_eq!(m.free_bytes(),Some(204800));
@@ -107,7 +125,8 @@ mod tests{
         for kind in [5,7,10,13,19]{assert!(!media(kind).write_once());}
         let script=include_str!("imapi_burn.ps1");
         assert!(script.contains("@(2,6,8,9,11,18)"));
-        assert!(script.contains("CurrentMediaStatus -ne 2"));
+        assert!(script.contains("$mediaStatus -band 2"));
+        assert!(script.contains("$mediaStatus -band (-bnot 10)"));
     }
     #[test]fn empty_discovery_and_duplicate_ids(){
         let d:Discovery=serde_json::from_str(r#"{"recorders":[],"errors":[]}"#).unwrap();d.validate().unwrap();
@@ -131,7 +150,8 @@ fn eligible<'a>(d:&'a Discovery,id:&str,bytes:u64)->Result<&'a Media>{
     d.validate()?;
     let r=d.recorders.iter().find(|r|r.id==id).context("Selected recorder not found")?;
     let m=r.media.as_ref().context("Selected recorder has no inspected medium")?;
-    if !m.fits_image(bytes){bail!("Selected medium is not an eligible blank write-once disc or lacks capacity");}
+    if let Some(reason)=m.rejection(){bail!("Media not eligible: {reason}; {}",m.details());}
+    if !m.fits_image(bytes){bail!("Invalid image length or insufficient writable capacity; {}",m.details());}
     Ok(m)
 }
 pub fn burn_preview(manifest:&crate::image::PreparedDisc,image:&std::path::Path,id:&str)->Result<BurnPreview>{
@@ -330,8 +350,7 @@ pub fn burn_logged_with_progress(journal:&crate::jobs::Journal,manifest:&crate::
     validate_authorization(id,hash,confirmation)?;
     let image=image.canonicalize()?;
     let _guard=crate::jobs::RecorderGuard::acquire(id)?;
-    let attempt=journal.begin(id,&image,hash,manifest.number,&manifest.label)?;
-    journal.bind_manifest(attempt,manifest)?;
+    let attempt=journal.begin_bound(id,&image,hash,manifest)?;
     match burn(manifest,&image,id,hash,confirmation,progress){
         Ok(receipt)=>{journal.finish(attempt,true,"Native writer returned successfully; physical readback pending")?;progress(BurnStage::WrittenUnverified);Ok(receipt)}
         Err(e)=>{journal.finish(attempt,false,&format!("{e:#}"))?;Err(e)}
