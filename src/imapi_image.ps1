@@ -15,6 +15,8 @@ public static class DasStream {
         try {
             using (FileStream output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
                 long total = 0;
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                Console.WriteLine("DAS_IMAGE_PROGRESS 0 " + expected.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 while (total < expected) {
                     int request = (int)Math.Min(buffer.Length, expected-total);
                     Marshal.WriteInt32(count, 0);
@@ -23,6 +25,11 @@ public static class DasStream {
                     if (read <= 0 || read > request) throw new IOException("Unexpected image stream length");
                     output.Write(buffer, 0, read);
                     total += read;
+                    if (timer.ElapsedMilliseconds >= 250 || total == expected) {
+                        Console.WriteLine("DAS_IMAGE_PROGRESS " + total.ToString(System.Globalization.CultureInfo.InvariantCulture) + " " + expected.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                        Console.Out.Flush();
+                        timer.Restart();
+                    }
                 }
                 Marshal.WriteInt32(count, 0);
                 stream.Read(buffer, 1, count);

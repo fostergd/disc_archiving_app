@@ -120,3 +120,5 @@ Public binary release is manual and owner-only. Follow PUBLICATION_CHECKLIST.md.
 
 
 New desktop project saves use `name.json.das` (JSON content, `.das` final extension). The Open/Import project dialogs accept both `.das` and historical `.json` project files. Existing files are not renamed automatically. The CLI `project-pack --output` continues to honor its explicitly supplied output filename.
+
+Activity reporting: the desktop status area shows the active stage and elapsed time, with byte/file progress when known and a measured stage-only ETA when enough byte samples are available. Optical write estimates cover data transfer only; finalization and readback remain separate. Unknown totals and stalled measurements do not receive a fabricated ETA.

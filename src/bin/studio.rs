@@ -13,6 +13,8 @@ struct Studio {
     sources:Vec<PathBuf>, source_text:String, extensions:String, exclusions:String, hash:bool,
     capacities:String, reserve:String, strategy:Strategy, inventory:Option<Inventory>, plan:Option<Plan>,
     comparison:Vec<editing::Summary>, worker:Option<Receiver<Work>>, status:String, selected:Option<usize>,
+    activity:Option<std::sync::Arc<std::sync::Mutex<disc_archive::progress::Snapshot>>>, activity_started:Option<std::time::Instant>,
+    burn_meters:std::collections::BTreeMap<String,disc_archive::progress::Snapshot>,
     pattern:String, move_path:String, destination:usize, search:String, planner_folder:Option<String>, tab:usize,
     inventory_stale:bool, inventory_search:String, duplicate_groups:Vec<Vec<String>>, dirty:bool, close_prompt:bool,
     project_name:String, project_path:Option<PathBuf>, status_error:bool,
@@ -22,7 +24,7 @@ struct Studio {
 impl Default for Studio {
     fn default()->Self{Self{burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,sources:vec![],source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
-        worker:None,status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,project_name:"Untitled archive".into(),project_path:None,status_error:false,image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
+        worker:None,activity:None,activity_started:None,burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,project_name:"Untitled archive".into(),project_path:None,status_error:false,image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
 fn caps(text:&str)->anyhow::Result<Vec<u64>> {let v=text.split(',').map(|s|s.trim().parse::<u64>()).collect::<Result<Vec<_>,_>>()?;Ok(v)}
 fn save_new<T:serde::Serialize>(path:PathBuf,value:&T)->anyhow::Result<()>{
@@ -40,7 +42,7 @@ impl Studio{
         self.invalidate_burn_preview();
         self.verify_confirm=false;
         self.job_recorder.clear();
-        self.spawn(ctx,move||Ok(Work::Drives(disc_archive::optical::discover()?)));
+        self.spawn_named(ctx,"Detecting optical recorders",move||Ok(Work::Drives(disc_archive::optical::discover()?)));
     }
     fn media_reserve(&self)->Option<u64>{
         self.plan.as_ref().map(|p|p.reserve).or_else(||self.reserve.trim().parse().ok())
@@ -69,7 +71,7 @@ impl Studio{
         let strategy=self.strategy;
         let pattern=self.pattern.clone();
         self.media_checked=Some(Instant::now());
-        self.spawn(ctx,move||{
+        self.spawn_named(ctx,"Checking inserted media",move||{
             let d=match disc_archive::optical::discover(){
                 Ok(d)=>d,Err(e)=>return Ok(Work::MonitorFailed(format!("{e:#}")))
             };
@@ -137,18 +139,39 @@ impl Studio{
         }
     }
     fn spawn(&mut self,ctx:&egui::Context,f:impl FnOnce()->anyhow::Result<Work>+Send+'static){
+        self.spawn_named(ctx,"Processing request",f);
+    }
+    fn spawn_named(&mut self,ctx:&egui::Context,name:&'static str,f:impl FnOnce()->anyhow::Result<Work>+Send+'static){
         if self.worker.is_some(){return;}
         let (tx,rx)=mpsc::channel();let ctx=ctx.clone();
         let settings=self.storage.clone();
-        std::thread::spawn(move||{let result=disc_archive::storage::scoped(settings,f).unwrap_or_else(|e|Work::Error(format!("{e:#}")));let _=tx.send(result);ctx.request_repaint();});
-        self.worker=Some(rx);self.status_error=false;self.status="Working in background...".into();
+        let now=std::time::Instant::now();
+        let activity=std::sync::Arc::new(std::sync::Mutex::new(disc_archive::progress::Snapshot::new(
+            disc_archive::progress::Event{stage:name,done:0,total:None,unit:disc_archive::progress::Unit::Files},now)));
+        self.activity=Some(activity.clone());self.activity_started=Some(now);
+        std::thread::spawn(move||{
+            let result=disc_archive::progress::scoped(move|event|{
+                if let Ok(mut meter)=activity.lock(){meter.observe(event,std::time::Instant::now());}
+            },||disc_archive::storage::scoped(settings,f)).unwrap_or_else(|e|Work::Error(format!("{e:#}")));
+            let _=tx.send(result);ctx.request_repaint();
+        });
+        self.worker=Some(rx);self.status_error=false;self.status=name.into();
     }
     fn poll(&mut self){
-        if let Some(rx)=&self.burn_progress{for (id,stage) in rx.try_iter(){self.burn_stages.insert(id,stage);}}
+        if let Some(rx)=&self.burn_progress{for (id,stage) in rx.try_iter(){
+            if let disc_archive::optical::BurnStage::WritingProgress{written_sectors,total_sectors}=stage{
+                if let Some((done,total))=written_sectors.checked_mul(2048).zip(total_sectors.checked_mul(2048)){
+                    let e=disc_archive::progress::Event{stage:"Writing disc data",done,total:Some(total),unit:disc_archive::progress::Unit::Bytes};
+                    let now=std::time::Instant::now();
+                    self.burn_meters.entry(id.clone()).and_modify(|m|m.observe(e,now)).or_insert_with(||disc_archive::progress::Snapshot::new(e,now));
+                }
+            }else{self.burn_meters.remove(&id);}
+            self.burn_stages.insert(id,stage);
+        }}
         let event=match self.worker.as_ref().map(|r|r.try_recv()){
             Some(Ok(v))=>Some(v),Some(Err(mpsc::TryRecvError::Disconnected))=>Some(Work::Error("Worker stopped unexpectedly".into())),_=>None};
         if let Some(event)=event{
-            self.worker=None;
+            self.worker=None;self.activity=None;self.activity_started=None;self.burn_meters.clear();
             match event{
                 Work::Inventory(i)=>{self.status=format!("Scanned {} files; {} exclusions; {} errors",i.files.len(),i.excluded.len(),i.errors.len());self.inventory=Some(i);self.plan=None;self.comparison.clear();self.duplicate_groups.clear();self.inventory_stale=false;self.dirty=true;self.tab=0;}
                 Work::Plan(p)=>{self.status=format!("{} discs; {} unassigned files",p.discs.len(),p.oversized.len());self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.plan=Some(p);self.comparison.clear();self.dirty=true;self.tab=1;}
@@ -428,7 +451,7 @@ impl Studio{
         if ui.add_enabled(!self.burn_requests.is_empty(),egui::Button::new("Validate all assignments")).clicked(){
             self.burn_previews.clear();self.burn_confirm=false;
             let requests=self.burn_requests.clone();
-            self.spawn(ctx,move||{
+            self.spawn_named(ctx,"Validating recorder assignments",move||{
                 batch::validate(&requests,"WRITE-ONCE")?;
                 let mut previews=Vec::new();
                 let mut paths=std::collections::HashSet::new();
@@ -460,10 +483,10 @@ impl Studio{
         ui.add_enabled_ui(ready,|ui|{ui.checkbox(&mut self.burn_confirm,"I authorize irreversible writing to every listed recorder and confirm the intended blank media are inserted.");});
         if ui.add_enabled(ready&&self.burn_confirm,egui::Button::new("Start authorized batch")).clicked(){
             let path=self.journal_path.clone().unwrap();let requests=self.burn_requests.clone();
-            self.burn_confirm=false;self.burn_previews.clear();self.burn_outcomes.clear();self.burn_stages.clear();
+            self.burn_confirm=false;self.burn_previews.clear();self.burn_outcomes.clear();self.burn_stages.clear();self.burn_meters.clear();
             let (tx,rx)=mpsc::channel();self.burn_progress=Some(rx);
             let repaint=ctx.clone();
-            self.spawn(ctx,move||{
+            self.spawn_named(ctx,"Running authorized recording batch",move||{
                 let outcomes=batch::execute(requests,&path,"WRITE-ONCE",|id,stage|{let _=tx.send((id.to_owned(),stage));repaint.request_repaint();})?;
                 let jobs=Journal::open(&path)?.list()?;
                 Ok(Work::BatchDone(outcomes,jobs))
@@ -612,10 +635,10 @@ impl Studio{
                 if let Some(dir)=&self.storage.image_output{dialog=dialog.set_directory(dir);}
                 if let Some(path)=dialog.save_file(){
                     self.image_receipt=None;self.verify_receipt=None;
-                    self.spawn(ctx,move||Ok(Work::ImageCreated(disc_archive::image::create_udf(&p,n,&path)?)));
+                    self.spawn_named(ctx,"Preparing image",move||Ok(Work::ImageCreated(disc_archive::image::create_udf(&p,n,&path)?)));
                 }
             }else if let Some(path)=rfd::FileDialog::new().add_filter("Preparation manifest",&["json"]).set_file_name(format!("{label}.prepared.json")).save_file(){
-                self.spawn(ctx,move||{let manifest=disc_archive::image::prepare(&p,n)?;save_new(path.clone(),&manifest)?;Ok(Work::ManifestSaved(path))});
+                self.spawn_named(ctx,"Preparing manifest",move||{let manifest=disc_archive::image::prepare(&p,n)?;save_new(path.clone(),&manifest)?;Ok(Work::ManifestSaved(path))});
             }
         }
         ui.separator();
@@ -632,7 +655,7 @@ impl Studio{
         if ui.add_enabled(self.manifest_path.is_some()&&self.image_path.is_some(),egui::Button::new("Verify image against manifest")).clicked(){
             let manifest=self.manifest_path.clone().unwrap();let image=self.image_path.clone().unwrap();
             self.verify_receipt=None;
-            self.spawn(ctx,move||{let p:disc_archive::image::PreparedDisc=serde_json::from_reader(BufReader::new(File::open(manifest)?))?;Ok(Work::ImageVerified(disc_archive::image::verify_udf(&p,&image)?))});
+            self.spawn_named(ctx,"Verifying image",move||{let p:disc_archive::image::PreparedDisc=serde_json::from_reader(BufReader::new(File::open(manifest)?))?;Ok(Work::ImageVerified(disc_archive::image::verify_udf(&p,&image)?))});
         }
         if let Some(r)=&self.image_receipt{
             ui.separator();ui.heading("Last successful image creation (historical receipt)");
@@ -715,7 +738,7 @@ impl Studio{
                 let roots=self.sources.clone();
                 let options=ScanOptions{extensions:self.extensions.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
                     exclude:self.exclusions.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),hash:self.hash};
-                self.spawn(ctx,move||Ok(Work::Inventory(scan(&roots,&options)?)));
+                self.spawn_named(ctx,"Scanning sources",move||Ok(Work::Inventory(scan(&roots,&options)?)));
             }
         });
     }
@@ -761,7 +784,7 @@ impl Studio{
             ui.weak("File checksums are optional. Enable SHA-256 for duplicate content review.");
             ui.set_min_height(180.0);
         }
-        if let Some(files)=duplicates{self.spawn(ctx,move||Ok(Work::Duplicates(disc_archive::duplicates(&files))));}
+        if let Some(files)=duplicates{self.spawn_named(ctx,"Reviewing duplicates",move||Ok(Work::Duplicates(disc_archive::duplicates(&files))));}
     }
     fn planner_media_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         studio_card(ui,|ui|{
@@ -1116,10 +1139,22 @@ impl Studio{
         });
         egui::TopBottomPanel::bottom("status").frame(chrome_frame(ctx)).show(ctx,|ui|{
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui|{
-                if self.worker.is_some(){ui.spinner();ui.strong("Working");}else{ui.strong("Status");}
-                if self.status_error{ui.colored_label(ui.visuals().error_fg_color,&self.status);}else{ui.label(&self.status);}
-            });
+            if self.worker.is_some(){
+                let now=std::time::Instant::now();
+                let snapshot=self.activity.as_ref().and_then(|a|a.lock().ok().map(|m|*m));
+                ui.horizontal_wrapped(|ui|{
+                    ui.spinner();
+                    ui.strong(snapshot.map(|m|m.event.stage).unwrap_or("Processing request"));
+                    if let Some(start)=self.activity_started{ui.label(format!("Elapsed {}",elapsed_text(start.elapsed())));}
+                });
+                if let Some(meter)=snapshot{render_activity(ui,meter,now);}
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }else{
+                ui.horizontal_wrapped(|ui|{
+                    ui.strong("Status");
+                    if self.status_error{ui.colored_label(ui.visuals().error_fg_color,&self.status);}else{ui.label(&self.status);}
+                });
+            }
             ui.add_space(4.0);
         });
         egui::SidePanel::left("workspace_navigation").exact_width(navigation_width(ctx.screen_rect().width())).resizable(false).frame(chrome_frame(ctx)).show(ctx,|ui|{
@@ -1143,6 +1178,9 @@ impl Studio{
                     disc_archive::optical::BurnStage::WritingProgress{written_sectors,total_sectors}=>{
                         let fraction=utilization(*written_sectors as u128,*total_sectors as u128);
                         ui.add(egui::ProgressBar::new(fraction).text(format!("Data written: {:.1}% (finalization and verification separate)",fraction*100.0)));
+                        if let Some(meter)=self.burn_meters.get(id){
+                            if let Some(eta)=meter.remaining(std::time::Instant::now()){ui.label(format!("Estimated data-writing time remaining: {}",elapsed_text(eta)));}
+                        }
                     }
                     _=>{ui.label(format!("{stage:?}"));}
                 }
@@ -1169,6 +1207,29 @@ impl Studio{
 }
 impl eframe::App for Studio{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){self.render(ctx);}
+}
+fn elapsed_text(value:std::time::Duration)->String{
+    let secs=value.as_secs();
+    if secs>=3600{format!("{}h {:02}m {:02}s",secs/3600,(secs/60)%60,secs%60)}
+    else{format!("{:02}m {:02}s",secs/60,secs%60)}
+}
+fn render_activity(ui:&mut egui::Ui,m:disc_archive::progress::Snapshot,now:std::time::Instant){
+    use disc_archive::progress::Unit;
+    let quantity=|n:u64|match m.event.unit{
+        Unit::Bytes=>if n>=1_000_000_000{gb(n)}else{format!("{:.1} MB",n as f64/1e6)},
+        Unit::Files=>format!("{n} files"),
+    };
+    if let Some(fraction)=m.fraction(){
+        let text=format!("{} / {}  ({:.1}%)",quantity(m.event.done),quantity(m.event.total.unwrap_or(0)),fraction*100.0);
+        ui.add(egui::ProgressBar::new(fraction).text(text));
+    }else if m.event.done>0{ui.label(format!("Processed {} (total unknown)",quantity(m.event.done)));}
+    else{ui.weak("Waiting for measurable progress");}
+    ui.horizontal_wrapped(|ui|{
+        if let Some(rate)=m.byte_rate(now){ui.label(format!("{:.1} MB/s",rate/1e6));}
+        if let Some(eta)=m.remaining(now){ui.strong(format!("Stage ETA: {}",elapsed_text(eta)));}
+        else{ui.weak("Stage ETA unavailable");}
+    });
+    ui.weak("Estimates apply to the current stage only; final verification and completion are separate.");
 }
 fn navigation_width(screen_width:f32)->f32{
     if screen_width<950.0{170.0}else{208.0}

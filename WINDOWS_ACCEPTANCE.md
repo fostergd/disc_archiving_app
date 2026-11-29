@@ -43,3 +43,7 @@ Confirm both x64 executables launch on the intended Windows installation. The re
 - New desktop project save should end in name.json.das; reopen it, and check that existing legacy name.das.json files still open. No earlier project is overwritten.
 - Disc planner now places Follow inserted media near the top. With only one recorder, verify it is selected for planning; with multiple recorders, explicitly select the desired one. A Blu-ray-only insertion/removal test is sufficient to exercise detection and retention while DVD media is unavailable; defer the mixed-capacity DVD/BD test.
 - Concurrent recording is experimental, with one distinct image and manifest per recorder (1-16). Do not physically write until the separate guarded hardware acceptance procedure is authorized.
+
+## Phase 8C activity reporting and deferred hardware tests
+- Owner reported the six R1 interactive checks passed. DVD/BD mixed media and simultaneous physical recording are deferred indefinitely, not accepted; continue with available single-recorder testing.
+- Scan disposable files and create/verify a test ISO; check that status names change and elapsed time updates. Use sufficiently large files to observe byte-rate and stage ETA; short or unmeasurable stages may omit ETA. Ensure 100% in an individual stage never implies overall verification or completed recording.

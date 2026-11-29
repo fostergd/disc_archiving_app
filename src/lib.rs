@@ -57,12 +57,18 @@ fn sort_entries(files:&mut Vec<Entry>) {
     *files=keyed.into_iter().map(|(_,f)|f).collect();
 }
 
-pub fn digest(path: &Path) -> Result<String> {
+pub fn digest(path: &Path) -> Result<String> { digest_counted(path,|_|{}) }
+pub(crate) fn digest_counted(path:&Path,mut on_bytes:impl FnMut(u64))->Result<String>{
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
-    loop { let n = f.read(&mut buf)?; if n == 0 { break; } h.update(&buf[..n]); }
+    loop { let n = f.read(&mut buf)?; if n == 0 { break; } h.update(&buf[..n]);on_bytes(n as u64); }
     Ok(format!("{:x}", h.finalize()))
+}
+pub(crate) fn digest_stage(path:&Path,name:&'static str,total:u64)->Result<String>{
+    let mut done=0u64;
+    progress::report(name,0,Some(total),progress::Unit::Bytes);
+    digest_counted(path,|n|{done=done.saturating_add(n);progress::report(name,done,Some(total),progress::Unit::Bytes);})
 }
 
 // Reparse points include junctions and other Windows filesystem redirects.
@@ -97,6 +103,8 @@ fn archive_path(root:&Path,path:&Path)->Result<String> {
     Ok(parts.join("/"))
 }
 pub fn scan(roots:&[PathBuf], options:&ScanOptions)->Result<Inventory>{
+    progress::stage("Discovering source files");
+    let mut scanned_bytes=0u64;
     let mut builder=GlobSetBuilder::new();
     for pattern in &options.exclude{
         builder.add(globset::GlobBuilder::new(&pattern.replace('\\',"/")).case_insensitive(true).literal_separator(true).build()?);
@@ -138,12 +146,16 @@ pub fn scan(roots:&[PathBuf], options:&ScanOptions)->Result<Inventory>{
             }
             if !paths.insert(archive.to_lowercase()){bail!("Archive path collision: {archive}");}
             let result=(||->Result<Entry>{
-                let sha256=if options.hash{Some(digest(item.path())?)}else{None};
+                let sha256=if options.hash{
+                    Some(digest_counted(item.path(),|n|{scanned_bytes=scanned_bytes.saturating_add(n);progress::report("Scanning and hashing sources",scanned_bytes,None,progress::Unit::Bytes);})?)
+                }else{None};
                 Ok(Entry{source:item.path().to_owned(),archive:archive.clone(),bytes:metadata.len(),sha256})
             })();
             match result{Ok(e)=>inventory.files.push(e),Err(e)=>inventory.errors.push(format!("{archive}: {e:#}"))}
+            if !options.hash{progress::report("Scanning source files",inventory.files.len() as u64,None,progress::Unit::Files);}
         }
     }
+    progress::stage("Sorting inventory");
     sort_entries(&mut inventory.files);
     inventory.excluded.sort();inventory.errors.sort();
     Ok(inventory)
@@ -261,6 +273,7 @@ impl FreeIndex {
 // Ordered capacities. Unused smaller media remain available for later groups.
 // Once all listed media are used, the final capacity repeats.
 pub fn plan_mixed(files: &[Entry], capacities: &[u64], reserve: u64, strategy: Strategy) -> Result<Plan> {
+    progress::stage("Calculating disc distribution");
     if capacities.is_empty() || capacities.iter().any(|&c|c<=reserve) {bail!("Every capacity must exceed reserve");}
     let limit=capacities.iter().copied().max().unwrap()-reserve;
     let mut result=Plan {strategy,reserve,discs:vec![],oversized:vec![]};
@@ -424,3 +437,4 @@ pub mod jobs;
 
 pub mod batch;
 pub mod storage;
+pub mod progress;

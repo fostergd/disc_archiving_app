@@ -26,6 +26,8 @@ try {
     $expected = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
     foreach ($f in $manifest.files) { $expected.Add([string]$f.archive, $f) }
     $seen = 0
+    $count = @($manifest.files).Count
+    Write-Output ("DAS_VERIFY_PROGRESS 0 " + $count)
     foreach ($item in Get-ChildItem -LiteralPath $root -Recurse -Force -File) {
         $relative = $item.FullName.Substring($root.Length).Replace('\','/')
         if (-not $expected.ContainsKey($relative)) { throw "Unexpected file: $relative" }
@@ -46,6 +48,7 @@ try {
         if ($hash -ne $f.sha256) { throw "Checksum mismatch: $relative" }
         [void]$expected.Remove($relative)
         $seen++
+        Write-Output ("DAS_VERIFY_PROGRESS " + $seen + " " + $count)
     }
     if ($expected.Count -ne 0) { throw "Missing files: $($expected.Count)" }
     if ($seen -ne @($manifest.files).Count) { throw 'File count mismatch' }

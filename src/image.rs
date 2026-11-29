@@ -51,11 +51,14 @@ pub fn prepare(p:&Plan,number:usize)->Result<PreparedDisc>{
     if d.files.is_empty(){bail!("Cannot prepare an empty disc");}
     check_paths(&d.files)?;
     let mut files=Vec::with_capacity(d.files.len());
+    let total=d.files.iter().try_fold(0u64,|sum,f|sum.checked_add(f.bytes).context("Payload size overflow"))?;
+    let mut hashed=0u64;
+    progress::report("Hashing source files",0,Some(total),progress::Unit::Bytes);
     for f in &d.files {
         let before=std::fs::symlink_metadata(&f.source).with_context(||format!("Source unavailable: {}",f.source.display()))?;
         if redirected(&before)||!before.is_file()||before.len()!=f.bytes{bail!("Source type or size changed: {}",f.archive);}
         let before_time=before.modified()?;
-        let sha256=digest(&f.source).with_context(||format!("Hashing {}",f.archive))?;
+        let sha256=digest_counted(&f.source,|n|{hashed=hashed.saturating_add(n);progress::report("Hashing source files",hashed,Some(total),progress::Unit::Bytes);}).with_context(||format!("Hashing {}",f.archive))?;
         let after=std::fs::symlink_metadata(&f.source)?;
         if redirected(&after)||!after.is_file()||after.len()!=f.bytes||after.modified()?!=before_time{bail!("Source changed during hashing: {}",f.archive);}
         if let Some(expected)=&f.sha256{if !expected.eq_ignore_ascii_case(&sha256){bail!("Source checksum changed: {}",f.archive);}}
@@ -140,6 +143,8 @@ pub fn create_udf(p:&Plan,number:usize,output:&Path)->Result<ImageReceipt>{
     std::fs::create_dir(&stash)?;
     let stage=work.path().join("stage");
     std::fs::create_dir(&stage)?;
+    let mut staged=0u64;
+    progress::report("Staging source files",0,Some(payload),progress::Unit::Bytes);
     for f in &prepared.files{
         let dest=stage.join(f.archive.replace('/',"\\"));
         std::fs::create_dir_all(dest.parent().context("Invalid staging path")?)?;
@@ -155,6 +160,8 @@ pub fn create_udf(p:&Plan,number:usize,output:&Path)->Result<ImageReceipt>{
             if copied>f.bytes{bail!("Source grew during staging: {}",f.archive);}
             target.write_all(&buf[..n])?;
             hash.update(&buf[..n]);
+            staged=staged.checked_add(n as u64).context("Size overflow")?;
+            progress::report("Staging source files",staged,Some(payload),progress::Unit::Bytes);
         }
         if copied!=f.bytes||format!("{:x}",hash.finalize())!=f.sha256{bail!("Source changed during staging: {}",f.archive);}
         target.sync_all()?;
@@ -165,21 +172,22 @@ pub fn create_udf(p:&Plan,number:usize,output:&Path)->Result<ImageReceipt>{
     std::fs::write(&script,include_str!("imapi_image.ps1"))?;
     let image=output_work.path().join("image.iso");
     crate::storage::check_image_space(&scratch,&parent,0,usable)?;
-    let result=crate::storage::helper_env(&mut Command::new("powershell.exe"),work.path())
+    progress::stage("Building UDF filesystem");
+    let (status,stderr)=progress::run_helper(crate::storage::helper_env(&mut Command::new("powershell.exe"),work.path())
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
         .arg(&script)
         .env("DAS_STAGE",crate::storage::legacy_helper_path(&stage)).env("DAS_IMAGE",crate::storage::legacy_helper_path(&image)).env("DAS_STASH",crate::storage::legacy_helper_path(&stash))
-        .env("DAS_LABEL",&prepared.label).env("DAS_MAX_BLOCKS",(usable/2048).to_string())
-        .output().context("Starting Windows IMAPI image helper")?;
-    if !result.status.success(){bail!("IMAPI image generation failed: {}",String::from_utf8_lossy(&result.stderr));}
+        .env("DAS_LABEL",&prepared.label).env("DAS_MAX_BLOCKS",(usable/2048).to_string()),"DAS_IMAGE_PROGRESS ","Writing UDF image",progress::Unit::Bytes).context("Starting Windows IMAPI image helper")?;
+    if !status.success(){bail!("IMAPI image generation failed: {}",String::from_utf8_lossy(&stderr));}
     let bytes=std::fs::metadata(&image)?.len();
     if bytes==0||bytes%2048!=0||bytes>usable{bail!("Generated image has invalid size or exceeds usable capacity: {bytes}");}
     // A hard link publishes the already flushed image without a second full copy.
     // Windows CreateHardLink fails if the destination exists. Unsupported
     // destination filesystems fail closed rather than replacing anything.
-    let sha256=digest(&image)?;
+    let sha256=digest_stage(&image,"Hashing generated image",bytes)?;
     verify_udf(&prepared,&image)?;
-    if digest(&image)?!=sha256{bail!("Image changed during verification");}
+    if digest_stage(&image,"Checking final image checksum",bytes)?!=sha256{bail!("Image changed during verification");}
+    progress::stage("Publishing verified image");
     publish_image(&image,&final_path)?;
     Ok(ImageReceipt{number,label:prepared.label,bytes,sha256,filesystem:"UDF 2.01".into(),output:final_path,verified_files:prepared.files.len()})
 }
@@ -204,7 +212,13 @@ mod native_tests{
         ];
         let p=plan(&entries,64*1024*1024,1024*1024,Strategy::Sequential).unwrap();
         let output=tmp.path().join("DISC_001.iso");
-        let receipt=create_udf(&p,1,&output).expect("Native Windows IMAPI image generation");
+        let events=std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink=events.clone();
+        let receipt=progress::scoped(move|event|sink.borrow_mut().push(event),||create_udf(&p,1,&output)).expect("Native Windows IMAPI image generation");
+        for stage in ["Hashing source files","Staging source files","Writing UDF image","Verifying mounted image files","Publishing verified image"]{
+            assert!(events.borrow().iter().any(|e|e.stage==stage),"Missing progress stage: {stage}");
+        }
+        assert!(events.borrow().iter().any(|e|e.stage=="Writing UDF image"&&e.total==Some(receipt.bytes)&&e.done==receipt.bytes));
         assert_eq!(receipt.verified_files,entries.len());
         let mut manifest=prepare(&p,1).unwrap();
         manifest.files[0].sha256="0".repeat(64);
@@ -248,18 +262,18 @@ pub fn verify_udf(p:&PreparedDisc,image:&Path)->Result<VerificationReceipt>{
     let meta=std::fs::metadata(&image)?;
     let bytes=meta.len();
     if !meta.is_file()||bytes==0||bytes%2048!=0||bytes>p.capacity-p.reserve{bail!("Invalid image size");}
-    let sha256=digest(&image)?;
+    let sha256=digest_stage(&image,"Hashing image before verification",bytes)?;
     let work=crate::storage::helper_temp("das-verify-")?;
     let script=work.path().join("verify.ps1");
     let manifest=work.path().join("manifest.json");
     std::fs::write(&script,include_str!("imapi_verify.ps1"))?;
     std::fs::write(&manifest,serde_json::to_vec(p)?)?;
-    let result=crate::storage::helper_env(&mut Command::new("powershell.exe"),work.path())
+    progress::stage("Mounting image for content verification");
+    let (status,stderr)=progress::run_helper(crate::storage::helper_env(&mut Command::new("powershell.exe"),work.path())
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
-        .arg(&script).env("DAS_VERIFY_IMAGE",&image).env("DAS_VERIFY_MANIFEST",&manifest)
-        .output().context("Starting mounted image verifier")?;
-    if !result.status.success(){bail!("Mounted image verification failed: {}",String::from_utf8_lossy(&result.stderr));}
-    if digest(&image)?!=sha256{bail!("Image changed during verification");}
+        .arg(&script).env("DAS_VERIFY_IMAGE",&image).env("DAS_VERIFY_MANIFEST",&manifest),"DAS_VERIFY_PROGRESS ","Verifying mounted image files",progress::Unit::Files).context("Starting mounted image verifier")?;
+    if !status.success(){bail!("Mounted image verification failed: {}",String::from_utf8_lossy(&stderr));}
+    if digest_stage(&image,"Hashing image after verification",bytes)?!=sha256{bail!("Image changed during verification");}
     let payload_bytes=p.files.iter().try_fold(0u64,|sum,f|sum.checked_add(f.bytes).context("Payload size overflow"))?;
     Ok(VerificationReceipt{files:p.files.len(),payload_bytes,image_bytes:bytes,sha256})
 }
