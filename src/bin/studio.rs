@@ -3,11 +3,12 @@ use disc_archive::{scan,plan_mixed,ScanOptions,Inventory,Plan,Strategy,MEDIA};
 use disc_archive::editing;
 use eframe::egui;
 use std::{path::PathBuf,sync::mpsc::{self,Receiver},fs::File,io::{BufReader,BufWriter,Write}};
-enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf), Exported(String), Project(PathBuf,disc_archive::project::Project), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), Jobs(PathBuf,Vec<disc_archive::jobs::Job>,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,Vec<disc_archive::jobs::Job>), Error(String) }
+enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf), Exported(String), Project(PathBuf,disc_archive::project::Project), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(PathBuf,Vec<disc_archive::jobs::Job>,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,Vec<disc_archive::jobs::Job>), Error(String) }
 struct Studio {
     burn_requests:Vec<disc_archive::batch::Request>, burn_previews:Vec<disc_archive::optical::BurnPreview>, burn_confirm:bool, burn_progress:Option<Receiver<(String,disc_archive::optical::BurnStage)>>, burn_stages:std::collections::BTreeMap<String,disc_archive::optical::BurnStage>, burn_outcomes:Vec<disc_archive::batch::Outcome>,
     drives:Option<disc_archive::optical::Discovery>,
     storage:disc_archive::storage::Settings, planning_recorder:Option<String>, storage_report:Option<String>,
+    follow_media:bool, auto_replan_media:bool, media_checked:Option<std::time::Instant>, media_message:String,
     journal_path:Option<PathBuf>, jobs:Vec<disc_archive::jobs::Job>, job_selection:Option<i64>, job_recorder:String, reconcile_note:String, reconcile_confirm:bool, verify_confirm:bool,
     sources:Vec<PathBuf>, source_text:String, extensions:String, exclusions:String, hash:bool,
     capacities:String, reserve:String, strategy:Strategy, inventory:Option<Inventory>, plan:Option<Plan>,
@@ -19,7 +20,7 @@ struct Studio {
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
-    fn default()->Self{Self{burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,journal_path:None,jobs:vec![],job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,sources:vec![],source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
+    fn default()->Self{Self{burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,sources:vec![],source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
         worker:None,status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,project_name:"Untitled archive".into(),project_path:None,status_error:false,image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
@@ -40,6 +41,72 @@ impl Studio{
         self.verify_confirm=false;
         self.job_recorder.clear();
         self.spawn(ctx,move||Ok(Work::Drives(disc_archive::optical::discover()?)));
+    }
+    fn media_reserve(&self)->Option<u64>{
+        self.plan.as_ref().map(|p|p.reserve).or_else(||self.reserve.trim().parse().ok())
+    }
+    fn monitored_capacity(&self)->Option<u64>{
+        self.drives.as_ref().zip(self.planning_recorder.as_ref()).zip(self.media_reserve())
+            .and_then(|((d,id),reserve)|disc_archive::optical::planning_capacity(d,id,reserve).ok())
+    }
+    fn auto_replan_allowed(&self)->bool{
+        self.image_receipt.is_none()&&self.verify_receipt.is_none()&&self.image_path.is_none()
+            &&self.manifest_path.is_none()&&self.burn_requests.is_empty()&&self.journal_path.is_none()
+            &&self.jobs.is_empty()&&self.burn_outcomes.is_empty()
+    }
+    fn monitor_media(&mut self,ctx:&egui::Context){
+        use std::time::{Duration,Instant};
+        if !self.follow_media||self.tab!=1||self.close_prompt{return;}
+        let Some(id)=self.planning_recorder.clone() else{return;};
+        let interval=Duration::from_secs(15);
+        let remaining=self.media_checked.map(|t|interval.saturating_sub(t.elapsed())).unwrap_or_default();
+        if !remaining.is_zero(){ctx.request_repaint_after(remaining);return;}
+        if self.worker.is_some(){ctx.request_repaint_after(Duration::from_secs(1));return;}
+        let reserve=self.media_reserve();
+        let auto=self.auto_replan_media&&self.auto_replan_allowed();
+        let old=self.plan.clone();
+        let current=self.capacities.clone();
+        let strategy=self.strategy;
+        let pattern=self.pattern.clone();
+        self.media_checked=Some(Instant::now());
+        self.spawn(ctx,move||{
+            let d=match disc_archive::optical::discover(){
+                Ok(d)=>d,Err(e)=>return Ok(Work::MonitorFailed(format!("{e:#}")))
+            };
+            let proposed=(||->anyhow::Result<Option<(u64,Option<Plan>)>>{
+                let bytes=disc_archive::optical::planning_capacity(&d,&id,reserve.ok_or_else(||anyhow::anyhow!("Invalid planner reserve"))?)?;
+                if let Some(p)=old.as_ref(){
+                    if auto && (current!=bytes.to_string()||p.discs.iter().any(|disc|!disc.locked&&disc.capacity!=bytes)){
+                        return Ok(Some((bytes,Some(editing::replan(p,&[bytes],strategy,Some(&pattern))?))));
+                    }
+                    Ok(None)
+                }else if current!=bytes.to_string(){Ok(Some((bytes,None)))}
+                else{Ok(None)}
+            })().map_err(|e|format!("{e:#}"));
+            Ok(Work::MonitoredMedia(d,proposed))
+        });
+    }
+    fn apply_monitored_media(&mut self,d:disc_archive::optical::Discovery,proposed:Result<Option<(u64,Option<Plan>)>,String>){
+        self.drives=Some(d);
+        self.invalidate_burn_preview();self.verify_confirm=false;
+        match proposed{
+            Ok(Some((bytes,plan)))=>{
+                self.capacities=bytes.to_string();self.dirty=true;self.comparison.clear();
+                if let Some(p)=plan{
+                    self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();
+                    self.strategy=p.strategy;self.plan=Some(p);
+                    self.media_message=format!("Media changed: {} writable. Unlocked assignments replanned; review them before creating images.",gb(bytes));
+                }else{self.media_message=format!("Planning capacity updated to {} writable.",gb(bytes));}
+            }
+            Ok(None)=>{
+                self.media_message=match self.monitored_capacity(){
+                    Some(bytes)=>format!("{} writable. Review existing plan if capacity differs.",gb(bytes)),
+                    None=>"No eligible current medium; existing plan retained.".into()
+                };
+            }
+            Err(e)=>{self.media_message=format!("Media not applied: {e}. Existing settings and plan retained.");}
+        }
+        self.status="Media inspection complete (no physical writing)".into();
     }
     fn source_changed(&mut self){
         self.dirty=true;
@@ -87,7 +154,7 @@ impl Studio{
                 Work::Plan(p)=>{self.status=format!("{} discs; {} unassigned files",p.discs.len(),p.oversized.len());self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.plan=Some(p);self.comparison.clear();self.dirty=true;self.tab=1;}
                 Work::Comparison(v)=>{self.comparison=v;self.status="Comparison complete".into();self.tab=2;}
                 Work::Duplicates(v)=>{self.status=format!("{} duplicate groups",v.len());self.duplicate_groups=v;self.tab=4;}
-                Work::Project(path,p)=>{self.project_path=Some(path);self.storage=p.storage;self.storage_report=None;self.planning_recorder=None;self.project_name=p.name;self.sources=p.sources;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.inventory=p.inventory;self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status="Project opened".into();}
+                Work::Project(path,p)=>{self.project_path=Some(path);self.storage=p.storage;self.storage_report=None;self.planning_recorder=None;self.follow_media=false;self.auto_replan_media=false;self.media_checked=None;self.media_message.clear();self.project_name=p.name;self.sources=p.sources;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.inventory=p.inventory;self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status="Project opened".into();}
                 Work::Saved(path)=>{self.status=format!("Project saved: {}",path.display());self.project_path=Some(path);self.dirty=false;}
                 Work::Exported(message)=>self.status=message,
                 Work::CatalogOpened(path,projects)=>{self.catalog_path=Some(path);self.catalog_projects=projects;self.catalog_rows.clear();self.catalog_project=None;self.catalog_offset=0;self.catalog_has_next=false;self.catalog_query=None;self.status="Catalog opened".into();self.tab=6;}
@@ -98,6 +165,8 @@ impl Studio{
                 Work::ImageVerified(receipt)=>{self.status=format!("Image verified: {} files",receipt.files);self.verify_receipt=Some(receipt);}
                 Work::ManifestSaved(path)=>{self.status=format!("Preparation manifest saved: {}",path.display());self.manifest_path=Some(path);self.verify_receipt=None;}
                 Work::DetectedCapacity(d,bytes,plan)=>{self.drives=Some(d);self.capacities=bytes.to_string();self.dirty=true;self.comparison.clear();self.invalidate_burn_preview();self.verify_confirm=false;self.status=format!("Detected {} writable; review revised assignments",gb(bytes));if let Some(p)=plan{self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();self.strategy=p.strategy;self.plan=Some(p);}}
+                Work::MonitoredMedia(d,proposed)=>self.apply_monitored_media(d,proposed),
+                Work::MonitorFailed(e)=>{self.drives=None;self.invalidate_burn_preview();self.verify_confirm=false;self.media_message=format!("Media inspection failed: {e}. Existing plan retained.");self.status=self.media_message.clone();self.status_error=true;}
                 Work::Drives(d)=>{self.status=format!("{} recorders detected; {} discovery errors",d.recorders.len(),d.errors.len());self.drives=Some(d);}
                 Work::Jobs(path,jobs,message)=>{if self.journal_path.as_ref()!=Some(&path){self.burn_previews.clear();self.burn_confirm=false;}self.journal_path=Some(path);self.jobs=jobs;self.status=message;self.reconcile_confirm=false;self.verify_confirm=false;}
                 Work::BatchPreview(v)=>{self.burn_previews=v;self.burn_confirm=false;self.status="Batch preview complete; inspect each target before authorizing".into();}
@@ -112,6 +181,8 @@ impl Studio{
         Ok(disc_archive::project::Project{name:self.project_name.clone(),sources:self.sources.clone(),extensions:self.extensions.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),exclusions:self.exclusions.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),hash:self.hash,capacities:caps(&self.capacities)?,reserve,strategy,naming_pattern:self.pattern.clone(),inventory:self.inventory.clone(),plan:self.plan.clone(),storage:self.storage.clone(),..Default::default()})
     }
     fn begin_plan(&mut self,ctx:&egui::Context,compare:bool){
+        let follow=if self.follow_media{self.planning_recorder.clone()}else{None};
+        if self.follow_media&&(follow.is_none()||self.monitored_capacity().is_none()){self.status="Detect eligible inserted media first, or turn off Follow inserted media.".into();return;}
         let result=(||->anyhow::Result<_>{
             if self.inventory_stale{anyhow::bail!("Source settings changed; scan sources again before planning.");}
             let capacities=caps(&self.capacities)?;let reserve=self.reserve.trim().parse::<u64>()?;
@@ -123,7 +194,14 @@ impl Studio{
             Ok((files,capacities,reserve))=>{
                 if self.plan.is_some()&&!compare{self.status="Use Replan or explicitly close the current plan first.".into();return;}
                 let strategy=self.strategy;
-                self.spawn(ctx,move||if compare{Ok(Work::Comparison(editing::compare(&files,&capacities,reserve)?))}else{Ok(Work::Plan(plan_mixed(&files,&capacities,reserve,strategy)?))});
+                self.spawn(ctx,move||{
+                    if let Some(id)=follow{
+                        let d=disc_archive::optical::discover()?;
+                        let bytes=disc_archive::optical::planning_capacity(&d,&id,reserve)?;
+                        return Ok(Work::DetectedCapacity(d,bytes,Some(plan_mixed(&files,&[bytes],reserve,strategy)?)));
+                    }
+                    if compare{Ok(Work::Comparison(editing::compare(&files,&capacities,reserve)?))}else{Ok(Work::Plan(plan_mixed(&files,&capacities,reserve,strategy)?))}
+                });
             }
             Err(e)=>self.status=e.to_string(),
         }
@@ -685,11 +763,12 @@ impl Studio{
     fn planner_media_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         studio_card(ui,|ui|{
             ui.heading("Media and distribution");
-            ui.label("Choose a media preset or enter your own capacities.");
+            ui.label("Choose a media preset or enter your own capacities. Follow inserted media below to use measured writable space.");
+            if self.follow_media{ui.weak("Manual capacity presets are disabled while following a recorder.");}
             ui.horizontal_wrapped(|ui|{
                 for &(name,bytes) in MEDIA{
                     let selected=self.capacities==bytes.to_string();
-                    if ui.add(egui::Button::new(name).selected(selected).min_size(egui::vec2(52.0,32.0))).clicked(){
+                    if ui.add_enabled(!self.follow_media,egui::Button::new(name).selected(selected).min_size(egui::vec2(52.0,32.0))).clicked(){
                         self.capacities=bytes.to_string();self.dirty=true;
                     }
                 }
@@ -698,7 +777,7 @@ impl Studio{
             ui.label(format!("Reserve per disc: {}",self.reserve.parse::<u64>().map(|b|format!("{:.2} MB",b as f64/1e6)).unwrap_or_else(|_|"Invalid reserve".into())));
             ui.collapsing("Advanced exact capacity and reserve (bytes)",|ui|{
                 ui.label("Capacity sequence; last capacity repeats");
-                if ui.add(egui::TextEdit::singleline(&mut self.capacities).desired_width(340.0)).changed(){self.dirty=true;}
+                if ui.add_enabled(!self.follow_media,egui::TextEdit::singleline(&mut self.capacities).desired_width(340.0)).changed(){self.dirty=true;}
                 ui.horizontal_wrapped(|ui|{
                     ui.label("Reserve per disc (bytes)");
                     if ui.add_enabled(self.plan.is_none(),egui::TextEdit::singleline(&mut self.reserve).desired_width(140.0)).changed(){self.dirty=true;}
@@ -714,9 +793,9 @@ impl Studio{
             if prior!=self.strategy{self.dirty=true;}
             ui.label(strategy_description(self.strategy));
             ui.horizontal_wrapped(|ui|{
-                if ui.add_enabled(self.inventory_ready()&&self.plan.is_none(),primary_button("Create disc plan").min_size(egui::vec2(160.,36.))).clicked(){self.begin_plan(ctx,false);}
-                if ui.add_enabled(self.inventory_ready(),egui::Button::new("Compare strategies")).clicked(){self.begin_plan(ctx,true);}
-                if ui.add_enabled(self.plan.is_some(),egui::Button::new("Replan unlocked discs")).clicked(){
+                if ui.add_enabled(self.inventory_ready()&&self.plan.is_none()&&(!self.follow_media||self.monitored_capacity().is_some()),primary_button("Create disc plan").min_size(egui::vec2(160.,36.))).clicked(){self.begin_plan(ctx,false);}
+                if ui.add_enabled(self.inventory_ready()&&!self.follow_media,egui::Button::new("Compare strategies")).clicked(){self.begin_plan(ctx,true);}
+                if ui.add_enabled(self.plan.is_some()&&!self.follow_media,egui::Button::new("Replan unlocked discs")).clicked(){
                     match caps(&self.capacities){
                         Ok(c)=>{let p=self.plan.as_ref().unwrap().clone();let mode=self.strategy;let pattern=self.pattern.clone();self.spawn(ctx,move||Ok(Work::Plan(editing::replan(&p,&c,mode,Some(&pattern))?)));}
                         Err(e)=>self.status=e.to_string(),
@@ -730,10 +809,22 @@ impl Studio{
             ui.heading("Use inserted media");
             ui.label("Refresh to inspect recorders. Applying a medium reads its actual writable sectors again; no recording occurs.");
             if ui.button("Refresh recorders and media").clicked(){self.refresh_drive_snapshot(ctx);return;}
-            let Some(d)=&self.drives else{ui.label("No recorder snapshot yet.");return;};
-            if !d.recorders.iter().any(|r|Some(&r.id)==self.planning_recorder.as_ref()){
-                self.planning_recorder=None;
+            if ui.checkbox(&mut self.follow_media,"Follow inserted media (read-only checks every 15 seconds)").changed(){
+                self.media_checked=None;self.media_message.clear();
+                if !self.follow_media{self.auto_replan_media=false;}
             }
+            let auto_allowed=self.auto_replan_allowed();
+            if !auto_allowed{self.auto_replan_media=false;}
+            if ui.add_enabled(self.follow_media&&auto_allowed,egui::Checkbox::new(&mut self.auto_replan_media,"Automatically replan unlocked discs before image/burn work")).changed(){
+                self.media_checked=None;
+            }
+            if self.follow_media{
+                ui.weak("Without automatic replan, detected capacity updates new plans; existing plans require explicit replan. Monitoring runs only in this workspace. Compare strategies is available in manual capacity mode.");
+                if !auto_allowed{ui.colored_label(ui.visuals().warn_fg_color,"Automatic replan disabled because image or journal work exists in this session.");}
+                if !self.media_message.is_empty(){ui.label(&self.media_message);}
+            }
+            let Some(d)=&self.drives else{ui.label("No recorder snapshot yet. Refresh to select a recorder.");return;};
+            let previous=self.planning_recorder.clone();
             let selected=self.planning_recorder.as_ref().and_then(|id|d.recorders.iter().find(|r|&r.id==id));
             let name=selected.map(|r|format!("{} {}",r.product,r.paths.join(", "))).unwrap_or_else(||"Select recorder".into());
             egui::ComboBox::from_id_salt("planning_recorder").selected_text(name).show_ui(ui,|ui|{
@@ -741,10 +832,15 @@ impl Studio{
                     ui.selectable_value(&mut self.planning_recorder,Some(r.id.clone()),format!("{} {}",r.product,r.paths.join(", ")));
                 }
             });
-            let reserve=self.plan.as_ref().map(|p|p.reserve).or_else(||self.reserve.parse().ok());
+            if previous!=self.planning_recorder{self.media_checked=None;self.media_message.clear();self.burn_previews.clear();self.burn_confirm=false;self.verify_confirm=false;}
+            let reserve=self.plan.as_ref().map(|p|p.reserve).or_else(||self.reserve.trim().parse().ok());
             let estimate=self.planning_recorder.as_ref().zip(reserve).and_then(|(id,reserve)|disc_archive::optical::planning_capacity(d,id,reserve).ok());
             if let Some(bytes)=estimate{
                 ui.strong(format!("Reported writable capacity: {}",gb(bytes)));
+                if let Some(p)=&self.plan{
+                    let mismatch=p.discs.iter().filter(|disc|disc.capacity!=bytes).count();
+                    if mismatch>0{ui.colored_label(ui.visuals().warn_fg_color,format!("{mismatch} planned discs use a different capacity. Review locked discs and regenerate any affected images."));}
+                }
             }else{ui.label("Select an eligible blank write-once medium with enough capacity for the reserve.");}
             let existing=self.plan.is_some();
             if existing{ui.colored_label(ui.visuals().warn_fg_color,"Applying will replan unlocked discs only. Locked assignments stay unchanged; old images are not resized.");}
@@ -759,7 +855,7 @@ impl Studio{
                     Ok(Work::DetectedCapacity(d,bytes,plan))
                 });
             }
-            ui.weak("If the disc is swapped, apply the new medium again. The writer independently rejects an image that does not fit.");
+            ui.weak("The writer independently rechecks inserted media and rejects images that do not fit. Monitoring never writes, ejects, or resizes an existing ISO.");
         });
     }
     fn planner_readiness_ui(&mut self,ui:&mut egui::Ui){
@@ -1041,7 +1137,7 @@ impl Studio{
                     _=>{ui.label(format!("{stage:?}"));}
                 }
             }}
-            ui.add_enabled_ui(self.worker.is_none(),|ui|{egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|match self.tab{
+            ui.add_enabled_ui(self.worker.is_none(),|ui|{egui::ScrollArea::vertical().id_salt(("workspace",self.tab)).auto_shrink([false,false]).show(ui,|ui|match self.tab{
                 11=>self.overview_ui(ui,ctx),
                 0=>self.sources_ui(ui,ctx),
                 1=>self.planner_ui(ui,ctx),
@@ -1057,7 +1153,8 @@ impl Studio{
                 _=>{ui.label("Closing disc plan discards unsaved edits.");if ui.button("Confirm close plan").clicked(){self.plan=None;self.selected=None;self.dirty=true;self.tab=0;self.status="Plan closed".into();}if ui.button("Cancel").clicked(){self.tab=1;}}
             });});
         });
-        if self.tab!=initial_tab{self.burn_confirm=false;self.verify_confirm=false;self.reconcile_confirm=false;}
+        if self.tab!=initial_tab{self.burn_confirm=false;self.verify_confirm=false;self.reconcile_confirm=false;if self.tab==1{self.media_checked=None;}}
+        self.monitor_media(ctx);
     }
 }
 impl eframe::App for Studio{
@@ -1099,6 +1196,28 @@ fn job_display_status(state:&str,verification:Option<&str>,reconciled:bool)->&'s
         "outcome_unknown"=>"Unknown outcome; inspect before retry",
         _=>"Unknown state; inspect journal",
     }
+}
+#[cfg(test)]
+#[test]
+fn media_monitor_preserves_plan_on_invalid_media(){
+    let entries=vec![disc_archive::Entry{source:"fixture.mkv".into(),archive:"fixture.mkv".into(),bytes:20480,sha256:None}];
+    let mut studio=Studio::default();
+    let mut p=plan_mixed(&entries,&[100_000_000],50_000_000,Strategy::Hybrid).unwrap();
+    editing::set_lock(&mut p,1,true).unwrap();
+    studio.plan=Some(p);
+    let old=serde_json::to_value(studio.plan.as_ref().unwrap()).unwrap();
+    let empty=disc_archive::optical::Discovery{recorders:vec![],errors:vec![]};
+    studio.apply_monitored_media(empty,Err("No medium".into()));
+    assert_eq!(serde_json::to_value(studio.plan.as_ref().unwrap()).unwrap(),old);
+    assert!(studio.auto_replan_allowed());
+    studio.image_path=Some("existing.iso".into());
+    assert!(!studio.auto_replan_allowed());
+    assert!(!studio.follow_media&&!studio.auto_replan_media);
+    let mut studio=Studio::default();
+    studio.apply_monitored_media(disc_archive::optical::Discovery{recorders:vec![],errors:vec![]},Ok(Some((4_096_000_000,None))));
+    assert_eq!(studio.capacities,"4096000000");
+    assert!(studio.dirty);
+    assert!(studio.plan.is_none());
 }
 #[cfg(test)]
 #[test]

@@ -34,3 +34,7 @@ The CI package assembly checks and native file-stream tests do not exercise a re
 
 ## Runtime acceptance
 Confirm both x64 executables launch on the intended Windows installation. The release imports the Microsoft Visual C++ runtime (vcruntime140.dll) and Windows system/Universal CRT libraries. If required, use the applicable official Microsoft Visual C++ v14 x64 redistributable; no runtime installer or separate Microsoft DLL is included in the package. Record any missing-runtime or launch errors rather than bypassing them.
+
+## Phase 8B storage and detected-media acceptance (non-writing)
+- Choose local scratch and image output folders in Storage. Check reported free space and save/reopen a project; confirm both settings persist. With disposable files, create an ISO using separate scratch/output locations and inspect resulting paths. Verify scratch cleanup after success and insufficient-space/unavailable-folder errors; do not delete unrelated files. CLI --scratch-dir is an invocation override.
+- In Disc planner refresh recorders, select the intended recorder and enable Follow inserted media. Insert eligible blank DVD and BD media in turn, observe actual reported GB and reserve. Start a new plan after detection; verify assigned capacities equal writable sectors times 2048. Try no disc or unsupported media: retain prior assignments, no silent fallback. Optional automatic replan must preserve locked assignments and stop after image/journal work. No ISO is overwritten and no physical writing is authorized by these checks.
