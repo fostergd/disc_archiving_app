@@ -438,3 +438,4 @@ pub mod jobs;
 pub mod batch;
 pub mod storage;
 pub mod progress;
+pub mod file_kind;

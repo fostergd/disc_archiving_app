@@ -65,6 +65,13 @@ pub(crate) fn legacy_helper_path(path:&Path)->PathBuf{
 }
 pub fn helper_env<'a>(command:&'a mut Command,work:&Path)->&'a mut Command{
     let work=legacy_helper_path(work);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: no console flash for GUI-launched helpers.
+        // Stdout/stderr pipes, exit status and existing verification remain intact.
+        command.creation_flags(0x08000000);
+    }
     command.env("TEMP",&work).env("TMP",&work)
 }
 

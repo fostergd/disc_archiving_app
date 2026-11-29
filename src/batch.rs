@@ -3,7 +3,7 @@ use anyhow::{bail,Result};
 use serde::{Deserialize,Serialize};
 use std::{path::{Path,PathBuf},collections::HashSet};
 use crate::optical::{BurnReceipt,BurnStage};
-#[derive(Debug,Clone,Deserialize)]
+#[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request{pub recorder:String,pub image:PathBuf,pub manifest:PathBuf,pub sha256:String}
 #[derive(Debug,Serialize)]

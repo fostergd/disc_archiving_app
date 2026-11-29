@@ -1,6 +1,7 @@
 #![cfg_attr(target_os="windows", windows_subsystem="windows")]
 use disc_archive::{scan,plan_mixed,ScanOptions,Inventory,Plan,Strategy,MEDIA};
 use disc_archive::editing;
+use disc_archive::file_kind::Kind;
 use eframe::egui;
 use std::{path::PathBuf,sync::mpsc::{self,Receiver},fs::File,io::{BufReader,BufWriter,Write}};
 enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf), Exported(String), Project(PathBuf,disc_archive::project::Project), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(PathBuf,Vec<disc_archive::jobs::Job>,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,Vec<disc_archive::jobs::Job>), Error(String) }
@@ -238,13 +239,13 @@ impl Studio{
     fn overview_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         workspace_heading(ui,"ARCHIVE WORKSPACE","Your archive workspace","Create a new optical archive or continue a saved project.");
         studio_card(ui,|ui|{
-            ui.label(egui::RichText::new("CURRENT PROJECT").color(accent(ui.visuals().dark_mode)).small().strong());
+            ui.label(egui::RichText::new("CURRENT PROJECT").color(accent(ui)).small().strong());
             ui.label(egui::RichText::new(&self.project_name).size(26.0).strong());
             ui.label(self.project_path.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"No saved project revision".into()));
             if self.dirty{ui.colored_label(ui.visuals().warn_fg_color,"Unsaved project changes");}
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui|{
-                if ui.add(primary_button("Start selecting files").min_size(egui::vec2(180.0,40.0))).clicked(){self.tab=0;}
+                if ui.add(primary_button(ui,"Start selecting files").min_size(egui::vec2(180.0,40.0))).clicked(){self.tab=0;}
                 let can_open=!self.dirty&&self.plan.is_none()&&self.inventory.is_none();
                 if ui.add_enabled(can_open,egui::Button::new("Open saved project").min_size(egui::vec2(170.0,40.0))).clicked(){
                     if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){
@@ -286,11 +287,11 @@ impl Studio{
                 for ((id,number,title,description),col) in row.iter().zip(cols.iter_mut()){
                     studio_card(col,|ui|{
                         ui.set_min_height(138.0);
-                        ui.label(egui::RichText::new(*number).size(24.0).color(accent(ui.visuals().dark_mode)).strong());
+                        ui.label(egui::RichText::new(*number).size(24.0).color(accent(ui)).strong());
                         ui.label(egui::RichText::new(*title).size(19.0).strong());
                         ui.label(*description);
                         ui.add_space(4.0);
-                        if ui.push_id(*id,|ui|ui.add(primary_button("Open workspace"))).inner.clicked(){self.tab=*id;}
+                        if ui.push_id(*id,|ui|ui.add(primary_button(ui,"Open workspace"))).inner.clicked(){self.tab=*id;}
                     });
                 }
             });
@@ -309,12 +310,12 @@ impl Studio{
         ui.heading("1. Choose a catalog");
         ui.horizontal_wrapped(|ui|{
             if ui.button("Create catalog").clicked(){
-                if let Some(path)=rfd::FileDialog::new().set_file_name("archive.sqlite").save_file(){
-                    self.spawn(ctx,move||{let db=Catalog::create(&path)?;let rows=db.projects()?;Ok(Work::CatalogOpened(path,rows))});
+                if let Some(path)=rfd::FileDialog::new().add_filter("Archive catalog",&["dac"]).set_file_name("archive.sqlite.dac").save_file(){
+                    self.spawn(ctx,move||{let path=Kind::Catalog.normalize(&path)?;let db=Catalog::create(&path)?;let rows=db.projects()?;Ok(Work::CatalogOpened(path,rows))});
                 }
             }
             if ui.button("Open catalog").clicked(){
-                if let Some(path)=rfd::FileDialog::new().add_filter("SQLite catalog",&["sqlite","db"]).pick_file(){
+                if let Some(path)=rfd::FileDialog::new().add_filter("Archive catalog",&["dac","sqlite","db"]).pick_file(){
                     self.spawn(ctx,move||{let db=Catalog::open(&path,false)?;let rows=db.projects()?;Ok(Work::CatalogOpened(path,rows))});
                 }
             }
@@ -414,11 +415,21 @@ impl Studio{
         if self.drives.is_none(){ui.label("Refresh recorders to see currently detected devices.");}
         let mut changed=false;
         if ui.button("Load explicit batch assignments (JSON)").clicked(){
-            if let Some(path)=rfd::FileDialog::new().add_filter("Batch JSON",&["json"]).pick_file(){
+            if let Some(path)=rfd::FileDialog::new().add_filter("Batch assignments",&["dab","json"]).pick_file(){
                 self.burn_requests.clear();changed=true;
                 match File::open(path).map_err(anyhow::Error::from).and_then(|f|serde_json::from_reader::<_,Vec<batch::Request>>(BufReader::new(f)).map_err(anyhow::Error::from)).and_then(|v|{batch::validate(&v,"WRITE-ONCE")?;Ok(v)}){
                     Ok(v)=>self.burn_requests=v,Err(e)=>self.status=format!("{e:#}"),
                 }
+            }
+        }
+        if ui.add_enabled(!self.burn_requests.is_empty(),egui::Button::new("Save batch assignments")).clicked(){
+            if let Some(path)=rfd::FileDialog::new().add_filter("Batch assignments",&["dab"]).set_file_name("batch.json.dab").save_file(){
+                let requests=self.burn_requests.clone();
+                self.spawn_named(ctx,"Saving batch assignments",move||{
+                    batch::validate(&requests,"WRITE-ONCE")?;
+                    save_new(Kind::Batch.normalize(&path)?,&requests)?;
+                    Ok(Work::Exported("Batch assignments saved; no recording authorized".into()))
+                });return;
             }
         }
         if ui.add_enabled(self.burn_requests.len()<16,egui::Button::new("Add recorder assignment (parallel burn)")).clicked(){
@@ -436,7 +447,7 @@ impl Studio{
                 changed|=prior!=r.recorder;
                 if ui.button("Choose ISO").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("Image",&["iso"]).pick_file(){r.image=p;changed=true;}}
                 ui.label(if r.image.as_os_str().is_empty(){"No image selected".into()}else{r.image.display().to_string()});
-                if ui.button("Choose manifest").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("Manifest",&["json"]).pick_file(){r.manifest=p;changed=true;}}
+                if ui.button("Choose manifest").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("Preparation manifest",&["dam","json"]).pick_file(){r.manifest=p;changed=true;}}
                 ui.label(if r.manifest.as_os_str().is_empty(){"No manifest selected".into()}else{r.manifest.display().to_string()});
                 ui.label("Expected SHA-256 (from verified image receipt)");
                 changed|=ui.add(egui::TextEdit::singleline(&mut r.sha256).hint_text("64 hexadecimal characters").desired_width(420.)).changed();
@@ -512,11 +523,11 @@ impl Studio{
         ui.label("Persistent write attempts and historical readback results. This workspace never starts a burn.");
         ui.label("Keep the same journal for recovery; do not create a replacement to bypass unresolved attempts.");
         let mut open=None;
-        if ui.button("Create journal").clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("jobs.sqlite").save_file(){open=Some((p,true));}}
-        if ui.button("Open journal").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("Burn journal",&["sqlite","db"]).pick_file(){open=Some((p,false));}}
+        if ui.button("Create journal").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("Burn journal",&["daj"]).set_file_name("jobs.sqlite.daj").save_file(){open=Some((p,true));}}
+        if ui.button("Open journal").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("Burn journal",&["daj","sqlite","db"]).pick_file(){open=Some((p,false));}}
         if let Some((path,create))=open{
             self.burn_previews.clear();self.burn_confirm=false;self.journal_path=None;self.jobs.clear();self.job_selection=None;self.job_recorder.clear();self.reconcile_note.clear();self.reconcile_confirm=false;self.verify_confirm=false;
-            self.spawn(ctx,move||{let j=if create{Journal::create(&path)?}else{Journal::open(&path)?};Ok(Work::Jobs(path,j.list()?,"Journal opened".into()))});return;
+            self.spawn(ctx,move||{let path=if create{Kind::Journal.normalize(&path)?}else{path};let j=if create{Journal::create(&path)?}else{Journal::open(&path)?};Ok(Work::Jobs(path,j.list()?,"Journal opened".into()))});return;
         }
         let Some(path)=self.journal_path.clone() else{ui.label("Open or create a local journal to see recorded attempts.");return;};
         ui.label(path.display().to_string());
@@ -637,15 +648,15 @@ impl Studio{
                     self.image_receipt=None;self.verify_receipt=None;
                     self.spawn_named(ctx,"Preparing image",move||Ok(Work::ImageCreated(disc_archive::image::create_udf(&p,n,&path)?)));
                 }
-            }else if let Some(path)=rfd::FileDialog::new().add_filter("Preparation manifest",&["json"]).set_file_name(format!("{label}.prepared.json")).save_file(){
-                self.spawn_named(ctx,"Preparing manifest",move||{let manifest=disc_archive::image::prepare(&p,n)?;save_new(path.clone(),&manifest)?;Ok(Work::ManifestSaved(path))});
+            }else if let Some(path)=rfd::FileDialog::new().add_filter("Preparation manifest",&["dam"]).set_file_name(format!("{label}.json.dam")).save_file(){
+                self.spawn_named(ctx,"Preparing manifest",move||{let path=Kind::Manifest.normalize(&path)?;let manifest=disc_archive::image::prepare(&p,n)?;save_new(path.clone(),&manifest)?;Ok(Work::ManifestSaved(path))});
             }
         }
         ui.separator();
         ui.heading("3. Verify an existing image independently");
         ui.label("Choose the exact image and its preparation manifest. Image verification is separate from physical disc readback.");
         ui.horizontal_wrapped(|ui|{
-            if ui.button("Choose manifest").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){self.manifest_path=Some(path);self.verify_receipt=None;}}
+            if ui.button("Choose manifest").clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Preparation manifest",&["dam","json"]).pick_file(){self.manifest_path=Some(path);self.verify_receipt=None;}}
             ui.label(self.manifest_path.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"No manifest selected".into()));
         });
         ui.horizontal_wrapped(|ui|{
@@ -699,7 +710,7 @@ impl Studio{
                     ui.label(egui::RichText::new("Drop files or folders here").size(20.0).strong());
                     ui.label("Local drives, mapped drives and network shares");
                     ui.horizontal_wrapped(|ui|{
-                        if ui.add(primary_button("Browse folders")).clicked(){if let Some(v)=rfd::FileDialog::new().pick_folders(){for p in v{self.add(p);}}}
+                        if ui.add(primary_button(ui,"Browse folders")).clicked(){if let Some(v)=rfd::FileDialog::new().pick_folders(){for p in v{self.add(p);}}}
                         if ui.button("Browse files").clicked(){if let Some(v)=rfd::FileDialog::new().pick_files(){for p in v{self.add(p);}}}
                     });
                 });
@@ -734,7 +745,7 @@ impl Studio{
                 if ui.add(egui::TextEdit::multiline(&mut self.exclusions).desired_rows(3).desired_width(340.0)).changed(){self.source_changed();}
             });
             ui.add_space(8.0);
-            if ui.add_enabled(!self.sources.is_empty(),primary_button(if self.inventory.is_some(){"Rescan selected sources"}else{"Scan selected sources"}).min_size(egui::vec2(190.0,36.0))).clicked(){
+            if ui.add_enabled(!self.sources.is_empty(),primary_button(ui,if self.inventory.is_some(){"Rescan selected sources"}else{"Scan selected sources"}).min_size(egui::vec2(190.0,36.0))).clicked(){
                 let roots=self.sources.clone();
                 let options=ScanOptions{extensions:self.extensions.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
                     exclude:self.exclusions.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),hash:self.hash};
@@ -819,7 +830,7 @@ impl Studio{
             if prior!=self.strategy{self.dirty=true;}
             ui.label(strategy_description(self.strategy));
             ui.horizontal_wrapped(|ui|{
-                if ui.add_enabled(self.inventory_ready()&&self.plan.is_none()&&(!self.follow_media||self.monitored_capacity().is_some()),primary_button("Create disc plan").min_size(egui::vec2(160.,36.))).clicked(){self.begin_plan(ctx,false);}
+                if ui.add_enabled(self.inventory_ready()&&self.plan.is_none()&&(!self.follow_media||self.monitored_capacity().is_some()),primary_button(ui,"Create disc plan").min_size(egui::vec2(160.,36.))).clicked(){self.begin_plan(ctx,false);}
                 if ui.add_enabled(self.inventory_ready()&&!self.follow_media,egui::Button::new("Compare strategies")).clicked(){self.begin_plan(ctx,true);}
                 if ui.add_enabled(self.plan.is_some()&&!self.follow_media,egui::Button::new("Replan unlocked discs")).clicked(){
                     match caps(&self.capacities){
@@ -876,7 +887,7 @@ impl Studio{
             }else{ui.label("Select an eligible blank write-once medium with enough capacity for the reserve.");}
             let existing=self.plan.is_some();
             if existing{ui.colored_label(ui.visuals().warn_fg_color,"Applying will replan unlocked discs only. Locked assignments stay unchanged; old images are not resized.");}
-            if ui.add_enabled(estimate.is_some(),primary_button(if existing{"Detect and replan unlocked discs"}else{"Detect and use writable capacity"})).clicked(){
+            if ui.add_enabled(estimate.is_some(),primary_button(ui,if existing{"Detect and replan unlocked discs"}else{"Detect and use writable capacity"})).clicked(){
                 let id=self.planning_recorder.clone().unwrap();
                 let reserve=reserve.unwrap();let old=self.plan.clone();let strategy=self.strategy;let pattern=self.pattern.clone();
                 self.drives=None;self.invalidate_burn_preview();self.verify_confirm=false;
@@ -895,12 +906,12 @@ impl Studio{
             ui.heading("Archive readiness");
             ui.label(egui::RichText::new("01  Inventory").small().strong().weak());
             if self.inventory_ready(){
-                ui.label(egui::RichText::new("Ready to plan").size(21.0).strong().color(accent(ui.visuals().dark_mode)));
+                ui.label(egui::RichText::new("Ready to plan").size(21.0).strong().color(accent(ui)));
             }else if self.plan.is_some(){ui.strong("Existing plan loaded");}
             else{
                 ui.colored_label(ui.visuals().warn_fg_color,"A scanned inventory is required");
                 ui.label("Scan valid sources or import a saved inventory from the Project menu.");
-                if ui.add(primary_button("Go to sources")).clicked(){self.tab=0;}
+                if ui.add(primary_button(ui,"Go to sources")).clicked(){self.tab=0;}
             }
             if let Some(i)=&self.inventory{
                 ui.label(format!("{} files | {}",i.files.len(),gb(i.files.iter().fold(0u64,|sum,f|sum.saturating_add(f.bytes)))));
@@ -1106,12 +1117,16 @@ impl Studio{
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui|{
                 ui.vertical(|ui|{
-                    ui.label(egui::RichText::new("DISC ARCHIVE STUDIO").size(25.0).strong().color(accent(ui.visuals().dark_mode)));
+                    ui.label(egui::RichText::new("DISC ARCHIVE STUDIO").size(25.0).strong().color(accent(ui)));
                     ui.label(egui::RichText::new("Archive workspace  /  Windows preview").small().weak());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    let dark=ctx.style().visuals.dark_mode;
-                    if ui.button(if dark{"Light theme"}else{"Dark theme"}).clicked(){apply_theme(ctx,!dark);}
+                    let previous=current_appearance(ctx);
+                    let mut appearance=previous;
+                    egui::ComboBox::from_id_salt("studio_appearance").selected_text(appearance.name()).show_ui(ui,|ui|{
+                        for mode in Appearance::ALL{ui.selectable_value(&mut appearance,mode,mode.name());}
+                    });
+                    if appearance!=previous{apply_theme(ctx,appearance);}
                     if self.dirty{ui.label(egui::RichText::new("Unsaved changes").strong());}
                 });
             });
@@ -1122,12 +1137,12 @@ impl Studio{
                     if ui.add_enabled(!self.dirty&&self.plan.is_none()&&self.inventory.is_none(),egui::Button::new("Open project")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){self.spawn(ctx,move||{let project=disc_archive::project::load(&path)?;Ok(Work::Project(path,project))});}}
                     if ui.button("Save new project revision").clicked(){self.save_project_dialog(ctx);}
                     if ui.button("Close project").clicked(){self.tab=5;}
-                    if ui.add_enabled(self.plan.is_none()&&self.inventory.is_none()&&self.sources.is_empty(),egui::Button::new("Load inventory")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){
+                    if ui.add_enabled(self.plan.is_none()&&self.inventory.is_none()&&self.sources.is_empty(),egui::Button::new("Load inventory")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Source inventory",&["dai","json"]).pick_file(){
                         self.spawn(ctx,move||Ok(Work::Inventory(serde_json::from_reader(BufReader::new(File::open(path)?))?)));
                     }}
-                    if ui.add_enabled(self.inventory.is_some(),egui::Button::new("Save inventory")).clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name("inventory.json").save_file(){self.status=save_new(path,self.inventory.as_ref().unwrap()).map(|_|"Inventory saved".into()).unwrap_or_else(|e|e.to_string());}}
-                    if ui.add_enabled(self.plan.is_none()&&!self.inventory_stale,egui::Button::new("Load plan")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){let inventory=self.inventory.clone();self.spawn(ctx,move||{let p:Plan=serde_json::from_reader(BufReader::new(File::open(path)?))?;editing::validate(&p)?;let project=disc_archive::project::Project{inventory,plan:Some(p.clone()),reserve:p.reserve,strategy:p.strategy,..Default::default()};project.validate()?;Ok(Work::Plan(p))});}}
-                    if ui.add_enabled(self.plan.is_some(),egui::Button::new("Save plan as")).clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name("plan.json").save_file(){let p=self.plan.as_ref().unwrap().clone();self.spawn(ctx,move||{save_new(path,&p)?;Ok(Work::Exported("Plan exported; project changes remain unsaved".into()))});}}
+                    if ui.add_enabled(self.inventory.is_some(),egui::Button::new("Save inventory")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Source inventory",&["dai"]).set_file_name("inventory.json.dai").save_file(){self.status=Kind::Inventory.normalize(&path).and_then(|path|save_new(path,self.inventory.as_ref().unwrap())).map(|_|"Inventory saved".into()).unwrap_or_else(|e|e.to_string());}}
+                    if ui.add_enabled(self.plan.is_none()&&!self.inventory_stale,egui::Button::new("Load plan")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Disc plan",&["dap","json"]).pick_file(){let inventory=self.inventory.clone();self.spawn(ctx,move||{let p:Plan=serde_json::from_reader(BufReader::new(File::open(path)?))?;editing::validate(&p)?;let project=disc_archive::project::Project{inventory,plan:Some(p.clone()),reserve:p.reserve,strategy:p.strategy,..Default::default()};project.validate()?;Ok(Work::Plan(p))});}}
+                    if ui.add_enabled(self.plan.is_some(),egui::Button::new("Save plan as")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Disc plan",&["dap"]).set_file_name("plan.json.dap").save_file(){let p=self.plan.as_ref().unwrap().clone();self.spawn(ctx,move||{save_new(Kind::Plan.normalize(&path)?,&p)?;Ok(Work::Exported("Plan exported; project changes remain unsaved".into()))});}}
                     if ui.add_enabled(self.plan.is_some(),egui::Button::new("Close plan")).clicked(){self.status="Save the plan before closing; use the separate confirmation below.".into();self.tab=3;}
                     });
                     ui.separator();
@@ -1337,18 +1352,34 @@ const NAVIGATION:&[(&str,&[(usize,&str)])]=&[
     ("LIBRARY",&[(6,"Archive catalog")]),
     ("SETTINGS",&[(12,"Storage")]),
 ];
-fn accent(dark:bool)->egui::Color32{
-    if dark{egui::Color32::from_rgb(93,190,255)}else{egui::Color32::from_rgb(0,92,166)}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Appearance{Dark,Light,StormforgedDark,StormforgedLight}
+impl Appearance{
+    const ALL:[Self;4]=[Self::Dark,Self::Light,Self::StormforgedDark,Self::StormforgedLight];
+    fn name(self)->&'static str{match self{Self::Dark=>"Dark",Self::Light=>"Light",Self::StormforgedDark=>"Stormforged Dark",Self::StormforgedLight=>"Stormforged Light"}}
+    fn dark(self)->bool{matches!(self,Self::Dark|Self::StormforgedDark)}
+    fn accent(self)->egui::Color32{let rgb=egui::Color32::from_rgb;match self{
+        Self::Dark=>rgb(93,190,255),Self::Light=>rgb(0,92,166),
+        Self::StormforgedDark=>rgb(191,160,255),Self::StormforgedLight=>rgb(92,42,151)}}
+    fn primary(self)->egui::Color32{let rgb=egui::Color32::from_rgb;match self{
+        Self::Dark|Self::Light=>rgb(0,103,181),Self::StormforgedDark=>rgb(105,57,178),Self::StormforgedLight=>rgb(91,46,151)}}
+    fn chrome(self)->egui::Color32{let rgb=egui::Color32::from_rgb;match self{
+        Self::Dark=>rgb(19,25,35),Self::Light=>rgb(227,234,244),
+        Self::StormforgedDark=>rgb(22,19,37),Self::StormforgedLight=>rgb(230,224,240)}}
 }
+fn current_appearance(ctx:&egui::Context)->Appearance{
+    ctx.data(|d|d.get_temp(egui::Id::new("studio_appearance_mode"))).unwrap_or(Appearance::Dark)
+}
+fn accent(ui:&egui::Ui)->egui::Color32{current_appearance(ui.ctx()).accent()}
 fn tile_columns(width:f32)->usize{
     if width>=900.0{3}else if width>=560.0{2}else{1}
 }
-fn primary_button(label:&str)->egui::Button<'_>{
+fn primary_button<'a>(ui:&egui::Ui,label:&'a str)->egui::Button<'a>{
     egui::Button::new(egui::RichText::new(label).strong().color(egui::Color32::WHITE))
-        .fill(egui::Color32::from_rgb(0,103,181))
+        .fill(current_appearance(ui.ctx()).primary())
 }
 fn workspace_heading(ui:&mut egui::Ui,section:&str,title:&str,description:&str){
-    ui.label(egui::RichText::new(section).color(accent(ui.visuals().dark_mode)).small().strong());
+    ui.label(egui::RichText::new(section).color(accent(ui)).small().strong());
     ui.label(egui::RichText::new(title).size(29.0).strong());
     ui.label(description);
     ui.add_space(12.0);
@@ -1366,19 +1397,23 @@ fn studio_card<R>(ui:&mut egui::Ui,contents:impl FnOnce(&mut egui::Ui)->R)->egui
 }
 fn chrome_frame(ctx:&egui::Context)->egui::Frame{
     let style=ctx.style();
-    let fill=if style.visuals.dark_mode{egui::Color32::from_rgb(19,25,35)}else{egui::Color32::from_rgb(227,234,244)};
+    let fill=current_appearance(ctx).chrome();
     egui::Frame::side_top_panel(&style).fill(fill).inner_margin(egui::Margin::same(12))
 }
-fn apply_theme(ctx:&egui::Context,dark:bool){
+fn apply_theme(ctx:&egui::Context,appearance:Appearance){
+    let dark=appearance.dark();
+    ctx.data_mut(|d|d.insert_temp(egui::Id::new("studio_appearance_mode"),appearance));
     let theme=if dark{egui::Theme::Dark}else{egui::Theme::Light};
     let mut style=(*ctx.style_of(theme)).clone();
     let rgb=egui::Color32::from_rgb;
     let mut v=if dark{egui::Visuals::dark()}else{egui::Visuals::light()};
-    let (surface,card,input,border,text,control,hover,active,selected)=if dark{
-        (rgb(12,17,25),rgb(29,39,53),rgb(16,23,33),rgb(61,78,98),rgb(237,243,250),rgb(42,55,73),rgb(53,76,101),rgb(31,102,164),rgb(23,83,138))
-    }else{
-        (rgb(240,245,251),rgb(255,255,255),rgb(247,250,254),rgb(163,180,201),rgb(22,39,60),rgb(218,228,241),rgb(199,222,244),rgb(170,207,242),rgb(184,218,250))
+    let (surface,card,input,border,text,control,hover,active,selected)=match appearance{
+        Appearance::Dark=>(rgb(12,17,25),rgb(29,39,53),rgb(16,23,33),rgb(61,78,98),rgb(237,243,250),rgb(42,55,73),rgb(53,76,101),rgb(31,102,164),rgb(23,83,138)),
+        Appearance::Light=>(rgb(240,245,251),rgb(255,255,255),rgb(247,250,254),rgb(163,180,201),rgb(22,39,60),rgb(218,228,241),rgb(199,222,244),rgb(170,207,242),rgb(184,218,250)),
+        Appearance::StormforgedDark=>(rgb(13,11,24),rgb(29,25,47),rgb(19,16,33),rgb(102,85,142),rgb(240,234,250),rgb(46,38,69),rgb(63,48,94),rgb(88,54,145),rgb(70,42,118)),
+        Appearance::StormforgedLight=>(rgb(246,243,250),rgb(255,253,255),rgb(250,247,253),rgb(170,153,194),rgb(42,28,61),rgb(230,222,241),rgb(216,200,240),rgb(201,181,232),rgb(215,197,244)),
     };
+    v.hyperlink_color=appearance.accent();
     v.panel_fill=surface;v.window_fill=card;v.faint_bg_color=card;v.extreme_bg_color=input;
     v.window_stroke=egui::Stroke::new(1.0,border);
     v.selection.bg_fill=selected;v.selection.stroke=egui::Stroke::new(1.0,text);
@@ -1409,8 +1444,10 @@ fn studio_palette_and_responsive_tiles(){
     assert_eq!(tile_columns(650.0),2);
     assert_eq!(tile_columns(1100.0),3);
     let ctx=egui::Context::default();
-    for dark in [true,false,true]{
-        apply_theme(&ctx,dark);
+    for appearance in Appearance::ALL.into_iter().chain([Appearance::Dark]){
+        apply_theme(&ctx,appearance);
+        let dark=appearance.dark();
+        assert_eq!(current_appearance(&ctx),appearance);
         let _=ctx.run(egui::RawInput::default(),|ctx|{
             assert_eq!(ctx.style().visuals.dark_mode,dark);
             assert_ne!(ctx.style().visuals.panel_fill,ctx.style().visuals.faint_bg_color);
@@ -1427,7 +1464,7 @@ fn navigation_preserves_every_workspace(){
     assert_eq!(Studio::default().tab,11);
 }
 fn main()->eframe::Result<()>{
-    eframe::run_native("Disc Archive Studio",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1200.,850.]).with_min_inner_size([800.,600.]),..Default::default()},Box::new(|cc|{apply_theme(&cc.egui_ctx,true);Ok(Box::<Studio>::default())}))
+    eframe::run_native("Disc Archive Studio",eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1200.,850.]).with_min_inner_size([800.,600.]),..Default::default()},Box::new(|cc|{apply_theme(&cc.egui_ctx,Appearance::Dark);Ok(Box::<Studio>::default())}))
 }
 
  // A count match alone is not authorization: bind every displayed preview to its target and checksum.
@@ -1481,7 +1518,7 @@ mod source_workflow_tests{
 mod redesigned_workspace_smoke_tests{
     use super::*;
     #[test]
-    fn every_workspace_renders_at_supported_sizes_in_both_themes(){
+    fn every_workspace_renders_at_supported_sizes_in_all_four_themes(){
         let entries=vec![
             disc_archive::Entry{source:"fixture/episode 01.mkv".into(),archive:"Series/episode 01.mkv".into(),bytes:20480,sha256:Some("a".repeat(64))},
             disc_archive::Entry{source:"fixture/episode 02.mkv".into(),archive:"Series/episode 02.mkv".into(),bytes:20480,sha256:Some("a".repeat(64))},
@@ -1489,12 +1526,13 @@ mod redesigned_workspace_smoke_tests{
         let fixture_plan=plan_mixed(&entries,&[100_000_000],50_000_000,Strategy::Hybrid).unwrap();
         let mut pages:Vec<_>=NAVIGATION.iter().flat_map(|(_,pages)|pages.iter().map(|(id,_)|*id)).collect();
         pages.extend([3,5]);
-        for dark in [false,true]{
+        for appearance in Appearance::ALL{
+            let dark=appearance.dark();
             for width in [800.,1200.,1600.]{
                 for populated in [false,true]{
                     for &tab in &pages{
                         let ctx=egui::Context::default();
-                        apply_theme(&ctx,dark);
+                        apply_theme(&ctx,appearance);
                         let mut studio=Studio::default();
                         studio.tab=tab;
                         if populated{

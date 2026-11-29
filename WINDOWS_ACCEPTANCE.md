@@ -47,3 +47,6 @@ Confirm both x64 executables launch on the intended Windows installation. The re
 ## Phase 8C activity reporting and deferred hardware tests
 - Owner reported the six R1 interactive checks passed. DVD/BD mixed media and simultaneous physical recording are deferred indefinitely, not accepted; continue with available single-recorder testing.
 - Scan disposable files and create/verify a test ISO; check that status names change and elapsed time updates. Use sufficiently large files to observe byte-rate and stage ETA; short or unmeasurable stages may omit ETA. Ensure 100% in an individual stage never implies overall verification or completed recording.
+
+## Phase 8D acceptance
+- Owner accepted all six Phase 8C activity checks; do not repeat unless a regression occurs. Save/open each typed file through its corresponding workspace (including legacy files); confirm no replacement of existing outputs. SQLite catalogs/journals keep their existing schema and protection. Inspect all four appearance modes and confirm readable text, warnings and controls. Observe drive discovery and UDF creation/verification; no standalone PowerShell console should appear. Check errors remain visible if an operation fails. Physical DVD and concurrent recorder tests remain indefinitely deferred.

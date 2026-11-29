@@ -46,15 +46,7 @@ impl Project {
 }
 /// Normalize a user-chosen project filename, without modifying the parent directory.
 pub fn normalized_save_path(path:&Path)->Result<PathBuf>{
-    let name=path.file_name().context("Choose a project filename")?;
-    let mut stem=Path::new(name);
-    while stem.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("json")||ext.eq_ignore_ascii_case("das")){
-        stem=Path::new(stem.file_stem().context("Invalid project filename")?);
-    }
-    let mut name=stem.as_os_str().to_os_string();
-    if name.is_empty(){bail!("Choose a project filename");}
-    name.push(".json.das");
-    Ok(path.with_file_name(name))
+    crate::file_kind::Kind::Project.normalize(path)
 }
 // Write to a temporary sibling, flush it, and publish without overwriting.
 // A failed save never replaces an earlier project.
