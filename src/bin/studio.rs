@@ -497,20 +497,26 @@ impl Studio{
         ui.label("Read-only image and media checks. The writer repeats safety checks before any physical write.");
         if ui.add_enabled(!self.burn_requests.is_empty()&&self.history_link.is_some()&&self.history_error.is_none(),egui::Button::new("Validate all assignments")).clicked(){
             self.burn_previews.clear();self.burn_confirm=false;
-            let requests=self.burn_requests.clone();let link=self.history_link.clone().unwrap();
+            let requests=self.burn_requests.clone();let link=self.history_link.clone().unwrap();let plan=self.plan.clone();
             self.spawn_named(ctx,"Validating recorder assignments",move||{
                 batch::validate(&requests,"WRITE-ONCE")?;
                 let history=link.open()?;
+                let plan=plan.as_ref().ok_or_else(||anyhow::anyhow!("Project requires a disc plan"))?;
+                let mut manifests=Vec::new();
                 let mut previews=Vec::new();
                 let mut paths=std::collections::HashSet::new();
                 for r in requests{
                     let image=r.image.canonicalize()?;
                     if !paths.insert(image.to_string_lossy().to_lowercase()){anyhow::bail!("Duplicate image path");}
                     let manifest=serde_json::from_reader(BufReader::new(File::open(r.manifest)?))?;
+                    disc_archive::image::check_planned_manifest(plan,&manifest)?;
                     history.check_overlap(&manifest)?;
+                    for prior in &manifests{
+                        if disc_archive::jobs::overlap(prior,&manifest).is_some()||prior.number==manifest.number||prior.label.eq_ignore_ascii_case(&manifest.label){anyhow::bail!("Duplicate disc or file across assignments");}
+                    }
                     let p=optical::burn_preview(&manifest,&image,&r.recorder)?;
                     if !p.image_sha256.eq_ignore_ascii_case(&r.sha256){anyhow::bail!("Approved SHA-256 mismatch");}
-                    previews.push(p);
+                    previews.push(p);manifests.push(manifest);
                 }
                 Ok(Work::BatchPreview(previews))
             });return;
@@ -532,12 +538,15 @@ impl Studio{
         ui.add_enabled_ui(ready,|ui|{ui.checkbox(&mut self.burn_confirm,"I authorize irreversible writing to every listed recorder and confirm the intended blank media are inserted.");});
         if ui.add_enabled(ready&&self.burn_confirm,egui::Button::new("Start authorized batch")).clicked(){
             let link=self.history_link.clone().unwrap();let requests=self.burn_requests.clone();
+            let saved_path=self.project_path.clone().unwrap();
+            let current=match self.snapshot(){Ok(p)=>p,Err(e)=>{self.status=format!("{e:#}");self.status_error=true;self.invalidate_burn_preview();return;}};
             self.burn_confirm=false;self.burn_previews.clear();self.burn_outcomes.clear();self.burn_stages.clear();self.burn_meters.clear();
             let (tx,rx)=mpsc::channel();self.burn_progress=Some(rx);
             let repaint=ctx.clone();
             self.spawn_named(ctx,"Running authorized recording batch",move||{
-                drop(link.open()?);
-                let outcomes=batch::execute(requests,&link.path,"WRITE-ONCE",|id,stage|{let _=tx.send((id.to_owned(),stage));repaint.request_repaint();})?;
+                let saved=disc_archive::project::load(&saved_path)?;
+                if serde_json::to_value(&saved)?!=serde_json::to_value(&current)?{anyhow::bail!("Saved project differs from current project; save and validate a new revision before recording");}
+                let outcomes=batch::execute_project(requests,&saved,"WRITE-ONCE",|id,stage|{let _=tx.send((id.to_owned(),stage));repaint.request_repaint();})?;
                 Ok(Work::BatchDone(outcomes,link.snapshot()?))
             });
         }
@@ -663,9 +672,10 @@ impl Studio{
         if ui.button("Storage settings").clicked(){self.tab=12;}
         let mut chosen=None;
         if let Some(p)=self.plan.as_ref(){
-            if !p.discs.iter().any(|d|d.number==self.image_disc){self.image_disc=p.discs.first().map(|d|d.number).unwrap_or(0);}
+            let statuses:std::collections::BTreeMap<_,_>=p.discs.iter().map(|d|(d.number,disc_archive::jobs::planned_status(d,p.reserve,&self.history_records,self.history_error.is_some()))).collect();
+            if !p.discs.iter().any(|d|d.number==self.image_disc){self.image_disc=p.discs.iter().find(|d|!d.files.is_empty()&&statuses[&d.number].pending()).or_else(||p.discs.first()).map(|d|d.number).unwrap_or(0);}
             egui::ComboBox::from_label("Disc to prepare").selected_text(format!("Disc {}",self.image_disc)).show_ui(ui,|ui|{
-                for d in &p.discs{ui.selectable_value(&mut self.image_disc,d.number,format!("{} - {} files",d.label,d.files.len()));}
+                for d in &p.discs{ui.selectable_value(&mut self.image_disc,d.number,format!("{} - {} files - {}",d.label,d.files.len(),statuses[&d.number].label()));}
             });
             if let Some(d)=p.discs.iter().find(|d|d.number==self.image_disc){
                 ui.strong(format!("{} | {} files",d.label,d.files.len()));
@@ -673,9 +683,11 @@ impl Studio{
                 ui.heading("2. Prepare manifest or create image");
                 ui.label("The preparation manifest records expected paths, lengths and SHA-256 hashes. Keep it with the image for later verification.");
                 let mut prepare=false;let mut create=false;
+                let state=statuses[&d.number];
+                if !state.pending(){ui.colored_label(ui.visuals().warn_fg_color,format!("{}; review project disc history before preparing another image.",state.label()));}
                 ui.horizontal(|ui|{
-                    prepare=ui.add_enabled(!d.files.is_empty(),egui::Button::new("Save preparation manifest")).clicked();
-                    create=ui.add_enabled(!d.files.is_empty(),egui::Button::new("Create verified image")).clicked();
+                    prepare=ui.add_enabled(!d.files.is_empty()&&state.pending(),egui::Button::new("Save preparation manifest")).clicked();
+                    create=ui.add_enabled(!d.files.is_empty()&&state.pending(),egui::Button::new("Create verified image")).clicked();
                 });
                 if prepare||create{chosen=Some((p.clone(),d.number,d.label.clone(),create));}
             }
@@ -985,6 +997,14 @@ impl Studio{
         }
         self.planner_readiness_ui(ui);
         let Some(p)=self.plan.as_mut() else{return;};
+        let history_unavailable=self.history_error.is_some();
+        let statuses:std::collections::BTreeMap<_,_>=p.discs.iter().map(|d|(d.number,disc_archive::jobs::planned_status(d,p.reserve,&self.history_records,history_unavailable))).collect();
+        let pending=p.discs.iter().filter(|d|!d.files.is_empty()&&statuses[&d.number].pending()).count();
+        let verified=statuses.values().filter(|&&v|v==disc_archive::jobs::PlannedStatus::Verified).count();
+        ui.label(format!("{verified} historically verified discs | {pending} pending nonempty discs"));
+        if let Some(next)=p.discs.iter().find(|d|!d.files.is_empty()&&statuses[&d.number].pending()){
+            if ui.button(format!("Prepare next pending disc: {}",next.label)).clicked(){self.image_disc=next.number;self.tab=7;}
+        }
         ui.add_space(8.0);
         let assigned:usize=p.discs.iter().map(|d|d.files.len()).sum();
         let used:u128=p.discs.iter().map(|d|d.estimated_used as u128).sum();
@@ -1021,6 +1041,8 @@ impl Studio{
                     ui.horizontal_wrapped(|ui|{
                         if ui.selectable_label(self.selected==Some(d.number),egui::RichText::new(&d.label).strong()).clicked(){self.selected=Some(d.number);}
                         ui.label(format!("{} files",d.files.len()));
+                        let state=statuses[&d.number];
+                        if state.pending(){ui.label(state.label());}else{ui.strong(state.label());}
                         if d.locked{ui.strong("Locked");}
                     });
                     ui.add(egui::ProgressBar::new(utilization(d.estimated_used as u128,available as u128)).text(format!("{} used / {} usable | {} free",gb(d.estimated_used),gb(available),gb(available.saturating_sub(d.estimated_used)))));

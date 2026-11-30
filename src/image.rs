@@ -45,6 +45,17 @@ fn check_paths(files:&[Entry])->Result<()>{
     Ok(())
 }
 // This snapshot checks bytes and hashes at preflight time, not during a subsequent image write.
+/// Validate a prepared manifest against the saved plan without accessing sources.
+pub fn matches_planned_disc(d:&Disc,reserve:u64,m:&PreparedDisc)->bool{
+    if d.number!=m.number||d.label!=m.label||d.capacity!=m.capacity||reserve!=m.reserve||d.estimated_used!=m.estimated_used||d.files.len()!=m.files.len(){return false;}
+    let expected:std::collections::HashMap<_,_>=d.files.iter().map(|f|(&f.archive,f)).collect();
+    expected.len()==m.files.len() && m.files.iter().all(|f|expected.get(&f.archive).is_some_and(|e|e.source==f.source&&e.bytes==f.bytes&&e.sha256.as_ref().is_none_or(|h|h.eq_ignore_ascii_case(&f.sha256))))
+}
+pub fn check_planned_manifest(p:&Plan,m:&PreparedDisc)->Result<()>{
+    validate_manifest(m)?;
+    if !p.discs.iter().any(|d|matches_planned_disc(d,p.reserve,m)){bail!("Preparation manifest does not match the saved project disc");}
+    Ok(())
+}
 pub fn prepare(p:&Plan,number:usize)->Result<PreparedDisc>{
     editing::validate(p)?;
     let d=p.discs.iter().find(|d|d.number==number).context("Disc not found")?;
@@ -323,4 +334,14 @@ fn publication_preserves_existing_destination_and_staged_bytes(){
     publish_image(&staged,&fresh).unwrap();
     std::fs::remove_file(&staged).unwrap();
     assert_eq!(std::fs::read(&fresh).unwrap(),b"verified");
+}
+
+#[cfg(test)]
+#[test]fn prepared_manifest_bound_to_saved_disc(){
+    let t=tempfile::tempdir().unwrap();let f=t.path().join("fixture.bin");std::fs::write(&f,b"sample").unwrap();
+    let p=plan(&[Entry{source:f.clone(),archive:"fixture.bin".into(),bytes:6,sha256:Some(digest(&f).unwrap())}],100_000_000,0,Strategy::Sequential).unwrap();
+    let mut m=prepare(&p,1).unwrap();assert!(check_planned_manifest(&p,&m).is_ok());
+    m.files[0].sha256="0".repeat(64);assert!(check_planned_manifest(&p,&m).is_err());
+    let mut m=prepare(&p,1).unwrap();m.label="WRONG".into();assert!(check_planned_manifest(&p,&m).is_err());
+    let mut m=prepare(&p,1).unwrap();m.files[0].source="other.bin".into();assert!(check_planned_manifest(&p,&m).is_err());
 }

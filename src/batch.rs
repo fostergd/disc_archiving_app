@@ -41,16 +41,27 @@ where F:Fn(Request)->Result<BurnReceipt>+Sync{
     })
 }
 pub fn execute(requests:Vec<Request>,journal:&Path,confirmation:&str,progress:impl Fn(&str,BurnStage)+Sync)->Result<Vec<Outcome>>{
+    execute_inner(requests,journal,None,None,confirmation,progress)
+}
+pub fn execute_project(requests:Vec<Request>,project:&crate::project::Project,confirmation:&str,progress:impl Fn(&str,BurnStage)+Sync)->Result<Vec<Outcome>>{
+    project.validate()?;
+    let link=project.recording_history.as_ref().ok_or_else(||anyhow::anyhow!("Saved project requires a linked journal"))?;
+    let plan=project.plan.as_ref().ok_or_else(||anyhow::anyhow!("Saved project requires a disc plan"))?;
+    execute_inner(requests,&link.path,Some(link),Some(plan),confirmation,progress)
+}
+fn execute_inner(requests:Vec<Request>,journal:&Path,link:Option<&crate::jobs::Link>,plan:Option<&crate::Plan>,confirmation:&str,progress:impl Fn(&str,BurnStage)+Sync)->Result<Vec<Outcome>>{
     validate(&requests,confirmation)?;
     // Validate all input manifests and paths before launching any worker.
     let journal=journal.canonicalize()?;
-    let history=crate::jobs::Journal::open(&journal)?;
+    let open=||match link{Some(link)=>link.open(),None=>crate::jobs::Journal::open(&journal)};
+    let history=open()?;
     let mut images=HashSet::new();
     let mut prepared:std::collections::HashMap<String,(PathBuf,crate::image::PreparedDisc)>=std::collections::HashMap::new();
     for r in &requests{
         let image=r.image.canonicalize()?;
         if !images.insert(image.to_string_lossy().to_lowercase()){bail!("Use distinct image paths for simultaneous jobs");}
         let manifest:crate::image::PreparedDisc=serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&r.manifest)?))?;
+        if let Some(p)=plan{crate::image::check_planned_manifest(p,&manifest)?;}
         history.check_overlap(&manifest)?;
         for (_,prior) in prepared.values(){
             if let Some(path)=crate::jobs::overlap(prior,&manifest){bail!("Duplicate file across batch assignments: {path}");}
@@ -62,7 +73,7 @@ pub fn execute(requests:Vec<Request>,journal:&Path,confirmation:&str,progress:im
     let settings=crate::storage::current();
     Ok(run_workers(requests,|r|crate::storage::scoped(settings.clone(),||{
         let (image,manifest)=&prepared[&r.recorder];
-        let j=crate::jobs::Journal::open(&journal)?;
+        let j=open()?;
         crate::optical::burn_logged_with_progress(&j,manifest,image,&r.recorder,&r.sha256,confirmation,&mut |stage|progress(&r.recorder,stage))
     })))
 }

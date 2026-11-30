@@ -32,6 +32,32 @@ pub struct Job{
 pub struct Link{pub path:std::path::PathBuf,pub identity:String}
 #[derive(Debug,Clone)]
 pub struct ArchiveRecord{pub job:Job,pub manifest:Option<crate::image::PreparedDisc>}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum PlannedStatus{Pending,Written,Verified,ReadbackFailed,Blocked,Unavailable}
+impl PlannedStatus{
+    pub fn label(self)->&'static str{match self{Self::Pending=>"Pending",Self::Written=>"Written - verify",Self::Verified=>"Historically verified",Self::ReadbackFailed=>"Readback failed",Self::Blocked=>"History conflict / inspect",Self::Unavailable=>"History unavailable"}}
+    pub fn pending(self)->bool{self==Self::Pending}
+}
+// Only matching manifests qualify for completed status; any overlapping
+// unmatched or unresolved attempt blocks preparation instead of hiding files.
+pub fn planned_status(d:&crate::Disc,reserve:u64,records:&[ArchiveRecord],unavailable:bool)->PlannedStatus{
+    if unavailable{return PlannedStatus::Unavailable;}
+    let mut status=PlannedStatus::Pending;
+    let paths:std::collections::HashSet<_>=d.files.iter().map(|f|f.archive.to_lowercase()).collect();
+    let sources:std::collections::HashSet<_>=d.files.iter().map(|f|f.source.to_string_lossy().to_lowercase()).collect();
+    for record in records{
+        let job=&record.job;
+        if job.state!="written_unverified"&&job.reconciliation.is_some(){continue;}
+        let Some(m)=&record.manifest else{return PlannedStatus::Blocked;};
+        if job.state=="written_unverified"&&crate::image::matches_planned_disc(d,reserve,m){
+            if status!=PlannedStatus::Pending{return PlannedStatus::Blocked;}
+            status=match job.verification_status.as_deref(){Some("content_verified")=>PlannedStatus::Verified,Some("verification_failed")=>PlannedStatus::ReadbackFailed,_=>PlannedStatus::Written};
+        }else if m.number==d.number||m.label.eq_ignore_ascii_case(&d.label)||m.files.iter().any(|f|paths.contains(&f.archive.to_lowercase())||sources.contains(&f.source.to_string_lossy().to_lowercase())){
+            return PlannedStatus::Blocked;
+        }
+    }
+    status
+}
 #[derive(Debug)]
 pub struct Snapshot{pub link:Link,pub records:Vec<ArchiveRecord>}
 impl Snapshot{
@@ -271,4 +297,25 @@ mod tests{
     let wrong=t.path().join("wrong.sqlite");Journal::create(&wrong).unwrap();
     let wrong=Link{path:wrong.canonicalize().unwrap(),identity:link.identity.clone()};
     assert!(wrong.open().is_err());
+}
+
+#[cfg(test)]
+#[test]fn pending_disc_status_uses_manifest_not_just_number(){
+    let t=tempfile::tempdir().unwrap();let path=t.path().join("history.daj");
+    let f=t.path().join("source.bin");std::fs::write(&f,b"test").unwrap();
+    let p=crate::plan(&[crate::Entry{source:f,archive:"source.bin".into(),bytes:4,sha256:None}],100_000_000,0,crate::Strategy::Sequential).unwrap();
+    let m=crate::image::prepare(&p,1).unwrap();let d=&p.discs[0];
+    let j=Journal::create(&path).unwrap();let h="a".repeat(64);
+    assert_eq!(planned_status(d,p.reserve,&[],false),PlannedStatus::Pending);
+    assert_eq!(planned_status(d,p.reserve,&[],true),PlannedStatus::Unavailable);
+    let id=j.begin_bound("A",Path::new("image.iso"),&h,&m).unwrap();
+    assert_eq!(planned_status(d,p.reserve,&j.snapshot(&path).unwrap().records,false),PlannedStatus::Blocked);
+    j.finish(id,true,"written").unwrap();
+    assert_eq!(planned_status(d,p.reserve,&j.snapshot(&path).unwrap().records,false),PlannedStatus::Written);
+    j.record_readback(id,"A",true,"matched").unwrap();
+    assert_eq!(planned_status(d,p.reserve,&j.snapshot(&path).unwrap().records,false),PlannedStatus::Verified);
+    let mut changed=d.clone();changed.files[0].bytes+=1;
+    assert_eq!(planned_status(&changed,p.reserve,&j.snapshot(&path).unwrap().records,false),PlannedStatus::Blocked);
+    j.record_readback(id,"A",false,"mismatch").unwrap();
+    assert_eq!(planned_status(d,p.reserve,&j.snapshot(&path).unwrap().records,false),PlannedStatus::ReadbackFailed);
 }
