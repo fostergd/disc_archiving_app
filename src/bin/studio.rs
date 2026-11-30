@@ -18,7 +18,7 @@ struct Studio {
     activity:Option<std::sync::Arc<std::sync::Mutex<disc_archive::progress::Snapshot>>>, activity_started:Option<std::time::Instant>,
     burn_meters:std::collections::BTreeMap<String,disc_archive::progress::Snapshot>,
     pattern:String, move_path:String, destination:usize, search:String, planner_folder:Option<String>, tab:usize,
-    inventory_stale:bool, inventory_search:String, duplicate_groups:Vec<Vec<String>>, dirty:bool, close_prompt:bool,
+    inventory_stale:bool, inventory_search:String, duplicate_groups:Vec<Vec<String>>, dirty:bool, close_prompt:bool, exit_authorized:bool,
     project_name:String, project_path:Option<PathBuf>, status_error:bool,
     image_disc:usize, image_receipt:Option<disc_archive::image::ImageReceipt>, verify_receipt:Option<disc_archive::image::VerificationReceipt>, image_path:Option<PathBuf>, manifest_path:Option<PathBuf>,
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
@@ -26,7 +26,7 @@ struct Studio {
 impl Default for Studio {
     fn default()->Self{Self{burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,sources:vec![],source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
-        worker:None,activity:None,activity_started:None,burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,project_name:"Untitled archive".into(),project_path:None,status_error:false,image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
+        worker:None,activity:None,activity_started:None,burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,status_error:false,image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
 fn caps(text:&str)->anyhow::Result<Vec<u64>> {let v=text.split(',').map(|s|s.trim().parse::<u64>()).collect::<Result<Vec<_>,_>>()?;Ok(v)}
 fn save_new<T:serde::Serialize>(path:PathBuf,value:&T)->anyhow::Result<()>{
@@ -92,7 +92,7 @@ impl Studio{
     }
     fn monitor_media(&mut self,ctx:&egui::Context){
         use std::time::{Duration,Instant};
-        if !self.follow_media||self.tab!=1||self.close_prompt{return;}
+        if !self.follow_media||self.tab!=1||self.close_prompt||self.exit_authorized{return;}
         let Some(id)=self.planning_recorder.clone() else{return;};
         let interval=Duration::from_secs(15);
         let remaining=self.media_checked.map(|t|interval.saturating_sub(t.elapsed())).unwrap_or_default();
@@ -176,7 +176,7 @@ impl Studio{
         self.spawn_named(ctx,"Processing request",f);
     }
     fn spawn_named(&mut self,ctx:&egui::Context,name:&'static str,f:impl FnOnce()->anyhow::Result<Work>+Send+'static){
-        if self.worker.is_some(){return;}
+        if self.worker.is_some()||self.exit_authorized||self.close_prompt{return;}
         let (tx,rx)=mpsc::channel();let ctx=ctx.clone();
         let settings=self.storage.clone();
         let now=std::time::Instant::now();
@@ -1172,11 +1172,44 @@ impl Studio{
         }
         ui.weak("Settings are saved with a project revision. Project/catalog/journal paths remain explicitly chosen; project saves use a temporary sibling for safe publication. Free-space checks are snapshots, not reservations.");
     }
+    fn authorize_exit(&mut self,ctx:&egui::Context)->bool{
+        if self.worker.is_some(){return false;}
+        self.exit_authorized=true;
+        self.close_prompt=false;
+        // Do not reset the project or dirty flag: the native window is closing.
+        // Subsequent frames must not start work or cancel this authorized close.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        true
+    }
     fn render(&mut self,ctx:&egui::Context){
+        if self.exit_authorized{return;}
         let initial_tab=self.tab;
         self.poll();
-        if ctx.input(|i|i.viewport().close_requested()) && (self.dirty||self.worker.is_some()) {ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.close_prompt=true;}
-        if self.close_prompt {egui::Window::new("Close application?").collapsible(false).show(ctx,|ui|{ui.label("Wait for running work to finish before exiting; unsaved project changes may be lost.");if ui.button("Keep working").clicked(){self.close_prompt=false;}if ui.add_enabled(self.worker.is_none(),egui::Button::new("Discard and exit")).clicked(){self.close_prompt=false;self.dirty=false;self.worker=None;ctx.send_viewport_cmd(egui::ViewportCommand::Close);}});}
+        if ctx.input(|i|i.viewport().close_requested()){
+            if self.dirty||self.worker.is_some(){
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_prompt=true;
+            }else{
+                self.exit_authorized=true;
+                return;
+            }
+        }
+        if self.close_prompt{
+            // This frame is exclusively for the confirmation. Do not dispatch
+            // workspace actions, dropped files or automatic media monitoring.
+            egui::Window::new("Close application?").collapsible(false).resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO).show(ctx,|ui|{
+                    if self.worker.is_some(){ui.label("Work is still running. Wait for it to finish before exiting.");}
+                    else{ui.label("Unsaved project changes will be discarded when the application exits.");}
+                    if ui.button("Keep working").clicked(){self.close_prompt=false;}
+                    if ui.add_enabled(self.worker.is_none(),egui::Button::new("Discard and exit")).clicked(){
+                        self.authorize_exit(ctx);
+                    }
+                });
+            if self.worker.is_some(){ctx.request_repaint_after(std::time::Duration::from_millis(250));}
+            else if !self.close_prompt&&!self.exit_authorized{ctx.request_repaint();}
+            return;
+        }
         if self.worker.is_none(){
             let dropped=ctx.input(|i|i.raw.dropped_files.clone());
             for f in dropped{if let Some(p)=f.path{self.add(p);if self.plan.is_none(){self.tab=0;}}}
@@ -1650,5 +1683,40 @@ mod redesigned_workspace_smoke_tests{
         studio.poll();
         assert_eq!(studio.status,"original completed");
         assert!(studio.worker.is_none());
+    }
+}
+
+#[cfg(test)]
+mod close_lifecycle_tests{
+    use super::*;
+    #[test]
+    fn confirmed_exit_is_terminal_even_with_dirty_project_and_media_monitor(){
+        let ctx=egui::Context::default();
+        let mut s=Studio::default();
+        s.dirty=true;s.close_prompt=true;s.follow_media=true;s.tab=1;
+        s.planning_recorder=Some("fixture-recorder".into());
+        let out=ctx.run(egui::RawInput::default(),|ctx|{
+            assert!(s.authorize_exit(ctx));
+            s.render(ctx);
+        });
+        assert!(s.exit_authorized&&s.dirty&&!s.close_prompt);
+        assert!(s.worker.is_none());
+        assert!(out.viewport_output.values().flat_map(|v|v.commands.iter()).any(|c|matches!(c,egui::ViewportCommand::Close)));
+        let _=ctx.run(egui::RawInput::default(),|ctx|s.render(ctx));
+        assert!(s.worker.is_none()&&!s.close_prompt);
+    }
+    #[test]
+    fn active_worker_blocks_exit_and_prompt_blocks_new_work(){
+        let ctx=egui::Context::default();
+        let mut s=Studio::default();s.close_prompt=true;
+        let (tx,rx)=mpsc::channel();s.worker=Some(rx);
+        let _=ctx.run(egui::RawInput::default(),|ctx|assert!(!s.authorize_exit(ctx)));
+        assert!(s.close_prompt&&!s.exit_authorized&&s.worker.is_some());
+        tx.send(Work::Exported("finished".into())).unwrap();s.poll();
+        assert!(s.worker.is_none());
+        s.spawn(&ctx,||panic!("close prompt must prevent new worker"));
+        assert!(s.worker.is_none());
+        let _=ctx.run(egui::RawInput::default(),|ctx|assert!(s.authorize_exit(ctx)));
+        assert!(s.exit_authorized&&!s.close_prompt);
     }
 }
