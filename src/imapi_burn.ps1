@@ -1,6 +1,11 @@
 param([switch]$TelemetrySelfTest)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+function Test-BlankWriteOnceStatus([int]$mediaStatus) {
+    # Physical blank and supported write-once type are independently required
+    # in the actual writer. APPENDABLE is an informational capability bit.
+    return (($mediaStatus -band 2) -ne 0 -and ($mediaStatus -band (-bnot 14)) -eq 0)
+}
 if (-not $TelemetrySelfTest) {
 if ($env:DAS_BURN_CONFIRM -cne 'WRITE-ONCE') { throw 'Explicit WRITE-ONCE confirmation required' }
 if ([string]::IsNullOrWhiteSpace($env:DAS_BURN_ID)) { throw 'Explicit recorder identity required' }
@@ -92,6 +97,13 @@ public static class DasBurnTelemetry {
 }
 '@
 if ($TelemetrySelfTest) {
+    foreach ($state in 0..15) {
+        $expected = $state -in @(2,6,10,14)
+        if ((Test-BlankWriteOnceStatus $state) -ne $expected) { throw 'Blank media status self-test failed' }
+    }
+    foreach ($state in @(0x0106,0x0406,0x0806,0x1006,0x2006,0x4006,0x8006,-1)) {
+        if (Test-BlankWriteOnceStatus $state) { throw 'Unsafe media status accepted' }
+    }
     if ([DasBurnTelemetry]::FormatProgress(4,100,125,100) -cne 'DAS_PROGRESS 25 100') { throw 'Telemetry conversion failed' }
     if ($null -ne [DasBurnTelemetry]::FormatProgress(4,100,99,100)) { throw 'Invalid LBA accepted' }
     if ($null -ne [DasBurnTelemetry]::FormatProgress(5,100,125,100)) { throw 'Non-writing event accepted' }
@@ -127,7 +139,7 @@ try {
     if ($kind -ne [int]$env:DAS_BURN_MEDIA -or $kind -notin @(2,6,8,9,11,18)) { throw 'Media type changed or is not supported write-once media' }
     if (-not $format.MediaPhysicallyBlank) { throw 'Drive does not report physically blank media' }
     $mediaStatus = [int]$format.CurrentMediaStatus
-    if (($mediaStatus -band 2) -eq 0 -or ($mediaStatus -band (-bnot 10)) -ne 0) { throw ('Unsafe media status: 0x{0:X4}' -f $mediaStatus) }
+    if (-not (Test-BlankWriteOnceStatus $mediaStatus)) { throw ('Unsafe media status: 0x{0:X4}' -f $mediaStatus) }
     $free = [long]$format.FreeSectorsOnMedia
     if ($free -le 0 -or $free -gt [long]$format.TotalSectorsOnMedia -or ($bytes / 2048) -gt $free) { throw 'Insufficient writable capacity' }
     $format.ForceMediaToBeClosed = $true

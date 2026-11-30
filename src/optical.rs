@@ -30,14 +30,16 @@ impl Media{
         match self.physical_type{2=>"CD-R",6=>"DVD+R",8=>"DVD+R DL",9=>"DVD-R",11=>"DVD-R DL",18=>"BD-R",_=>"Other / unsupported"}
     }
     pub fn write_once(&self)->bool{matches!(self.physical_type,2|6|8|9|11|18)}
-    // IMAPI status is a bitmask, not an exclusive enumeration. Require
-    // the blank bit and permit only the final-session informational bit;
-    // reject all other flags, including appendable or overwrite-only.
+    // IMAPI status is a bitmask. A physically blank write-once disc can
+    // report BLANK plus APPENDABLE (owner BD-R DL: 0x0006) and/or
+    // FINAL_SESSION. These describe session capability, not permission
+    // to append to used media. Reject overwrite-only, unknown and error
+    // bits; require physical blank and explicit BLANK independently.
     pub fn rejection(&self)->Option<String>{
         if !self.supported{return Some("IMAPI does not support this medium".into());}
         if !self.write_once(){return Some(format!("Physical type {} ({}) is not supported write-once media",self.physical_type,self.type_name()));}
         if !self.physically_blank{return Some("Drive does not report physically blank media".into());}
-        if self.status&2==0 || self.status& !0x000a !=0{return Some(format!("IMAPI status 0x{:04X}: requires blank bit and no unsafe or conflicting flags",self.status));}
+        if self.status&2==0 || self.status& !0x000e !=0{return Some(format!("IMAPI status 0x{:04X}: requires blank bit and no unsafe or conflicting flags",self.status));}
         if self.free_sectors<=0||self.total_sectors<self.free_sectors{return Some(format!("Invalid sector counts: {} free / {} total",self.free_sectors,self.total_sectors));}
         if self.free_bytes().is_none(){return Some("Reported capacity overflow".into());}
         None
@@ -106,7 +108,7 @@ mod tests{
         let mut m=media(18);m.physically_blank=false;assert!(!m.blank_candidate());
         let mut m=media(18);m.heuristically_blank=false;m.status=0x000a;
         assert!(m.blank_candidate());assert!(m.rejection().is_none());
-        for status in [0x0003,0x0006,0x0402,0x0802,0x1002,0x2002,0x4002,0x8002,0x0102]{
+        for status in [0x0003,0x0007,0x0406,0x0806,0x1006,0x2006,0x4006,0x8006,0x0106]{
             m.status=status;assert!(!m.blank_candidate());assert!(m.rejection().is_some());
         }
         m.status=2;m.free_sectors=23_652_352;m.total_sectors=23_652_352;
@@ -126,7 +128,9 @@ mod tests{
         let script=include_str!("imapi_burn.ps1");
         assert!(script.contains("@(2,6,8,9,11,18)"));
         assert!(script.contains("$mediaStatus -band 2"));
-        assert!(script.contains("$mediaStatus -band (-bnot 10)"));
+        assert!(script.contains("$mediaStatus -band (-bnot 14)"));
+        assert!(script.contains("Test-BlankWriteOnceStatus $mediaStatus"));
+        assert!(script.contains("ForceMediaToBeClosed = $true"));
     }
     #[test]fn empty_discovery_and_duplicate_ids(){
         let d:Discovery=serde_json::from_str(r#"{"recorders":[],"errors":[]}"#).unwrap();d.validate().unwrap();
@@ -425,4 +429,23 @@ fn detected_planning_capacity_uses_free_sectors(){
     assert!(planning_capacity(&d,"dvd",0).is_err());
     let m=d.recorders[0].media.as_mut().unwrap();m.status=2;m.physical_type=5;
     assert!(planning_capacity(&d,"dvd",0).is_err());
+}
+
+#[cfg(test)]
+#[test]fn owner_bdr_dl_blank_appendable_regression(){
+    let m=Media{physical_type:18,supported:true,physically_blank:true,heuristically_blank:true,status:0x0006,free_sectors:23_652_352,total_sectors:23_652_352};
+    let d=Discovery{recorders:vec![Recorder{id:"fixture".into(),vendor:"".into(),product:"BDR-UD02".into(),revision:"".into(),paths:vec![],profiles:vec![],media:Some(m.clone()),inspection_error:None}],errors:vec![]};
+    assert_eq!(planning_capacity(&d,"fixture",50_000_000).unwrap(),48_440_016_896);
+    assert!(eligible(&d,"fixture",48_440_016_896).is_ok());
+    assert!(eligible(&d,"fixture",48_440_018_944).is_err());
+    let mut m=m;
+    for status in 0..=0xffff{
+        m.status=status;
+        assert_eq!(m.blank_candidate(),matches!(status,2|6|10|14),"status {status:#06x}");
+    }
+    m.status=6;m.physically_blank=false;assert!(!m.blank_candidate());
+    m.physically_blank=true;m.supported=false;assert!(!m.blank_candidate());
+    m.supported=true;m.physical_type=19;assert!(!m.blank_candidate());
+    m.physical_type=18;m.free_sectors=0;assert!(!m.blank_candidate());
+    m.free_sectors=m.total_sectors+1;assert!(!m.blank_candidate());
 }
