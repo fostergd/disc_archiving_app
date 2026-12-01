@@ -186,6 +186,40 @@ fn checked_output_path(parent:&Path,output:&Path)->Result<PathBuf>{
 
 #[cfg(test)]
 #[test]
+fn project_image_destination_and_recovery_are_non_destructive(){
+    let t=tempfile::tempdir().unwrap();
+    let project=t.path().join("archive.json.das");
+    let mut p=crate::project::Project::default();
+    let f=Entry{source:"offline".into(),archive:"file.bin".into(),bytes:1,sha256:None};
+    p.plan=Some(plan_mixed(&[f],&p.capacities,p.reserve,p.strategy).unwrap());
+    let token=crate::project::save_new_revision(&project,&p).unwrap();
+    let dir=project_image_directory(&project,&p.storage).unwrap();
+    let path=project_image_path(&project,&p,1).unwrap();
+    assert_eq!(path.parent(),Some(dir.as_path()));
+    assert_eq!(project_image_path(&project,&p,1).unwrap(),path);
+    let second=t.path().join("second.json.das");
+    crate::project::save(&second,&p).unwrap();
+    assert_ne!(project_image_directory(&second,&p.storage).unwrap(),dir);
+    std::fs::write(&path,vec![0u8;2048]).unwrap();
+    assert!(prepare_project_image(&project,&token,1).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(),vec![0u8;2048]);
+    let d=&p.plan.as_ref().unwrap().discs[0];
+    let m=PreparedDisc{number:d.number,label:d.label.clone(),capacity:d.capacity,estimated_used:d.estimated_used,reserve:p.reserve,
+        files:vec![PreparedFile{source:"offline".into(),archive:"file.bin".into(),bytes:1,sha256:"a".repeat(64)}]};
+    let record=ManagedImageRecord{managed_image_version:1,manifest:m,image_receipt:ImageReceipt{number:d.number,label:d.label.clone(),bytes:2048,sha256:"b".repeat(64),filesystem:"UDF 2.01".into(),output:path.canonicalize().unwrap(),verified_files:1}};
+    let sidecar=managed_manifest_path(&path).unwrap();
+    std::fs::write(&sidecar,serde_json::to_vec(&record).unwrap()).unwrap();
+    let (receipt,_,recovered)=prepare_project_image(&project,&token,1).unwrap();
+    assert!(recovered);assert_eq!(receipt.sha256,"b".repeat(64));
+    assert!(prepare_project_image(&project,"stale",1).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(),vec![0u8;2048]);
+    let mut changed=p.clone();changed.plan.as_mut().unwrap().discs[0].files[0].sha256=Some("c".repeat(64));
+    let revision=crate::project::save_revision(&project,&token,&changed).unwrap();
+    assert!(prepare_project_image(&project,&revision,1).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(),vec![0u8;2048]);
+}
+#[cfg(test)]
+#[test]
 fn output_path_rejects_unsafe_names_and_existing_entries(){
     let tmp=tempfile::tempdir().unwrap();
     let parent=tmp.path();
@@ -198,6 +232,71 @@ fn output_path_rejects_unsafe_names_and_existing_entries(){
     assert_eq!(std::fs::read(parent.join("safe.iso")).unwrap(),b"original");
     std::fs::create_dir(parent.join("directory.iso")).unwrap();
     assert!(checked_output_path(parent,Path::new("directory.iso")).is_err());
+}
+
+/// Stable per-project folder, including when several projects use the same
+/// configured output root. Moving/Save As changes the folder for NEW images;
+/// existing saved references remain intact. No media or source is read.
+pub fn project_image_directory(project:&Path,settings:&crate::storage::Settings)->Result<PathBuf>{
+    settings.validate()?;
+    let project=project.canonicalize()?;
+    let key=project.to_str().context("Non-Unicode project filename")?;
+    #[cfg(windows)]
+    let key=key.to_lowercase();
+    let digest=format!("{:x}",Sha256::digest(key.as_bytes()));
+    let root=crate::storage::directory(settings.image_output.as_deref().unwrap_or(project.parent().context("Project has no parent directory")?))?;
+    Ok(root.join(format!("das-images-{}",&digest[..24])))
+}
+fn project_image_path(project:&Path,p:&crate::project::Project,number:usize)->Result<PathBuf>{
+    let plan=p.plan.as_ref().context("Saved project has no plan")?;
+    let d=plan.discs.iter().find(|d|d.number==number).context("Planned disc not found")?;
+    let name=format!("{}.iso",d.label);
+    if d.files.is_empty()||!safe_component(&name)||name.contains('/'){bail!("Empty disc or unsafe image filename");}
+    let dir=project_image_directory(project,&p.storage)?;
+    match std::fs::create_dir(&dir){
+        Ok(())=>{},
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+        Err(e)=>return Err(e.into()),
+    }
+    let meta=std::fs::symlink_metadata(&dir)?;
+    if !meta.is_dir()||crate::redirected(&meta){bail!("Project image directory is not a regular directory");}
+    Ok(dir.join(name))
+}
+/// Create at a deterministic project destination, or recover an existing
+/// matching receipt after a crash before autosave. Recovery does not hash
+/// the ISO or imply present content integrity. Never replace either file.
+pub fn prepare_project_image(project:&Path,expected_revision:&str,number:usize)->Result<(ImageReceipt,PathBuf,bool)>{
+    let (p,revision)=crate::project::load_revision(project)?;
+    if revision!=expected_revision{bail!("Saved project changed; reopen before preparing images");}
+    let plan=p.plan.as_ref().context("Saved project has no plan")?;
+    let d=plan.discs.iter().find(|d|d.number==number).context("Planned disc not found")?;
+    if let Some(link)=&p.recording_history{
+        let history=link.snapshot()?;
+        if !crate::jobs::planned_status(d,plan.reserve,&history.records,false).pending(){
+            bail!("Disc has recording history or conflicts; inspect the journal");
+        }
+    }
+    let path=project_image_path(project,&p,number)?;
+    match std::fs::symlink_metadata(&path){
+        Ok(meta)=>{
+            if !meta.is_file()||crate::redirected(&meta){bail!("Existing image is not a regular file");}
+            let sidecar=managed_manifest_path(&path)?;
+            let meta=std::fs::symlink_metadata(&sidecar).context("Existing ISO has no recoverable metadata; retain it and use manual image verification")?;
+            if !meta.is_file()||crate::redirected(&meta){bail!("Existing image manifest is not a regular file");}
+            let (receipt,manifest)=load_managed_image(&path)?.context("Existing ISO has no managed receipt")?;
+            let m:PreparedDisc=serde_json::from_reader(std::io::BufReader::new(File::open(&manifest)?))?;
+            check_planned_manifest(plan,&m)?;
+            if receipt.number!=number||assignment_receipt(&m,&path,&receipt.sha256)?.is_none(){
+                bail!("Existing ISO metadata does not match this planned disc; original files retained");
+            }
+            Ok((receipt,manifest,true))
+        }
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+            let (receipt,manifest)=create_udf_managed(plan,number,&path)?;
+            Ok((receipt,manifest,false))
+        }
+        Err(e)=>Err(e.into()),
+    }
 }
 
 #[cfg(windows)]

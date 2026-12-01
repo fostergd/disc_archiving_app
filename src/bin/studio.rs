@@ -16,7 +16,7 @@ type PlannedUpdate=Result<disc_archive::catalog::PlannedSummary,String>;
 fn planned_update(path:&std::path::Path,revision:&str)->PlannedUpdate{
     disc_archive::catalog::refresh_planned(path,revision).map_err(|e|format!("{e:#}"))
 }
-enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf,String,PlannedUpdate), SaveFailed(String), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<HistoryUpdate>,String>,String,PlannedUpdate), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(HistoryUpdate,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,HistoryUpdate), RecordedResults(Vec<disc_archive::catalog::RecordedFile>,String,usize), PlannedResults(Vec<disc_archive::catalog::PlannedFile>,String,usize), Error(String) }
+enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf,String,PlannedUpdate), SaveFailed(String), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<HistoryUpdate>,String>,String,PlannedUpdate), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf,bool), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(HistoryUpdate,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,HistoryUpdate), RecordedResults(Vec<disc_archive::catalog::RecordedFile>,String,usize), PlannedResults(Vec<disc_archive::catalog::PlannedFile>,String,usize), Error(String) }
 struct Studio {
     burn_requests:Vec<disc_archive::batch::Request>, burn_previews:Vec<disc_archive::optical::BurnPreview>, burn_confirm:bool, burn_progress:Option<Receiver<(String,disc_archive::optical::BurnStage)>>, burn_stages:std::collections::BTreeMap<String,disc_archive::optical::BurnStage>, burn_outcomes:Vec<disc_archive::batch::Outcome>,
     drives:Option<disc_archive::optical::Discovery>,
@@ -289,10 +289,10 @@ impl Studio{
                 Work::CatalogResults(mut rows,offset,term,project)=>{self.catalog_query=Some((term,project));self.catalog_has_next=rows.len()>100;rows.truncate(100);self.catalog_rows=rows;self.catalog_offset=offset;self.status=format!("Catalog page {}",offset/100+1);}
                 Work::CatalogImported(id,projects)=>{self.catalog_projects=projects;self.catalog_rows.clear();self.catalog_query=None;self.catalog_has_next=false;self.catalog_offset=0;self.catalog_project=Some(id);self.status=format!("Imported planned snapshot {}",id);}
                 Work::CatalogLinked=>{self.catalog_rows.clear();self.catalog_query=None;self.catalog_has_next=false;self.catalog_offset=0;self.status="Historical verification linked. Search to refresh.".into();}
-                Work::ImageCreated(receipt,manifest)=>{if !self.prepared_images.iter().any(|p|p.to_string_lossy().eq_ignore_ascii_case(&receipt.output.to_string_lossy())){
+                Work::ImageCreated(receipt,manifest,recovered)=>{if !self.prepared_images.iter().any(|p|p.to_string_lossy().eq_ignore_ascii_case(&receipt.output.to_string_lossy())){
                     self.prepared_images.push(receipt.output.clone());self.dirty=true;
                 }
-                self.status=format!("Image created; {} files verified; manifest and SHA-256 saved automatically",receipt.verified_files);self.image_path=Some(receipt.output.clone());self.manifest_path=Some(manifest);self.verify_receipt=None;self.image_receipt=Some(receipt);}
+                self.status=if recovered{"Existing image reference recovered from historical metadata; current content not reverified".into()}else{format!("Image created; {} files verified; manifest and SHA-256 saved automatically",receipt.verified_files)};self.image_path=Some(receipt.output.clone());self.manifest_path=Some(manifest);self.verify_receipt=None;self.image_receipt=Some(receipt);}
                 Work::ImageVerified(receipt)=>{self.status=format!("Image verified: {} files",receipt.files);self.verify_receipt=Some(receipt);}
                 Work::ManifestSaved(path)=>{self.status=format!("Preparation manifest saved: {}",path.display());self.manifest_path=Some(path);self.verify_receipt=None;}
                 Work::DetectedCapacity(d,bytes,plan)=>{self.drives=Some(d);self.capacities=bytes.to_string();self.dirty=true;self.comparison.clear();self.invalidate_burn_preview();self.verify_confirm=false;self.status=format!("Detected {} writable; review revised assignments",gb(bytes));if let Some(p)=plan{self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();self.strategy=p.strategy;self.plan=Some(p);}}
@@ -873,7 +873,12 @@ impl Studio{
         ui.heading("1. Choose a planned disc");
         ui.label("Use a local NTFS image destination. Storage preflight checks staging, IMAPI stash and final image space.");
         ui.label(format!("Scratch: {}",self.storage.scratch.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"Image destination for staging; system temp for helpers".into())));
-        ui.label(format!("Image output: {}",self.storage.image_output.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"Choose when saving".into())));
+        let managed_location=self.project_path.as_ref().map(|path|disc_archive::image::project_image_directory(path,&self.storage));
+        match managed_location{
+            Some(Ok(dir))=>{ui.label(format!("Project image folder: {}",dir.display()));}
+            Some(Err(e))=>{ui.colored_label(ui.visuals().warn_fg_color,format!("Project image folder unavailable: {e:#}"));}
+            None=>{ui.label("Save a project for automatic image storage; unsaved work can still choose an individual file.");}
+        }
         if ui.button("Storage settings").clicked(){self.tab=12;}
         let mut chosen=None;
         if let Some(p)=self.plan.as_ref(){
@@ -887,23 +892,34 @@ impl Studio{
                 ui.add(egui::ProgressBar::new(utilization(d.estimated_used as u128,d.capacity.saturating_sub(p.reserve) as u128)).text(format!("{} estimated / {} usable",gb(d.estimated_used),gb(d.capacity.saturating_sub(p.reserve)))));
                 ui.heading("2. Prepare manifest or create image");
                 ui.label("Create verified image automatically saves its exact preparation manifest and image SHA-256 beside the ISO. Separate manifest export is optional.");
-                let mut prepare=false;let mut create=false;
+                let mut prepare=false;let mut create=false;let mut manual=false;
                 let state=statuses[&d.number];
                 if !state.pending(){ui.colored_label(ui.visuals().warn_fg_color,format!("{}; review project disc history before preparing another image.",state.label()));}
                 ui.horizontal(|ui|{
                     prepare=ui.add_enabled(!d.files.is_empty()&&state.pending(),egui::Button::new("Save preparation manifest")).clicked();
-                    create=ui.add_enabled(!d.files.is_empty()&&state.pending(),egui::Button::new("Create verified image")).clicked();
+                    let can_create=!d.files.is_empty()&&state.pending();
+                    create=ui.add_enabled(can_create&&self.project_path.is_some()&&!self.dirty,egui::Button::new("Prepare / recover project image")).clicked();
+                    manual=ui.add_enabled(can_create,egui::Button::new("Create image as...")).clicked();
                 });
-                if prepare||create{chosen=Some((p.clone(),d.number,d.label.clone(),create));}
+                if self.project_path.is_some()&&self.dirty{ui.label("Project changes will be saved before managed image preparation.");}
+                if prepare||create||manual{chosen=Some((p.clone(),d.number,d.label.clone(),create,manual));}
             }
         }else{ui.label("Open or create a disc plan to generate an image.");if ui.button("Go to disc planner").clicked(){self.tab=1;}}
-        if let Some((p,n,label,create))=chosen{
+        if let Some((p,n,label,create,manual))=chosen{
             if create{
+                let path=self.project_path.clone().unwrap();
+                let revision=self.project_revision.clone().unwrap_or_default();
+                self.image_receipt=None;self.verify_receipt=None;
+                self.spawn_named(ctx,"Preparing project image",move||{
+                    let (receipt,manifest,recovered)=disc_archive::image::prepare_project_image(&path,&revision,n)?;
+                    Ok(Work::ImageCreated(receipt,manifest,recovered))
+                });
+            }else if manual{
                 let mut dialog=rfd::FileDialog::new().add_filter("UDF image",&["iso"]).set_file_name(format!("{label}.iso"));
                 if let Some(dir)=&self.storage.image_output{dialog=dialog.set_directory(dir);}
                 if let Some(path)=dialog.save_file(){
                     self.image_receipt=None;self.verify_receipt=None;
-                    self.spawn_named(ctx,"Preparing image",move||{let (receipt,manifest)=disc_archive::image::create_udf_managed(&p,n,&path)?;Ok(Work::ImageCreated(receipt,manifest))});
+                    self.spawn_named(ctx,"Preparing image",move||{let (receipt,manifest)=disc_archive::image::create_udf_managed(&p,n,&path)?;Ok(Work::ImageCreated(receipt,manifest,false))});
                 }
             }else if let Some(path)=rfd::FileDialog::new().add_filter("Preparation manifest",&["dam"]).set_file_name(format!("{label}.json.dam")).save_file(){
                 self.spawn_named(ctx,"Preparing manifest",move||{let path=Kind::Manifest.normalize(&path)?;let manifest=disc_archive::image::prepare(&p,n)?;save_new(path.clone(),&manifest)?;Ok(Work::ManifestSaved(path))});
@@ -926,7 +942,7 @@ impl Studio{
             self.spawn_named(ctx,"Verifying image",move||{let p:disc_archive::image::PreparedDisc=serde_json::from_reader(BufReader::new(File::open(manifest)?))?;Ok(Work::ImageVerified(disc_archive::image::verify_udf(&p,&image)?))});
         }
         if let Some(r)=&self.image_receipt{
-            ui.separator();ui.heading("Last successful image creation (historical receipt)");
+            ui.separator();ui.heading("Last prepared or recovered image (historical receipt)");
             ui.label(r.output.display().to_string());ui.label(format!("{} | {} bytes | {} verified files",r.label,r.bytes,r.verified_files));
             ui.label(format!("SHA-256: {}",r.sha256));
         }
@@ -1350,12 +1366,12 @@ impl Studio{
         });
         studio_card(ui,|ui|{
             ui.heading("Image output");
-            ui.label(self.storage.image_output.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"Choose an output folder when saving each image".into()));
+            ui.label(self.storage.image_output.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"Default: dedicated image folder beside the saved project".into()));
             ui.horizontal_wrapped(|ui|{
                 if ui.button("Choose default image folder").clicked(){if let Some(p)=rfd::FileDialog::new().pick_folder(){self.storage.image_output=Some(p);self.dirty=true;self.storage_report=None;}}
-                if ui.add_enabled(self.storage.image_output.is_some(),egui::Button::new("Ask when saving")).clicked(){self.storage.image_output=None;self.dirty=true;self.storage_report=None;}
+                if ui.add_enabled(self.storage.image_output.is_some(),egui::Button::new("Use project folder")).clicked(){self.storage.image_output=None;self.dirty=true;self.storage_report=None;}
             });
-            ui.label("The final ISO is built beside its chosen destination so verified publication can use a no-overwrite hard link. Use local NTFS.");
+            ui.label("Automatic image preparation uses a dedicated folder per saved project under this root. Existing images are never moved or replaced. Manual Create image as remains available. Use local NTFS.");
         });
         if ui.button("Check available storage").clicked(){
             let probe=|p:&std::path::Path|match disc_archive::storage::free_bytes(p){Ok(b)=>format!("{}: {} free",p.display(),gb(b)),Err(e)=>format!("{}: {e:#}",p.display())};
