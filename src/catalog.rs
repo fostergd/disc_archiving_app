@@ -339,3 +339,137 @@ pub fn search_recorded(link:&crate::jobs::Link,term:&str,limit:usize,offset:usiz
     assert!(refresh_recorded(&link).is_err());
     assert_eq!(std::fs::read(&path).unwrap(),b"keep this file");
 }
+
+// Project-owned, rebuildable catalog of the saved plan. Keep it separate
+// from the immutable recording evidence and manually imported snapshots.
+const PLANNED_APP_ID:i64=0x44415350;
+#[derive(Debug)]
+pub struct PlannedSummary{
+    pub path:std::path::PathBuf,pub revision:String,pub files:usize,pub discs:usize,
+}
+#[derive(Debug)]
+pub struct PlannedFile{
+    pub archive:String,pub bytes:i64,pub sha256:Option<String>,pub disc:Option<String>,
+}
+fn planned_path(project:&Path)->Result<std::path::PathBuf>{
+    let mut name=project.file_name().context("Invalid project filename")?.to_os_string();
+    name.push(".planned.sqlite.dac");
+    Ok(project.with_file_name(name))
+}
+fn open_planned(path:&Path,project:&Path)->Result<Connection>{
+    let owner=project.to_str().context("Non-Unicode project path")?;
+    match std::fs::symlink_metadata(path){
+        Ok(meta)=>{if !meta.is_file()||crate::redirected(&meta){bail!("Managed planned catalog must be a regular file");}},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+            let temp=tempfile::NamedTempFile::new_in(path.parent().context("Missing catalog parent")?)?;
+            {
+                let mut conn=Connection::open_with_flags(temp.path(),OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                let tx=conn.transaction()?;
+                tx.pragma_update(None,"application_id",PLANNED_APP_ID)?;
+                tx.execute_batch("PRAGMA user_version=1;
+                    CREATE TABLE owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1),path TEXT NOT NULL,revision TEXT);
+                    CREATE TABLE assignments(archive TEXT PRIMARY KEY,source TEXT NOT NULL,bytes INTEGER NOT NULL,sha256 TEXT,disc TEXT);
+                    CREATE INDEX planned_hash ON assignments(sha256);")?;
+                tx.execute("INSERT INTO owner VALUES(1,?1,NULL)",[owner])?;
+                tx.commit()?;
+            }
+            temp.as_file().sync_all()?;
+            match temp.persist_noclobber(path){
+                Ok(_)=>{},
+                Err(e) if e.error.kind()==std::io::ErrorKind::AlreadyExists=>{},
+                Err(e)=>return Err(e.error.into()),
+            }
+        },
+        Err(e)=>return Err(e.into()),
+    }
+    let conn=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let app:i64=conn.pragma_query_value(None,"application_id",|r|r.get(0))?;
+    let version:i64=conn.pragma_query_value(None,"user_version",|r|r.get(0))?;
+    if app!=PLANNED_APP_ID||version!=1{bail!("Not a managed planned catalog; existing file preserved");}
+    let saved:String=conn.query_row("SELECT path FROM owner WHERE singleton=1",[],|r|r.get(0))?;
+    if saved!=owner{bail!("Planned catalog belongs to another project; existing file preserved");}
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
+fn sync_planned(conn:&mut Connection,project:&Path,path:&Path,expected:&str)->Result<PlannedSummary>{
+    let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (p,revision)=crate::project::load_revision(project)?;
+    if revision!=expected{bail!("Saved project revision changed; reopen before refreshing catalog");}
+    let old:Option<String>=tx.query_row("SELECT revision FROM owner WHERE singleton=1",[],|r|r.get(0))?;
+    let discs=p.plan.as_ref().map_or(0,|p|p.discs.len());
+    if old.as_deref()!=Some(revision.as_str()){
+        tx.execute("DELETE FROM assignments",[])?;
+        if let Some(plan)=&p.plan{
+            let mut insert=tx.prepare("INSERT INTO assignments VALUES (?1,?2,?3,?4,?5)")?;
+            for d in &plan.discs{
+                for f in &d.files{
+                    insert.execute(params![f.archive,f.source.to_str().context("Non-Unicode source")?,i64::try_from(f.bytes)?,f.sha256,Some(&d.label)])?;
+                }
+            }
+            for f in &plan.oversized{
+                insert.execute(params![f.archive,f.source.to_str().context("Non-Unicode source")?,i64::try_from(f.bytes)?,f.sha256,None::<String>])?;
+            }
+        }
+        tx.execute("UPDATE owner SET revision=?1 WHERE singleton=1",[&revision])?;
+    }
+    let files:i64=tx.query_row("SELECT count(*) FROM assignments",[],|r|r.get(0))?;
+    // A project update after this point is not blocked by the derived
+    // database. The stored revision identifies the snapshot exactly.
+    tx.commit()?;
+    Ok(PlannedSummary{path:path.to_path_buf(),revision,files:usize::try_from(files)?,discs})
+}
+pub fn refresh_planned(project:&Path,expected:&str)->Result<PlannedSummary>{
+    let project=project.canonicalize()?;
+    let path=planned_path(&project)?;
+    let mut conn=open_planned(&path,&project)?;
+    sync_planned(&mut conn,&project,&path,expected)
+}
+pub fn search_planned(project:&Path,expected:&str,term:&str,limit:usize,offset:usize)->Result<Vec<PlannedFile>>{
+    if limit==0||limit>10000{bail!("Limit must be between 1 and 10000");}
+    let project=project.canonicalize()?;
+    let path=planned_path(&project)?;
+    let mut conn=open_planned(&path,&project)?;
+    sync_planned(&mut conn,&project,&path,expected)?;
+    let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let revision:Option<String>=tx.query_row("SELECT revision FROM owner WHERE singleton=1",[],|r|r.get(0))?;
+    if revision.as_deref()!=Some(expected){bail!("Catalog revision changed; refresh the project");}
+    let mut q=tx.prepare("SELECT archive,bytes,sha256,disc FROM assignments ORDER BY archive")?;
+    let mut rows=q.query([])?;
+    let needle=term.to_lowercase();
+    let mut result=Vec::new();let mut skipped=0usize;
+    while let Some(r)=rows.next()?{
+        let archive:String=r.get(0)?;let sha256:Option<String>=r.get(2)?;
+        if !archive.to_lowercase().contains(&needle)&&!sha256.as_ref().is_some_and(|h|h.to_lowercase().contains(&needle)){continue;}
+        if skipped<offset{skipped+=1;continue;}
+        result.push(PlannedFile{archive,bytes:r.get(1)?,sha256,disc:r.get(3)?});
+        if result.len()==limit{break;}
+    }
+    Ok(result)
+}
+#[cfg(test)]
+#[test]fn managed_planned_catalog_updates_saved_revision_without_source_access(){
+    let t=tempfile::tempdir().unwrap();let path=t.path().join("archive.json.das");
+    let mut p=Project::default();p.capacities=vec![50000];p.reserve=0;
+    let token=crate::project::save_new_revision(&path,&p).unwrap();
+    let first=refresh_planned(&path,&token).unwrap();
+    assert_eq!(first.files,0);
+    let f=crate::Entry{source:"unavailable".into(),archive:"Media/Épisode.bin".into(),bytes:100,sha256:None};
+    p.plan=Some(crate::plan_mixed(&[f],&p.capacities,0,p.strategy).unwrap());
+    let next=crate::project::save_revision(&path,&token,&p).unwrap();
+    assert!(refresh_planned(&path,&token).is_err());
+    let rows=search_planned(&path,&next,"épisode",10,0).unwrap();
+    assert_eq!(rows.len(),1);assert!(rows[0].disc.is_some());assert!(rows[0].sha256.is_none());
+    assert_eq!(refresh_planned(&path,&next).unwrap().files,1);
+    p.plan=None;
+    let cleared=crate::project::save_revision(&path,&next,&p).unwrap();
+    assert!(search_planned(&path,&cleared,"",10,0).unwrap().is_empty());
+}
+#[cfg(test)]
+#[test]fn managed_planned_catalog_preserves_foreign_file(){
+    let t=tempfile::tempdir().unwrap();let path=t.path().join("archive.json.das");
+    let revision=crate::project::save_new_revision(&path,&Project::default()).unwrap();
+    let catalog=planned_path(&path.canonicalize().unwrap()).unwrap();
+    std::fs::write(&catalog,b"retain").unwrap();
+    assert!(refresh_planned(&path,&revision).is_err());
+    assert_eq!(std::fs::read(catalog).unwrap(),b"retain");
+}
