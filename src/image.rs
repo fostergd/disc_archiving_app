@@ -99,11 +99,60 @@ mod tests{
 }
 
 
-#[derive(Debug,Serialize,Deserialize)]
+#[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct ImageReceipt {
     pub number:usize,pub label:String,pub bytes:u64,pub sha256:String,pub filesystem:String,
     pub output:PathBuf,
     pub verified_files:usize,
+}
+
+// A managed manifest is also readable by the existing PreparedDisc reader.
+// The extra receipt is historical creation evidence, not authority to skip
+// image verification or to write a physical disc.
+#[derive(Debug,Serialize,Deserialize)]
+struct ManagedImageRecord{
+    managed_image_version:u32,
+    #[serde(flatten)]
+    manifest:PreparedDisc,
+    image_receipt:ImageReceipt,
+}
+fn managed_manifest_path(image:&Path)->Result<PathBuf>{
+    if !image.extension().is_some_and(|e|e.eq_ignore_ascii_case("iso")){
+        bail!("Managed image filename must end in .iso");
+    }
+    crate::file_kind::Kind::Manifest.normalize(image)
+}
+impl ManagedImageRecord{
+    fn validate(&self)->Result<()>{
+        validate_manifest(&self.manifest)?;
+        let r=&self.image_receipt;
+        if self.managed_image_version!=1||r.number!=self.manifest.number||r.label!=self.manifest.label
+            ||r.verified_files!=self.manifest.files.len()||r.filesystem!="UDF 2.01"
+            ||r.bytes==0||r.bytes%2048!=0||r.bytes>self.manifest.capacity-self.manifest.reserve
+            ||r.sha256.len()!=64||!r.sha256.bytes().all(|b|b.is_ascii_hexdigit()){
+            bail!("Invalid managed image receipt");
+        }
+        Ok(())
+    }
+}
+/// Discover the automatically saved manifest and expected SHA-256 without
+/// reading the image payload. Existing full burn preflight still validates it.
+pub fn load_managed_image(image:&Path)->Result<Option<(ImageReceipt,PathBuf)>>{
+    let image=image.canonicalize()?;
+    let path=managed_manifest_path(&image)?;
+    let input=match File::open(&path){
+        Ok(f)=>f,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+        Err(e)=>return Err(e.into()),
+    };
+    let record:ManagedImageRecord=serde_json::from_reader(std::io::BufReader::new(input))?;
+    record.validate()?;
+    let meta=std::fs::metadata(&image)?;
+    if !meta.is_file()||meta.len()!=record.image_receipt.bytes
+        ||record.image_receipt.output!=image{
+        bail!("Managed receipt does not match this image path and size");
+    }
+    Ok(Some((record.image_receipt,path)))
 }
 
 // Reject Windows device names, alternate data streams and ambiguous trailing characters
@@ -137,13 +186,31 @@ fn output_path_rejects_unsafe_names_and_existing_entries(){
 
 #[cfg(windows)]
 pub fn create_udf(p:&Plan,number:usize,output:&Path)->Result<ImageReceipt>{
+    Ok(create_udf_inner(p,number,output,false)?.0)
+}
+/// GUI image creation persists the exact manifest already verified by this
+/// operation and the associated receipt. No second source preparation pass.
+#[cfg(windows)]
+pub fn create_udf_managed(p:&Plan,number:usize,output:&Path)->Result<(ImageReceipt,PathBuf)>{
+    let (receipt,path)=create_udf_inner(p,number,output,true)?;
+    Ok((receipt,path.context("Managed manifest not published")?))
+}
+#[cfg(not(windows))]
+pub fn create_udf_managed(_p:&Plan,_number:usize,_output:&Path)->Result<(ImageReceipt,PathBuf)>{
+    bail!("Native IMAPI image creation requires Windows");
+}
+#[cfg(windows)]
+fn create_udf_inner(p:&Plan,number:usize,output:&Path,managed:bool)->Result<(ImageReceipt,Option<PathBuf>)>{
     use std::io::Write;
     use std::process::Command;
     if output.exists(){bail!("Image output already exists");}
-    let prepared=prepare(p,number)?;
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let parent=parent.canonicalize()?;
     let final_path=checked_output_path(&parent,output)?;
+    let managed_path=if managed{
+        Some(checked_output_path(&parent,&managed_manifest_path(&final_path)?)?)
+    }else{None};
+    let prepared=prepare(p,number)?;
     let usable=prepared.capacity.checked_sub(prepared.reserve).context("Invalid reserve")?;
     let payload=prepared.files.iter().try_fold(0u64,|sum,f|sum.checked_add(f.bytes).context("Payload size overflow"))?;
     let scratch=crate::storage::scratch_root(&parent)?;
@@ -202,9 +269,26 @@ pub fn create_udf(p:&Plan,number:usize,output:&Path)->Result<ImageReceipt>{
     if verified.image_bytes!=bytes||std::fs::metadata(&image)?.len()!=bytes{
         bail!("Generated image size changed during verification");
     }
+    let receipt=ImageReceipt{number,label:prepared.label.clone(),bytes,sha256:verified.sha256,filesystem:"UDF 2.01".into(),output:final_path.clone(),verified_files:verified.files};
+    // Prepare and flush metadata before publishing. Neither destination may
+    // be overwritten; a late sidecar collision leaves the verified ISO
+    // intact and reports the incomplete publication rather than deleting it.
+    let metadata=if managed_path.is_some(){
+        let record=ManagedImageRecord{managed_image_version:1,manifest:prepared,image_receipt:receipt.clone()};
+        record.validate()?;
+        let mut temp=tempfile::NamedTempFile::new_in(&parent)?;
+        serde_json::to_writer_pretty(temp.as_file_mut(),&record)?;
+        temp.as_file_mut().flush()?;
+        temp.as_file().sync_all()?;
+        Some(temp)
+    }else{None};
     progress::stage("Publishing verified image");
     publish_image(&image,&final_path)?;
-    Ok(ImageReceipt{number,label:prepared.label,bytes,sha256:verified.sha256,filesystem:"UDF 2.01".into(),output:final_path,verified_files:verified.files})
+    if let (Some(temp),Some(path))=(metadata,managed_path.as_ref()){
+        temp.persist_noclobber(path).map_err(|e|e.error)
+            .with_context(||format!("Verified ISO retained at {}; automatic manifest publication failed",final_path.display()))?;
+    }
+    Ok((receipt,managed_path))
 }
 #[cfg(not(windows))]
 pub fn create_udf(_p:&Plan,_number:usize,_output:&Path)->Result<ImageReceipt>{
@@ -229,7 +313,16 @@ mod native_tests{
         let output=tmp.path().join("DISC_001.iso");
         let events=std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sink=events.clone();
-        let receipt=progress::scoped(move|event|sink.borrow_mut().push(event),||create_udf(&p,1,&output)).expect("Native Windows IMAPI image generation");
+        let (receipt,manifest_path)=progress::scoped(move|event|sink.borrow_mut().push(event),||create_udf_managed(&p,1,&output)).expect("Native Windows IMAPI image generation");
+        let original_metadata=std::fs::read(&manifest_path).unwrap();
+        let persisted:PreparedDisc=serde_json::from_slice(&original_metadata).unwrap();
+        check_planned_manifest(&p,&persisted).unwrap();
+        assert_eq!(verify_udf(&persisted,&output).unwrap().sha256,receipt.sha256);
+        let (loaded,loaded_path)=load_managed_image(&output).unwrap().unwrap();
+        assert_eq!(loaded_path,manifest_path);
+        assert_eq!(loaded.sha256,receipt.sha256);
+        assert!(create_udf_managed(&p,1,&output).is_err());
+        assert_eq!(std::fs::read(&manifest_path).unwrap(),original_metadata);
         for stage in ["Hashing source files","Staging source files","Writing UDF image","Verifying mounted image files","Publishing verified image"]{
             assert!(events.borrow().iter().any(|e|e.stage==stage),"Missing progress stage: {stage}");
         }
@@ -350,6 +443,33 @@ fn publication_preserves_existing_destination_and_staged_bytes(){
     publish_image(&staged,&fresh).unwrap();
     std::fs::remove_file(&staged).unwrap();
     assert_eq!(std::fs::read(&fresh).unwrap(),b"verified");
+}
+
+#[cfg(test)]
+#[test]fn managed_receipt_discovery_validates_identity_without_hashing_image(){
+    let dir=tempfile::tempdir().unwrap();
+    let image=dir.path().join("fixture.iso");
+    std::fs::write(&image,vec![0u8;2048]).unwrap();
+    assert!(load_managed_image(&image).unwrap().is_none());
+    let path=managed_manifest_path(&image).unwrap();
+    let mut record=ManagedImageRecord{
+        managed_image_version:1,
+        manifest:PreparedDisc{number:1,label:"DISC_001".into(),capacity:10000,estimated_used:2048,reserve:0,
+            files:vec![PreparedFile{source:"offline".into(),archive:"file.bin".into(),bytes:1,sha256:"a".repeat(64)}]},
+        image_receipt:ImageReceipt{number:1,label:"DISC_001".into(),bytes:2048,sha256:"b".repeat(64),filesystem:"UDF 2.01".into(),output:image.canonicalize().unwrap(),verified_files:1},
+    };
+    std::fs::write(&path,serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(load_managed_image(&image).unwrap().unwrap().0.sha256,"b".repeat(64));
+    std::fs::write(&image,vec![0u8;4096]).unwrap();
+    assert!(load_managed_image(&image).is_err());
+    std::fs::write(&image,vec![0u8;2048]).unwrap();
+    record.image_receipt.sha256="bad".into();
+    std::fs::write(&path,serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(load_managed_image(&image).is_err());
+    record.image_receipt.sha256="b".repeat(64);
+    record.image_receipt.output=dir.path().join("other.iso");
+    std::fs::write(&path,serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(load_managed_image(&image).is_err());
 }
 
 #[cfg(test)]

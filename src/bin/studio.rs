@@ -4,7 +4,7 @@ use disc_archive::editing;
 use disc_archive::file_kind::Kind;
 use eframe::egui;
 use std::{path::PathBuf,sync::mpsc::{self,Receiver},fs::File,io::{BufReader,BufWriter,Write}};
-enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<disc_archive::jobs::Snapshot>,String>), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(disc_archive::jobs::Snapshot,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,disc_archive::jobs::Snapshot), Error(String) }
+enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<disc_archive::jobs::Snapshot>,String>), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(disc_archive::jobs::Snapshot,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,disc_archive::jobs::Snapshot), Error(String) }
 struct Studio {
     burn_requests:Vec<disc_archive::batch::Request>, burn_previews:Vec<disc_archive::optical::BurnPreview>, burn_confirm:bool, burn_progress:Option<Receiver<(String,disc_archive::optical::BurnStage)>>, burn_stages:std::collections::BTreeMap<String,disc_archive::optical::BurnStage>, burn_outcomes:Vec<disc_archive::batch::Outcome>,
     drives:Option<disc_archive::optical::Discovery>,
@@ -211,14 +211,14 @@ impl Studio{
                 Work::Plan(p)=>{self.status=format!("{} discs; {} unassigned files",p.discs.len(),p.oversized.len());self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.plan=Some(p);self.comparison.clear();self.dirty=true;self.tab=1;}
                 Work::Comparison(v)=>{self.comparison=v;self.status="Comparison complete".into();self.tab=2;}
                 Work::Duplicates(v)=>{self.status=format!("{} duplicate groups",v.len());self.duplicate_groups=v;self.tab=4;}
-                Work::Project(path,p,history)=>{self.history_link=p.recording_history.clone();self.journal_path=None;self.jobs.clear();self.history_records.clear();self.history_error=None;self.burn_requests.clear();self.invalidate_burn_preview();match history{Ok(Some(snapshot))=>self.apply_history(snapshot),Ok(None)=>{},Err(e)=>self.history_error=Some(e)}self.project_path=Some(path);self.storage=p.storage;self.storage_report=None;self.planning_recorder=None;self.follow_media=false;self.auto_replan_media=false;self.media_checked=None;self.media_message.clear();self.project_name=p.name;self.sources=p.sources;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.inventory=p.inventory;self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status=if let Some(error)=&self.history_error{self.status_error=true;format!("Project opened; linked recording history unavailable: {error}")}else{"Project opened".into()};}
+                Work::Project(path,p,history)=>{self.image_receipt=None;self.verify_receipt=None;self.image_path=None;self.manifest_path=None;self.history_link=p.recording_history.clone();self.journal_path=None;self.jobs.clear();self.history_records.clear();self.history_error=None;self.burn_requests.clear();self.invalidate_burn_preview();match history{Ok(Some(snapshot))=>self.apply_history(snapshot),Ok(None)=>{},Err(e)=>self.history_error=Some(e)}self.project_path=Some(path);self.storage=p.storage;self.storage_report=None;self.planning_recorder=None;self.follow_media=false;self.auto_replan_media=false;self.media_checked=None;self.media_message.clear();self.project_name=p.name;self.sources=p.sources;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.inventory=p.inventory;self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status=if let Some(error)=&self.history_error{self.status_error=true;format!("Project opened; linked recording history unavailable: {error}")}else{"Project opened".into()};}
                 Work::Saved(path)=>{self.status=format!("Project saved: {}",path.display());self.project_path=Some(path);self.dirty=false;}
                 Work::Exported(message)=>self.status=message,
                 Work::CatalogOpened(path,projects)=>{self.catalog_path=Some(path);self.catalog_projects=projects;self.catalog_rows.clear();self.catalog_project=None;self.catalog_offset=0;self.catalog_has_next=false;self.catalog_query=None;self.status="Catalog opened".into();self.tab=6;}
                 Work::CatalogResults(mut rows,offset,term,project)=>{self.catalog_query=Some((term,project));self.catalog_has_next=rows.len()>100;rows.truncate(100);self.catalog_rows=rows;self.catalog_offset=offset;self.status=format!("Catalog page {}",offset/100+1);}
                 Work::CatalogImported(id,projects)=>{self.catalog_projects=projects;self.catalog_rows.clear();self.catalog_query=None;self.catalog_has_next=false;self.catalog_offset=0;self.catalog_project=Some(id);self.status=format!("Imported planned snapshot {}",id);}
                 Work::CatalogLinked=>{self.catalog_rows.clear();self.catalog_query=None;self.catalog_has_next=false;self.catalog_offset=0;self.status="Historical verification linked. Search to refresh.".into();}
-                Work::ImageCreated(receipt)=>{self.status=format!("Image created and {} files verified",receipt.verified_files);self.image_path=Some(receipt.output.clone());self.verify_receipt=None;self.image_receipt=Some(receipt);}
+                Work::ImageCreated(receipt,manifest)=>{self.status=format!("Image created; {} files verified; manifest and SHA-256 saved automatically",receipt.verified_files);self.image_path=Some(receipt.output.clone());self.manifest_path=Some(manifest);self.verify_receipt=None;self.image_receipt=Some(receipt);}
                 Work::ImageVerified(receipt)=>{self.status=format!("Image verified: {} files",receipt.files);self.verify_receipt=Some(receipt);}
                 Work::ManifestSaved(path)=>{self.status=format!("Preparation manifest saved: {}",path.display());self.manifest_path=Some(path);self.verify_receipt=None;}
                 Work::DetectedCapacity(d,bytes,plan)=>{self.drives=Some(d);self.capacities=bytes.to_string();self.dirty=true;self.comparison.clear();self.invalidate_burn_preview();self.verify_confirm=false;self.status=format!("Detected {} writable; review revised assignments",gb(bytes));if let Some(p)=plan{self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();self.strategy=p.strategy;self.plan=Some(p);}}
@@ -473,6 +473,7 @@ impl Studio{
         }
         if ui.button("Refresh recorders").clicked(){self.refresh_drive_snapshot(ctx);return;}
         let mut remove=None;
+        let mut metadata_error=None;
         for (i,r) in self.burn_requests.iter_mut().enumerate(){
             ui.push_id(i,|ui|ui.group(|ui|{
                 ui.heading(format!("Recorder assignment {}",i+1));
@@ -481,17 +482,27 @@ impl Studio{
                     if let Some(d)=&self.drives{for rec in &d.recorders{ui.selectable_value(&mut r.recorder,rec.id.clone(),format!("{} {} {}",rec.vendor,rec.product,rec.paths.join(", ")));}}
                 });
                 changed|=prior!=r.recorder;
-                if ui.button("Choose ISO").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("Image",&["iso"]).pick_file(){r.image=p;changed=true;}}
+                if ui.button("Choose ISO").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("Image",&["iso"]).pick_file(){
+                    // Changing the image invalidates any previous expected
+                    // checksum and manifest. Managed images fill both fields.
+                    r.image=p;r.manifest=PathBuf::new();r.sha256.clear();changed=true;
+                    match disc_archive::image::load_managed_image(&r.image){
+                        Ok(Some((receipt,manifest)))=>{r.image=receipt.output;r.manifest=manifest;r.sha256=receipt.sha256;}
+                        Ok(None)=>{}
+                        Err(e)=>metadata_error=Some(format!("Automatic image metadata unavailable: {e:#}. Select the correct manifest and checksum manually."))
+                    }
+                }}
                 ui.label(if r.image.as_os_str().is_empty(){"No image selected".into()}else{r.image.display().to_string()});
                 if ui.button("Choose manifest").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("Preparation manifest",&["dam","json"]).pick_file(){r.manifest=p;changed=true;}}
                 ui.label(if r.manifest.as_os_str().is_empty(){"No manifest selected".into()}else{r.manifest.display().to_string()});
-                ui.label("Expected SHA-256 (from verified image receipt)");
+                ui.label("Expected SHA-256 (filled automatically for managed images)");
                 changed|=ui.add(egui::TextEdit::singleline(&mut r.sha256).hint_text("64 hexadecimal characters").desired_width(420.)).changed();
                 if ui.button("Remove assignment").clicked(){remove=Some(i);}
             }));
         }
         if let Some(i)=remove{self.burn_requests.remove(i);changed=true;}
         if changed{self.invalidate_burn_preview();}
+        if let Some(error)=metadata_error{self.status=error;self.status_error=true;}
         ui.add_space(8.);
         ui.heading("3. Validate all assignments");
         ui.label("Read-only image and media checks. The writer repeats safety checks before any physical write.");
@@ -681,7 +692,7 @@ impl Studio{
                 ui.strong(format!("{} | {} files",d.label,d.files.len()));
                 ui.add(egui::ProgressBar::new(utilization(d.estimated_used as u128,d.capacity.saturating_sub(p.reserve) as u128)).text(format!("{} estimated / {} usable",gb(d.estimated_used),gb(d.capacity.saturating_sub(p.reserve)))));
                 ui.heading("2. Prepare manifest or create image");
-                ui.label("The preparation manifest records expected paths, lengths and SHA-256 hashes. Keep it with the image for later verification.");
+                ui.label("Create verified image automatically saves its exact preparation manifest and image SHA-256 beside the ISO. Separate manifest export is optional.");
                 let mut prepare=false;let mut create=false;
                 let state=statuses[&d.number];
                 if !state.pending(){ui.colored_label(ui.visuals().warn_fg_color,format!("{}; review project disc history before preparing another image.",state.label()));}
@@ -698,7 +709,7 @@ impl Studio{
                 if let Some(dir)=&self.storage.image_output{dialog=dialog.set_directory(dir);}
                 if let Some(path)=dialog.save_file(){
                     self.image_receipt=None;self.verify_receipt=None;
-                    self.spawn_named(ctx,"Preparing image",move||Ok(Work::ImageCreated(disc_archive::image::create_udf(&p,n,&path)?)));
+                    self.spawn_named(ctx,"Preparing image",move||{let (receipt,manifest)=disc_archive::image::create_udf_managed(&p,n,&path)?;Ok(Work::ImageCreated(receipt,manifest))});
                 }
             }else if let Some(path)=rfd::FileDialog::new().add_filter("Preparation manifest",&["dam"]).set_file_name(format!("{label}.json.dam")).save_file(){
                 self.spawn_named(ctx,"Preparing manifest",move||{let path=Kind::Manifest.normalize(&path)?;let manifest=disc_archive::image::prepare(&p,n)?;save_new(path.clone(),&manifest)?;Ok(Work::ManifestSaved(path))});
