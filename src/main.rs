@@ -26,6 +26,8 @@ enum Command {
     Validate { plan:PathBuf },
     Drives,
     JobsVerify { journal:PathBuf, attempt:i64, #[arg(long)] recorder:String },
+    /// Quick names/sizes check, not full content verification or journal update.
+    JobsCheckStructure { journal:PathBuf, attempt:i64, #[arg(long)] recorder:String, #[arg(long)] confirm:String },
     /// Read-only selected-file comparison; does not change journal verification.
     JobsDiagnose { journal:PathBuf, attempt:i64, #[arg(long)] archive:String, #[arg(long)] recorder:String, #[arg(long)] confirm:String },
     DiscVerify { manifest:PathBuf, #[arg(long)] recorder:String },
@@ -127,6 +129,11 @@ fn run_command(command:Command)->Result<()>{
             let preview=disc_archive::optical::burn_preview(&m,&image,&recorder)?;
             println!("{}",serde_json::to_string_pretty(&preview)?);
         },
+        Command::JobsCheckStructure{journal,attempt,recorder,confirm}=>{
+            if confirm!="CHECK-STRUCTURE"{bail!("Confirm the intended inserted disc with CHECK-STRUCTURE");}
+            let j=disc_archive::jobs::Journal::open(&journal)?;
+            println!("{}",serde_json::to_string_pretty(&disc_archive::optical::check_logged_structure(&j,attempt,&recorder)?)?);
+        }
         Command::JobsDiagnose{journal,attempt,archive,recorder,confirm}=>{
             let j=disc_archive::jobs::Journal::open(&journal)?;
             let link=j.snapshot(&journal)?.link;

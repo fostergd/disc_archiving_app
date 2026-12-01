@@ -267,12 +267,11 @@ fn burn(manifest:&crate::image::PreparedDisc,image:&std::path::Path,id:&str,hash
     use std::process::Command;
     validate_authorization(id,hash,confirmation)?;
     progress(BurnStage::VerifyingImage);
-    // The verifier returns its still-held deny-write/delete handle.
-    // Keep it live until the independent native checksum and write finish.
-    let (verified,guard,image)=crate::image::verify_udf_for_write(manifest,image,hash)?;
+    // Keep deny-write/delete handle through native checksum and write.
+    let (image_bytes,guard,image)=crate::image::prepare_udf_for_native_write(manifest,image)?;
     progress(BurnStage::InspectingRecorder);
     let discovery=discover()?;
-    let media=eligible(&discovery,id,verified.image_bytes)?;
+    let media=eligible(&discovery,id,image_bytes)?;
     let work=crate::storage::helper_temp("das-burn-")?;
     let script=work.path().join("burn.ps1");
     std::fs::write(&script,include_str!("imapi_burn.ps1"))?;
@@ -281,7 +280,7 @@ fn burn(manifest:&crate::image::PreparedDisc,image:&std::path::Path,id:&str,hash
     let mut child=crate::storage::helper_env(&mut Command::new("powershell.exe"),work.path())
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
         .arg(script).env("DAS_BURN_IMAGE",&image).env("DAS_BURN_ID",id)
-        .env("DAS_BURN_HASH",hash).env("DAS_BURN_BYTES",verified.image_bytes.to_string())
+        .env("DAS_BURN_HASH",hash).env("DAS_BURN_BYTES",image_bytes.to_string())
         .env("DAS_BURN_MEDIA",media.physical_type.to_string())
         .env("DAS_BURN_CONFIRM",confirmation)
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("Starting experimental writer; if interrupted, inspect media before retrying")?;
@@ -303,7 +302,8 @@ fn burn(manifest:&crate::image::PreparedDisc,image:&std::path::Path,id:&str,hash
     stderr_result?;
     if !status.success(){bail!("Writer failed; media may be partially written. Do not retry automatically: {}",String::from_utf8_lossy(&stderr));}
     if !protocol.completed()||read_error.is_some(){bail!("Unknown write outcome; inspect media before retrying");}
-    Ok(BurnReceipt{recorder_id:id.into(),image_sha256:verified.sha256,image_bytes:verified.image_bytes,status:"written_unverified".into()})
+    // Native ordered success means the approved raw checksum passed.
+    Ok(BurnReceipt{recorder_id:id.into(),image_sha256:hash.to_ascii_lowercase(),image_bytes,status:"written_unverified".into()})
 }
 #[cfg(not(windows))]
 fn burn(_manifest:&crate::image::PreparedDisc,_image:&std::path::Path,id:&str,hash:&str,confirmation:&str,_progress:&mut dyn FnMut(BurnStage))->Result<BurnReceipt>{
@@ -402,6 +402,10 @@ pub struct DiscReadback{
 }
 #[cfg(windows)]
 pub fn verify_disc(manifest:&crate::image::PreparedDisc,id:&str)->Result<DiscReadback>{
+    readback(manifest,id,false)
+}
+#[cfg(windows)]
+fn readback(manifest:&crate::image::PreparedDisc,id:&str,structure_only:bool)->Result<DiscReadback>{
     use anyhow::Context;
     crate::image::validate_manifest(manifest)?;
     let _guard=crate::jobs::RecorderGuard::acquire(id)?;
@@ -411,19 +415,51 @@ pub fn verify_disc(manifest:&crate::image::PreparedDisc,id:&str)->Result<DiscRea
     let path=work.path().join("manifest.json");
     std::fs::write(&script,include_str!("imapi_readback.ps1"))?;
     std::fs::write(&path,serde_json::to_vec(manifest)?)?;
-    let result=crate::storage::helper_env(&mut std::process::Command::new("powershell.exe"),work.path())
+    let mut command=std::process::Command::new("powershell.exe");
+    crate::storage::helper_env(&mut command,work.path())
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
-        .arg(script).env("DAS_READBACK_ID",id).env("DAS_READBACK_MANIFEST",path)
-        .output().context("Starting physical readback verifier")?;
+        .arg(script).env("DAS_READBACK_ID",id).env("DAS_READBACK_MANIFEST",path);
+    if structure_only{command.arg("-StructureOnly");}
+    let result=command.output().context("Starting physical readback verifier")?;
     if !result.status.success(){bail!("Physical readback failed: {}",String::from_utf8_lossy(&result.stderr));}
-    if String::from_utf8_lossy(&result.stdout).trim()!="READBACK_COMPLETED"{bail!("Unknown readback outcome");}
-    Ok(DiscReadback{recorder_id:id.into(),disc_number:manifest.number,label:manifest.label.clone(),files:manifest.files.len(),payload_bytes,status:"content_verified".into()})
+    let status=readback_assurance(structure_only,String::from_utf8_lossy(&result.stdout).trim())?;
+    Ok(DiscReadback{recorder_id:id.into(),disc_number:manifest.number,label:manifest.label.clone(),files:manifest.files.len(),payload_bytes,status:status.into()})
 }
 #[cfg(not(windows))]
 pub fn verify_disc(_manifest:&crate::image::PreparedDisc,_id:&str)->Result<DiscReadback>{bail!("Physical readback requires Windows")}
+#[cfg(any(windows,test))]
+fn readback_assurance(structure_only:bool,output:&str)->Result<&'static str>{
+    match (structure_only,output){
+        (true,"STRUCTURE_CHECK_COMPLETED")=>Ok("structure_checked_not_content_verified"),
+        (false,"READBACK_COMPLETED")=>Ok("content_verified"),
+        _=>bail!("Unknown or mismatched readback outcome"),
+    }
+}
+/// Quick names/sizes check; never changes the full-readback journal state.
+pub fn check_logged_structure(journal:&crate::jobs::Journal,attempt:i64,recorder:&str)->Result<DiscReadback>{
+    let manifest=journal.verification_manifest(attempt)?;
+    #[cfg(windows)]
+    {readback(&manifest,recorder,true)}
+    #[cfg(not(windows))]
+    {let _=(manifest,recorder);bail!("Physical structure check requires Windows")}
+}
 #[cfg(test)]
 mod readback_tests{
     use super::*;
+    #[test]fn quick_and_full_assurance_cannot_be_interchanged(){
+        assert_eq!(readback_assurance(true,"STRUCTURE_CHECK_COMPLETED").unwrap(),"structure_checked_not_content_verified");
+        assert_eq!(readback_assurance(false,"READBACK_COMPLETED").unwrap(),"content_verified");
+        assert!(readback_assurance(false,"STRUCTURE_CHECK_COMPLETED").is_err());
+        assert!(readback_assurance(true,"READBACK_COMPLETED").is_err());
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("jobs.sqlite.daj");
+        let j=crate::jobs::Journal::create(&path).unwrap();let h="a".repeat(64);
+        let m=crate::image::PreparedDisc{number:1,label:"DISC_001".into(),capacity:10000,reserve:0,estimated_used:2048,
+            files:vec![crate::image::PreparedFile{source:"offline".into(),archive:"file.bin".into(),bytes:1,sha256:h.clone()}]};
+        let id=j.begin_bound("fixture",std::path::Path::new("missing.iso"),&h,&m).unwrap();
+        j.finish(id,true,"fixture").unwrap();j.record_readback(id,"fixture",false,"prior failed full check").unwrap();
+        assert!(check_logged_structure(&j,id+1,"fixture").is_err());
+        assert_eq!(j.snapshot(&path).unwrap().records[0].job.verification_status.as_deref(),Some("verification_failed"));
+    }
     #[test]fn malformed_manifest_rejected(){
         let p=crate::image::PreparedDisc{number:1,label:"DISC_001".into(),capacity:10000,estimated_used:0,reserve:0,files:vec![]};
         assert!(verify_disc(&p,"").is_err());

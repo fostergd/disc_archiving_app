@@ -443,18 +443,18 @@ mod native_tests{
         assert_eq!(crate::diagnostic::image_observation(&output,&persisted.label,&wrong).status,"missing");
         let locked_events=std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sink=locked_events.clone();
-        let (locked,guard,locked_path)=progress::scoped(move|event|sink.borrow_mut().push(event),||verify_udf_for_write(&persisted,&output,&receipt.sha256)).unwrap();
-        assert_eq!(locked.sha256,receipt.sha256);
+        let (locked_bytes,guard,locked_path)=progress::scoped(move|event|sink.borrow_mut().push(event),||prepare_udf_for_native_write(&persisted,&output)).unwrap();
+        assert_eq!(locked_bytes,receipt.bytes);
         assert_eq!(locked_path,output.canonicalize().unwrap());
         assert!(std::fs::OpenOptions::new().write(true).open(&output).is_err());
         assert!(std::fs::remove_file(&output).is_err());
-        assert_eq!(locked_events.borrow().iter().filter(|e|e.stage=="Hashing image before verification"&&e.done==receipt.bytes).count(),1);
+        assert!(!locked_events.borrow().iter().any(|e|e.stage=="Hashing image before verification"));
         assert!(!locked_events.borrow().iter().any(|e|e.stage=="Hashing image after verification"));
         assert!(locked_events.borrow().iter().any(|e|e.stage=="Verifying mounted image files"));
         drop(guard);
-        assert!(verify_udf_for_write(&persisted,&output,&"0".repeat(64)).is_err());
+        // Raw ISO checksum rejection belongs to the native pre-COM gate.
         let mut wrong=persisted.clone();wrong.files[0].sha256="0".repeat(64);
-        assert!(verify_udf_for_write(&wrong,&output,&receipt.sha256).is_err());
+        assert!(prepare_udf_for_native_write(&wrong,&output).is_err());
         let (loaded,loaded_path)=load_managed_image(&output).unwrap().unwrap();
         assert_eq!(loaded_path,manifest_path);
         assert_eq!(loaded.sha256,receipt.sha256);
@@ -513,32 +513,38 @@ pub(crate) fn validate_manifest(p:&PreparedDisc)->Result<()>{
 }
 #[cfg(windows)]
 pub fn verify_udf(p:&PreparedDisc,image:&Path)->Result<VerificationReceipt>{
-    verify_udf_inner(p,image,None)
-}
-/// Hold a deny-write/delete handle from before the single raw-image hash
-/// through native writer completion. The independent native SHA check is
-/// still mandatory. Standalone verification keeps its before/after hashes.
-#[cfg(windows)]
-pub(crate) fn verify_udf_for_write(p:&PreparedDisc,image:&Path,approved:&str)->Result<(VerificationReceipt,File,PathBuf)>{
-    use std::os::windows::fs::OpenOptionsExt;
-    let image=image.canonicalize()?;
-    let guard=std::fs::OpenOptions::new().read(true).share_mode(1).open(&image)?;
-    let receipt=verify_udf_inner(p,&image,Some(approved))?;
-    if guard.metadata()?.len()!=receipt.image_bytes{bail!("Guarded image length changed");}
-    Ok((receipt,guard,image))
-}
-#[cfg(windows)]
-fn verify_udf_inner(p:&PreparedDisc,image:&Path,locked_approved:Option<&str>)->Result<VerificationReceipt>{
-    use std::process::Command;
     validate_manifest(p)?;
     let image=image.canonicalize()?;
-    let meta=std::fs::metadata(&image)?;
+    let bytes=checked_image_size(p,&image)?;
+    let sha256=digest_stage(&image,"Hashing image before verification",bytes)?;
+    verify_mounted_files(p,&image)?;
+    if digest_stage(&image,"Hashing image after verification",bytes)?!=sha256{bail!("Image changed during verification");}
+    let payload_bytes=p.files.iter().try_fold(0u64,|sum,f|sum.checked_add(f.bytes).context("Payload size overflow"))?;
+    Ok(VerificationReceipt{files:p.files.len(),payload_bytes,image_bytes:bytes,sha256})
+}
+/// Mounted contents only. Native writer must compare approved raw ISO
+/// checksum before COM access. Keep the returned handle alive.
+#[cfg(windows)]
+pub(crate) fn prepare_udf_for_native_write(p:&PreparedDisc,image:&Path)->Result<(u64,File,PathBuf)>{
+    use std::os::windows::fs::OpenOptionsExt;
+    validate_manifest(p)?;
+    let image=image.canonicalize()?;
+    let guard=std::fs::OpenOptions::new().read(true).share_mode(1).open(&image)?;
+    let bytes=checked_image_size(p,&image)?;
+    verify_mounted_files(p,&image)?;
+    if guard.metadata()?.len()!=bytes{bail!("Guarded image length changed");}
+    Ok((bytes,guard,image))
+}
+#[cfg(windows)]
+fn checked_image_size(p:&PreparedDisc,image:&Path)->Result<u64>{
+    let meta=std::fs::metadata(image)?;
     let bytes=meta.len();
     if !meta.is_file()||bytes==0||bytes%2048!=0||bytes>p.capacity-p.reserve{bail!("Invalid image size");}
-    let sha256=digest_stage(&image,"Hashing image before verification",bytes)?;
-    if let Some(approved)=locked_approved{
-        if !sha256.eq_ignore_ascii_case(approved){bail!("Image differs from explicitly approved checksum");}
-    }
+    Ok(bytes)
+}
+#[cfg(windows)]
+fn verify_mounted_files(p:&PreparedDisc,image:&Path)->Result<()>{
+    use std::process::Command;
     let work=crate::storage::helper_temp("das-verify-")?;
     let script=work.path().join("verify.ps1");
     let manifest=work.path().join("manifest.json");
@@ -549,9 +555,7 @@ fn verify_udf_inner(p:&PreparedDisc,image:&Path,locked_approved:Option<&str>)->R
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
         .arg(&script).env("DAS_VERIFY_IMAGE",&image).env("DAS_VERIFY_MANIFEST",&manifest),"DAS_VERIFY_PROGRESS ","Verifying mounted image files",progress::Unit::Files).context("Starting mounted image verifier")?;
     if !status.success(){bail!("Mounted image verification failed: {}",String::from_utf8_lossy(&stderr));}
-    if locked_approved.is_none()&&digest_stage(&image,"Hashing image after verification",bytes)?!=sha256{bail!("Image changed during verification");}
-    let payload_bytes=p.files.iter().try_fold(0u64,|sum,f|sum.checked_add(f.bytes).context("Payload size overflow"))?;
-    Ok(VerificationReceipt{files:p.files.len(),payload_bytes,image_bytes:bytes,sha256})
+    Ok(())
 }
 #[cfg(not(windows))]
 pub fn verify_udf(_p:&PreparedDisc,_image:&Path)->Result<VerificationReceipt>{

@@ -301,7 +301,7 @@ impl Studio{
                 Work::MonitoredMedia(d,proposed)=>self.apply_monitored_media(d,proposed),
                 Work::MonitorFailed(e)=>{self.drives=None;self.invalidate_burn_preview();self.verify_confirm=false;self.media_message=format!("Media inspection failed: {e}. Existing plan retained.");self.status=self.media_message.clone();self.status_error=true;}
                 Work::Drives(d)=>{self.status=format!("{} recorders detected; {} discovery errors",d.recorders.len(),d.errors.len());self.drives=Some(d);}
-                Work::Jobs(snapshot,message)=>{self.apply_history(snapshot);self.status_error=message.starts_with("Verification failed:");self.status=message;self.reconcile_confirm=false;self.verify_confirm=false;}
+                Work::Jobs(snapshot,message)=>{self.apply_history(snapshot);self.status_error=message.starts_with("Verification failed:")||message.starts_with("Quick structure check failed:");self.status=message;self.reconcile_confirm=false;self.verify_confirm=false;}
                 Work::BatchPreview(v)=>{self.burn_previews=v;self.burn_confirm=false;self.status="Batch preview complete; inspect each target before authorizing".into();}
                 Work::BatchDone(outcomes,snapshot)=>{self.burn_progress=None;self.apply_history(snapshot);self.status=format!("Batch finished: {} written, {} errors; physical verification separate",outcomes.iter().filter(|o|o.receipt.is_some()).count(),outcomes.iter().filter(|o|o.error.is_some()).count());self.burn_outcomes=outcomes;}
                 Work::Error(e)=>{self.status_error=true;self.burn_progress=None;self.burn_confirm=false;self.status=e;self.reconcile_confirm=false;self.verify_confirm=false;},
@@ -598,14 +598,23 @@ impl Studio{
             ui.label("Use intended archive media only after reviewing the target. Physical verification acceptance is pending. Never retry automatically.");
         });
         ui.group(|ui|{
-            ui.heading("1. Select a burn journal");
+            ui.heading("1. Project recording history");
             if let Some(p)=&self.journal_path{ui.label(p.display().to_string());}
             else{ui.label("A persistent journal is required before writing.");}
             if ui.button(if self.journal_path.is_some(){"Review journal"}else{"Create or open journal"}).clicked(){
                 self.burn_confirm=false;self.tab=9;
             }
         });
-        self.archive_history_ui(ui);
+        ui.collapsing("Detailed recording history",|ui|self.archive_history_ui(ui));
+        if let Some(plan)=&self.plan{
+            ui.heading("Planned discs");
+            egui::ScrollArea::vertical().id_salt("burn_planned_discs").max_height(150.).show(ui,|ui|{
+                for d in &plan.discs{
+                    let state=disc_archive::jobs::planned_status(d,plan.reserve,&self.history_records,self.history_error.is_some()||self.history_link.is_none());
+                    ui.label(format!("{} | {} files | {}",d.label,d.files.len(),state.label()));
+                }
+            });
+        }
         if self.history_link.is_some()&&(self.project_path.is_none()||self.dirty){ui.colored_label(ui.visuals().warn_fg_color,"Save a new project revision with its journal link before authorizing physical recording.");if ui.button("Save project").clicked(){self.save_current_project(ctx);return;}}
         ui.heading("2. Assign images to recorders");
         ui.label("Assign a prepared image to a recorder. Managed images supply the manifest and SHA-256 automatically; select the intended recorder before validation.");
@@ -742,7 +751,7 @@ impl Studio{
         let ready=batch_preview_matches(&self.burn_requests,&self.burn_previews)&&self.journal_path.is_some()&&self.history_link.is_some()&&self.history_error.is_none()&&self.project_path.is_some()&&!self.dirty;
         if !ready {self.burn_confirm=false;}
         ui.add_enabled_ui(ready,|ui|{ui.checkbox(&mut self.burn_confirm,"I authorize irreversible writing to every listed recorder and confirm the intended blank media are inserted.");});
-        if ui.add_enabled(ready&&self.burn_confirm,egui::Button::new("Start authorized batch")).clicked(){
+        if ui.add_enabled(ready&&self.burn_confirm,egui::Button::new("Confirm and start recording")).clicked(){
             let link=self.history_link.clone().unwrap();let requests=self.burn_requests.clone();
             let saved_path=self.project_path.clone().unwrap();
             let current=match self.snapshot(){Ok(p)=>p,Err(e)=>{self.status=format!("{e:#}");self.status_error=true;self.invalidate_burn_preview();return;}};
@@ -818,7 +827,8 @@ impl Studio{
             }
         }
         if written{
-            ui.heading("Verify physical disc contents");
+            ui.heading("Physical disc checks");
+            ui.label("Choose quick structure check (names and sizes only), full readback (all file checksums), or targeted diagnostics. No check runs automatically after writing.");
             ui.label("Readback uses the stored manifest. Insert the intended disc and leave it inserted throughout verification. Results are historical, not proof of the currently inserted disc.");
             let prior=self.job_recorder.clone();
             egui::ComboBox::from_label("Readback recorder").selected_text(if self.job_recorder.is_empty(){"Select recorder"}else{&self.job_recorder}).show_ui(ui,|ui|{
@@ -829,6 +839,18 @@ impl Studio{
             let recorder_selected=self.drives.as_ref().is_some_and(|d|d.recorders.iter().any(|r|r.id==self.job_recorder));
             if !recorder_selected{self.verify_confirm=false;}
             ui.add_enabled_ui(recorder_selected,|ui|{ui.checkbox(&mut self.verify_confirm,"The intended disc is inserted in the selected recorder.");});
+            ui.separator();
+            if ui.add_enabled(self.verify_confirm&&recorder_selected,egui::Button::new("Quick structure check (no file hashing)")).clicked(){
+                let recorder=self.job_recorder.clone();let link=link.clone();self.verify_confirm=false;
+                self.spawn_named(ctx,"Checking disc structure",move||{
+                    let j=link.open()?;
+                    let message=match disc_archive::optical::check_logged_structure(&j,id,&recorder){
+                        Ok(r)=>format!("Quick structure check passed: {} file names and sizes matched; content NOT verified; prior full-readback status unchanged",r.files),
+                        Err(e)=>format!("Quick structure check failed: {e:#}; prior full-readback status unchanged"),
+                    };
+                    Ok(Work::Jobs(history_update(link.snapshot()?),message))
+                });return;
+            }
             ui.separator();
             ui.heading("Diagnose one file (read only)");
             ui.label("Compare the original source, recorded image and inserted disc against the journal manifest. This does not verify the whole disc or change recording status.");

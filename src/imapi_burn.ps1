@@ -6,6 +6,15 @@ function Test-BlankWriteOnceStatus([int]$mediaStatus) {
     # in the actual writer. APPENDABLE is an informational capability bit.
     return (($mediaStatus -band 2) -ne 0 -and ($mediaStatus -band (-bnot 14)) -eq 0)
 }
+function Assert-ImageChecksum([IO.Stream]$guard,[long]$bytes,[string]$expectedHash) {
+    if ($expectedHash -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid expected checksum' }
+    if ($guard.Length -ne $bytes) { throw 'Image size changed' }
+    $guard.Position = 0
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash($guard)).Replace('-','') }
+    finally { $sha.Dispose() }
+    if ($hash -ne $expectedHash -or $guard.Position -ne $bytes -or $guard.Length -ne $bytes) { throw 'Image checksum or length changed' }
+}
 if (-not $TelemetrySelfTest) {
 if ($env:DAS_BURN_CONFIRM -cne 'WRITE-ONCE') { throw 'Explicit WRITE-ONCE confirmation required' }
 if ([string]::IsNullOrWhiteSpace($env:DAS_BURN_ID)) { throw 'Explicit recorder identity required' }
@@ -109,6 +118,21 @@ if ($TelemetrySelfTest) {
     if ($null -ne [DasBurnTelemetry]::FormatProgress(5,100,125,100)) { throw 'Non-writing event accepted' }
     if ([string]::IsNullOrWhiteSpace($env:DAS_STREAM_TEST_FIXTURE)) { throw 'Fixture path required for native self-test' }
     [DasBurnStream]::CheckFixture($env:DAS_STREAM_TEST_FIXTURE)
+    $fixture = [byte[]](1,2,3,4)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $expectedHash = [BitConverter]::ToString($sha.ComputeHash($fixture)).Replace('-','') }
+    finally { $sha.Dispose() }
+    $guardFixture = New-Object System.IO.MemoryStream
+    try {
+        $guardFixture.Write($fixture,0,$fixture.Length)
+        Assert-ImageChecksum $guardFixture 4 $expectedHash
+        $rejected = $false
+        try { Assert-ImageChecksum $guardFixture 4 ('0' * 64) } catch { $rejected = $true }
+        if (-not $rejected) { throw 'Wrong raw image hash accepted' }
+        $rejected = $false
+        try { Assert-ImageChecksum $guardFixture 3 $expectedHash } catch { $rejected = $true }
+        if (-not $rejected) { throw 'Wrong image size accepted' }
+    } finally { $guardFixture.Dispose() }
     Write-Output 'TELEMETRY_SELFTEST_PASSED'
     return
 }
@@ -120,11 +144,7 @@ $guard = $null
 $telemetry = $null
 try {
     $guard = [System.IO.File]::Open($image,[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::Read)
-    if ($guard.Length -ne $bytes) { throw 'Image size changed' }
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try { $hash = [BitConverter]::ToString($sha.ComputeHash($guard)).Replace('-','') }
-    finally { $sha.Dispose() }
-    if ($hash -ne $env:DAS_BURN_HASH) { throw 'Image checksum changed' }
+    Assert-ImageChecksum $guard $bytes $env:DAS_BURN_HASH
     [Console]::WriteLine('DAS_STAGE CHECKING_MEDIA')
     $rec = New-Object -ComObject IMAPI2.MsftDiscRecorder2
     $rec.InitializeDiscRecorder($env:DAS_BURN_ID)

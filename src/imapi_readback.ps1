@@ -1,3 +1,4 @@
+param([switch]$StructureOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $manifest = Get-Content -LiteralPath $env:DAS_READBACK_MANIFEST -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -23,19 +24,21 @@ try {
         if (-not $expected.ContainsKey($relative)) { throw "Unexpected file: $relative" }
         $f = $expected[$relative]
         if ($item.Length -ne [long]$f.bytes) { throw "Size mismatch: $relative" }
-        # Stream through .NET cryptography instead of depending on Get-FileHash.
-        $hasher = [System.Security.Cryptography.SHA256]::Create()
-        try {
-            $inputStream = [System.IO.File]::OpenRead($item.FullName)
+        if (-not $StructureOnly) {
+            # Stream through .NET cryptography instead of depending on Get-FileHash.
+            $hasher = [System.Security.Cryptography.SHA256]::Create()
             try {
-                $hash = [System.BitConverter]::ToString($hasher.ComputeHash($inputStream)).Replace('-', '')
+                $inputStream = [System.IO.File]::OpenRead($item.FullName)
+                try {
+                    $hash = [System.BitConverter]::ToString($hasher.ComputeHash($inputStream)).Replace('-', '')
+                } finally {
+                    $inputStream.Dispose()
+                }
             } finally {
-                $inputStream.Dispose()
+                $hasher.Dispose()
             }
-        } finally {
-            $hasher.Dispose()
+            if ($hash -ne $f.sha256) { throw "Checksum mismatch: $relative" }
         }
-        if ($hash -ne $f.sha256) { throw "Checksum mismatch: $relative" }
         [void]$expected.Remove($relative)
         $seen++
     }
@@ -48,4 +51,5 @@ try {
 } finally {
     if ($null -ne $rec) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($rec) }
 }
-Write-Output 'READBACK_COMPLETED'
+if ($StructureOnly) { Write-Output 'STRUCTURE_CHECK_COMPLETED' }
+else { Write-Output 'READBACK_COMPLETED' }
