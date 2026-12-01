@@ -195,12 +195,16 @@ pub fn create_udf(p:&Plan,number:usize,output:&Path)->Result<ImageReceipt>{
     // A hard link publishes the already flushed image without a second full copy.
     // Windows CreateHardLink fails if the destination exists. Unsupported
     // destination filesystems fail closed rather than replacing anything.
-    let sha256=digest_stage(&image,"Hashing generated image",bytes)?;
-    verify_udf(&prepared,&image)?;
-    if digest_stage(&image,"Checking final image checksum",bytes)?!=sha256{bail!("Image changed during verification");}
+    // verify_udf already hashes the complete image before and after mounted
+    // content verification and requires the hashes to match. Use its receipt
+    // rather than surrounding that check with two more complete image reads.
+    let verified=verify_udf(&prepared,&image)?;
+    if verified.image_bytes!=bytes||std::fs::metadata(&image)?.len()!=bytes{
+        bail!("Generated image size changed during verification");
+    }
     progress::stage("Publishing verified image");
     publish_image(&image,&final_path)?;
-    Ok(ImageReceipt{number,label:prepared.label,bytes,sha256,filesystem:"UDF 2.01".into(),output:final_path,verified_files:prepared.files.len()})
+    Ok(ImageReceipt{number,label:prepared.label,bytes,sha256:verified.sha256,filesystem:"UDF 2.01".into(),output:final_path,verified_files:verified.files})
 }
 #[cfg(not(windows))]
 pub fn create_udf(_p:&Plan,_number:usize,_output:&Path)->Result<ImageReceipt>{
@@ -230,6 +234,18 @@ mod native_tests{
             assert!(events.borrow().iter().any(|e|e.stage==stage),"Missing progress stage: {stage}");
         }
         assert!(events.borrow().iter().any(|e|e.stage=="Writing UDF image"&&e.total==Some(receipt.bytes)&&e.done==receipt.bytes));
+        // Regression: precisely two full raw-image hash passes during create,
+        // one before and one after mounted content verification. No outer hashes.
+        {
+            let events=events.borrow();
+            for stage in ["Hashing image before verification","Hashing image after verification"]{
+                assert_eq!(events.iter().filter(|e|e.stage==stage&&e.total==Some(receipt.bytes)&&e.done==0).count(),1,"Unexpected number of {stage} starts");
+                assert_eq!(events.iter().filter(|e|e.stage==stage&&e.total==Some(receipt.bytes)&&e.done==receipt.bytes).count(),1,"Unexpected number of {stage} completions");
+            }
+            for stage in ["Hashing generated image","Checking final image checksum"]{
+                assert!(!events.iter().any(|e|e.stage==stage),"Redundant image pass: {stage}");
+            }
+        }
         assert_eq!(receipt.verified_files,entries.len());
         let mut manifest=prepare(&p,1).unwrap();
         manifest.files[0].sha256="0".repeat(64);
