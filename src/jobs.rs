@@ -24,9 +24,11 @@ impl RecorderGuard{
     }
 }
 #[derive(Debug,Clone,Serialize)]
+pub struct QuickCheck{pub passed:bool,pub recorder:String,pub detail:String,pub at:String}
+#[derive(Debug,Clone,Serialize)]
 pub struct Job{
     pub id:i64,pub recorder:String,pub image:String,pub sha256:String,pub disc_number:i64,
-    pub label:String,pub state:String,pub detail:String,pub started:String,pub finished:Option<String>,pub reconciliation:Option<String>,pub reconciled_at:Option<String>,pub verification_status:Option<String>,
+    pub label:String,pub state:String,pub detail:String,pub started:String,pub finished:Option<String>,pub reconciliation:Option<String>,pub reconciled_at:Option<String>,pub verification_status:Option<String>,pub quick_check:Option<QuickCheck>,
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,serde::Deserialize)]
 pub struct Link{pub path:std::path::PathBuf,pub identity:String}
@@ -146,6 +148,7 @@ impl Journal{
         CREATE TABLE reconciliations(attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id), note TEXT NOT NULL, at TEXT NOT NULL);
         CREATE TRIGGER block_unresolved BEFORE INSERT ON attempts WHEN EXISTS(SELECT 1 FROM attempts a WHERE a.recorder=NEW.recorder COLLATE NOCASE AND a.state IN ('in_progress','outcome_unknown') AND NOT EXISTS(SELECT 1 FROM reconciliations r WHERE r.attempt_id=a.id)) BEGIN SELECT RAISE(ABORT,'Unresolved recorder attempt'); END;
         CREATE TABLE IF NOT EXISTS manifests(attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id), json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS readbacks(id INTEGER PRIMARY KEY, attempt_id INTEGER NOT NULL REFERENCES attempts(id), recorder TEXT NOT NULL, passed INTEGER NOT NULL CHECK(passed IN (0,1)), detail TEXT NOT NULL, at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS structure_checks(id INTEGER PRIMARY KEY,attempt_id INTEGER NOT NULL REFERENCES attempts(id),recorder TEXT NOT NULL,passed INTEGER NOT NULL CHECK(passed IN (0,1)),detail TEXT NOT NULL,at TEXT NOT NULL);
         COMMIT;")?;
         Ok(Self{db})
     }
@@ -158,6 +161,8 @@ impl Journal{
         db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
         if version==1{db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS reconciliations(attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id), note TEXT NOT NULL, at TEXT NOT NULL); DROP INDEX IF EXISTS one_active_recorder; CREATE INDEX IF NOT EXISTS recorder_history ON attempts(recorder); CREATE TRIGGER IF NOT EXISTS block_unresolved BEFORE INSERT ON attempts WHEN EXISTS(SELECT 1 FROM attempts a WHERE a.recorder=NEW.recorder COLLATE NOCASE AND a.state IN ('in_progress','outcome_unknown') AND NOT EXISTS(SELECT 1 FROM reconciliations r WHERE r.attempt_id=a.id)) BEGIN SELECT RAISE(ABORT,'Unresolved recorder attempt'); END; PRAGMA user_version=2; COMMIT;")?;}
         if version<3{db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS manifests(attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id), json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS readbacks(id INTEGER PRIMARY KEY, attempt_id INTEGER NOT NULL REFERENCES attempts(id), recorder TEXT NOT NULL, passed INTEGER NOT NULL CHECK(passed IN (0,1)), detail TEXT NOT NULL, at TEXT NOT NULL); PRAGMA user_version=3; COMMIT;")?;}
+        // Additive schema extension: older version-3 readers remain usable.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS structure_checks(id INTEGER PRIMARY KEY,attempt_id INTEGER NOT NULL REFERENCES attempts(id),recorder TEXT NOT NULL,passed INTEGER NOT NULL CHECK(passed IN (0,1)),detail TEXT NOT NULL,at TEXT NOT NULL);")?;
         Ok(Self{db})
     }
     pub fn begin(&self,recorder:&str,image:&Path,sha256:&str,number:usize,label:&str)->Result<i64>{
@@ -177,6 +182,11 @@ impl Journal{
     }
     pub(crate) fn record_readback(&self,id:i64,recorder:&str,passed:bool,detail:&str)->Result<()>{
         if self.db.execute("INSERT INTO readbacks(attempt_id,recorder,passed,detail,at) SELECT a.id,?2,?3,?4,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM attempts a JOIN manifests m ON m.attempt_id=a.id WHERE a.id=?1 AND a.state='written_unverified'",params![id,recorder,passed,detail])?!=1{bail!("Attempt is not eligible for verification");}
+        Ok(())
+    }
+    pub(crate) fn record_structure_check(&self,id:i64,recorder:&str,passed:bool,detail:&str)->Result<()>{
+        if recorder.trim().is_empty(){bail!("Recorder required");}
+        if self.db.execute("INSERT INTO structure_checks(attempt_id,recorder,passed,detail,at) SELECT a.id,?2,?3,?4,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM attempts a JOIN manifests m ON m.attempt_id=a.id WHERE a.id=?1 AND a.state='written_unverified'",params![id,recorder,passed,detail])?!=1{bail!("Attempt is not eligible for structure check");}
         Ok(())
     }
     pub fn finish(&self,id:i64,written:bool,detail:&str)->Result<()>{
@@ -204,14 +214,40 @@ impl Journal{
         Ok((manifest,hash,recorder,at))
     }
     pub fn list(&self)->Result<Vec<Job>>{
-        let mut q=self.db.prepare("SELECT a.id,a.recorder,a.image,a.sha256,a.disc_number,a.label,a.state,a.detail,a.started,a.finished,r.note,r.at,(SELECT CASE passed WHEN 1 THEN 'content_verified' ELSE 'verification_failed' END FROM readbacks WHERE attempt_id=a.id ORDER BY id DESC LIMIT 1) FROM attempts a LEFT JOIN reconciliations r ON r.attempt_id=a.id ORDER BY a.id")?;
-        let rows=q.query_map([],|r|Ok(Job{id:r.get(0)?,recorder:r.get(1)?,image:r.get(2)?,sha256:r.get(3)?,disc_number:r.get(4)?,label:r.get(5)?,state:r.get(6)?,detail:r.get(7)?,started:r.get(8)?,finished:r.get(9)?,reconciliation:r.get(10)?,reconciled_at:r.get(11)?,verification_status:r.get(12)?}))?;
+        let mut q=self.db.prepare("SELECT a.id,a.recorder,a.image,a.sha256,a.disc_number,a.label,a.state,a.detail,a.started,a.finished,r.note,r.at,(SELECT CASE passed WHEN 1 THEN 'content_verified' ELSE 'verification_failed' END FROM readbacks WHERE attempt_id=a.id ORDER BY id DESC LIMIT 1),q.passed,q.recorder,q.detail,q.at FROM attempts a LEFT JOIN reconciliations r ON r.attempt_id=a.id LEFT JOIN structure_checks q ON q.id=(SELECT max(id) FROM structure_checks WHERE attempt_id=a.id) ORDER BY a.id")?;
+        let rows=q.query_map([],|r|Ok(Job{id:r.get(0)?,recorder:r.get(1)?,image:r.get(2)?,sha256:r.get(3)?,disc_number:r.get(4)?,label:r.get(5)?,state:r.get(6)?,detail:r.get(7)?,started:r.get(8)?,finished:r.get(9)?,reconciliation:r.get(10)?,reconciled_at:r.get(11)?,verification_status:r.get(12)?,quick_check:match r.get::<_,Option<bool>>(13)?{Some(passed)=>Some(QuickCheck{passed,recorder:r.get(14)?,detail:r.get(15)?,at:r.get(16)?}),None=>None}}))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn quick_checks_survive_reopen_without_reclassifying_full_readback(){
+        let t=tempfile::tempdir().unwrap();let p=t.path().join("jobs.sqlite.daj");
+        let j=Journal::create(&p).unwrap();
+        let h="a".repeat(64);
+        let m=crate::image::PreparedDisc{number:1,label:"DISC_001".into(),capacity:10000,estimated_used:2048,reserve:0,
+            files:vec![crate::image::PreparedFile{source:"fixture".into(),archive:"file.bin".into(),bytes:1,sha256:h.clone()}]};
+        let id=j.begin_bound("fixture",Path::new("missing.iso"),&h,&m).unwrap();
+        assert!(j.record_structure_check(id,"fixture",true,"too early").is_err());
+        j.finish(id,true,"fixture").unwrap();
+        j.record_readback(id,"fixture",false,"full failure").unwrap();
+        // Simulate an older v3 journal with no quick-check table.
+        j.db.execute_batch("DROP TABLE structure_checks;").unwrap();drop(j);
+        let j=Journal::open(&p).unwrap();
+        assert!(j.list().unwrap()[0].quick_check.is_none());
+        j.record_structure_check(id,"fixture",true,"names and sizes").unwrap();
+        let row=j.list().unwrap().remove(0);
+        assert!(row.quick_check.unwrap().passed);
+        assert_eq!(row.verification_status.as_deref(),Some("verification_failed"));
+        assert!(j.verified_evidence(id).is_err());
+        j.record_structure_check(id,"fixture",false,"missing file").unwrap();drop(j);
+        let j=Journal::open(&p).unwrap();let row=j.list().unwrap().remove(0);
+        assert!(!row.quick_check.unwrap().passed);
+        assert_eq!(row.verification_status.as_deref(),Some("verification_failed"));
+        assert_eq!(j.db.query_row("SELECT count(*) FROM structure_checks",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert!(j.check_overlap(&m).is_err());
+    }
     #[test]fn independent_recorder_locks(){
         let t=tempfile::tempdir().unwrap();let a=RecorderGuard::acquire_in(t.path(),"A").unwrap();
         assert!(RecorderGuard::acquire_in(t.path(),"a").is_err());

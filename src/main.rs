@@ -26,7 +26,7 @@ enum Command {
     Validate { plan:PathBuf },
     Drives,
     JobsVerify { journal:PathBuf, attempt:i64, #[arg(long)] recorder:String },
-    /// Quick names/sizes check, not full content verification or journal update.
+    /// Quick names/sizes check, recorded separately from full content verification.
     JobsCheckStructure { journal:PathBuf, attempt:i64, #[arg(long)] recorder:String, #[arg(long)] confirm:String },
     /// Read-only selected-file comparison; does not change journal verification.
     JobsDiagnose { journal:PathBuf, attempt:i64, #[arg(long)] archive:String, #[arg(long)] recorder:String, #[arg(long)] confirm:String },

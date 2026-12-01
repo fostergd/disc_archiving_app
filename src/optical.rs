@@ -439,7 +439,12 @@ fn readback_assurance(structure_only:bool,output:&str)->Result<&'static str>{
 pub fn check_logged_structure(journal:&crate::jobs::Journal,attempt:i64,recorder:&str)->Result<DiscReadback>{
     let manifest=journal.verification_manifest(attempt)?;
     #[cfg(windows)]
-    {readback(&manifest,recorder,true)}
+    {
+        match readback(&manifest,recorder,true){
+            Ok(receipt)=>{journal.record_structure_check(attempt,recorder,true,&serde_json::to_string(&receipt)?)?;Ok(receipt)}
+            Err(e)=>{journal.record_structure_check(attempt,recorder,false,&format!("{e:#}"))?;Err(e)}
+        }
+    }
     #[cfg(not(windows))]
     {let _=(manifest,recorder);bail!("Physical structure check requires Windows")}
 }

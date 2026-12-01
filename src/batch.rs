@@ -18,6 +18,28 @@ pub fn managed_request(image:&Path,plan:&crate::Plan)->Result<Request>{
         .ok_or_else(||anyhow::anyhow!("Managed image metadata disappeared"))?;
     Ok(Request{recorder:String::new(),image:receipt.output,manifest:path,sha256:receipt.sha256})
 }
+/// Resolve one pending saved-plan disc from its project-owned image
+/// references. Ambiguity requires explicit selection, never a guess.
+pub fn project_disc_request(project:&crate::project::Project,number:usize)->Result<Request>{
+    project.validate()?;
+    let plan=project.plan.as_ref().ok_or_else(||anyhow::anyhow!("Saved project has no plan"))?;
+    let d=plan.discs.iter().find(|d|d.number==number).ok_or_else(||anyhow::anyhow!("Disc not in saved plan"))?;
+    let link=project.recording_history.as_ref().ok_or_else(||anyhow::anyhow!("Saved project has no linked journal"))?;
+    let history=link.snapshot()?;
+    if !crate::jobs::planned_status(d,plan.reserve,&history.records,false).pending(){bail!("Disc has recording history; inspect journal");}
+    let mut matches=Vec::new();
+    for path in &project.prepared_images{
+        if let Ok(Some((receipt,_)))=crate::image::load_managed_image(path){
+            if receipt.number==number&&receipt.label==d.label{
+                if let Ok(request)=managed_request(path,plan){
+                    matches.push(request);
+                }
+            }
+        }
+    }
+    if matches.len()!=1{bail!("Expected one matching prepared project image, found {}; prepare/recover the image or choose it explicitly",matches.len());}
+    Ok(matches.remove(0))
+}
 #[derive(Debug,Serialize)]
 pub struct Outcome{pub recorder:String,pub receipt:Option<BurnReceipt>,pub error:Option<String>}
 pub fn validate(requests:&[Request],confirmation:&str)->Result<()>{

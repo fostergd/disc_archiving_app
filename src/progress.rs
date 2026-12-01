@@ -60,6 +60,17 @@ impl Snapshot{
         Some(Duration::from_secs_f64(seconds))
     }
 }
+/// Local telemetry summary; not evidence of successful verification.
+#[derive(Debug,Clone)]
+pub struct PassSample{pub event:Event,pub elapsed:Duration,started:Instant}
+pub fn record_pass(samples:&mut Vec<PassSample>,event:Event,now:Instant){
+    if let Some(last)=samples.last_mut(){
+        if last.event.stage==event.stage&&last.event.total==event.total&&last.event.unit==event.unit&&event.done>=last.event.done{
+            last.event=event;last.elapsed=now.saturating_duration_since(last.started);return;
+        }
+    }
+    samples.push(PassSample{event,elapsed:Duration::ZERO,started:now});
+}
 // The optional telemetry line parser accepts exactly two nonnegative integers.
 // It does not participate in the helper's exit-status or verification checks.
 pub fn counts(line:&str,prefix:&str)->Option<(u64,u64)>{
@@ -110,6 +121,15 @@ mod tests{
         assert!(s.remaining(now+Duration::from_secs(17)).is_none());
         s.observe(Event{stage:"Files",done:1,total:Some(2),unit:Unit::Files},now+Duration::from_secs(18));
         assert!(s.remaining(now+Duration::from_secs(20)).is_none());
+    }
+    #[test]fn pass_samples_keep_repeated_reads_separate(){
+        let start=Instant::now();let mut samples=Vec::new();
+        let e=Event{stage:"source",done:0,total:Some(1024),unit:Unit::Bytes};
+        record_pass(&mut samples,e,start);
+        record_pass(&mut samples,Event{done:1024,..e},start+Duration::from_secs(2));
+        record_pass(&mut samples,e,start+Duration::from_secs(3));
+        record_pass(&mut samples,Event{done:512,..e},start+Duration::from_secs(4));
+        assert_eq!(samples.len(),2);assert_eq!(samples[0].elapsed,Duration::from_secs(2));assert_eq!(samples[1].event.done,512);
     }
     #[test]fn telemetry_is_bounded_and_scoped(){
         assert_eq!(counts("P 20 100","P "),Some((20,100)));

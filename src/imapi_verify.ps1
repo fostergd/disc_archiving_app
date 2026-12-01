@@ -26,6 +26,10 @@ try {
     $expected = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
     foreach ($f in $manifest.files) { $expected.Add([string]$f.archive, $f) }
     $seen = 0
+    [long]$payloadTotal = 0
+    foreach ($f in $manifest.files) { $payloadTotal += [long]$f.bytes }
+    [long]$payloadChecked = 0
+    if ($payloadTotal -gt 0) { Write-Output ("DAS_VERIFY_BYTES 0 " + $payloadTotal) }
     $count = @($manifest.files).Count
     Write-Output ("DAS_VERIFY_PROGRESS 0 " + $count)
     foreach ($item in Get-ChildItem -LiteralPath $root -Recurse -Force -File) {
@@ -48,6 +52,8 @@ try {
         if ($hash -ne $f.sha256) { throw "Checksum mismatch: $relative" }
         [void]$expected.Remove($relative)
         $seen++
+        $payloadChecked += [long]$f.bytes
+        if ($payloadTotal -gt 0) { Write-Output ("DAS_VERIFY_BYTES " + $payloadChecked + " " + $payloadTotal) }
         Write-Output ("DAS_VERIFY_PROGRESS " + $seen + " " + $count)
     }
     if ($expected.Count -ne 0) { throw "Missing files: $($expected.Count)" }

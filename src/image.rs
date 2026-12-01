@@ -477,6 +477,14 @@ mod native_tests{
             }
         }
         assert_eq!(receipt.verified_files,entries.len());
+        let jp=tmp.path().join("assignment-test.sqlite.daj");
+        let journal=crate::jobs::Journal::create(&jp).unwrap();
+        let project=crate::project::Project{plan:Some(p.clone()),capacities:p.discs.iter().map(|d|d.capacity).collect(),reserve:p.reserve,strategy:p.strategy,recording_history:Some(journal.snapshot(&jp).unwrap().link),prepared_images:vec![output.canonicalize().unwrap()],..Default::default()};
+        let request=crate::batch::project_disc_request(&project,persisted.number).unwrap();
+        assert_eq!(request.sha256,receipt.sha256);assert!(request.recorder.is_empty());
+        let id=journal.begin_bound("fixture",&output,&receipt.sha256,&persisted).unwrap();
+        journal.finish(id,true,"fixture").unwrap();
+        assert!(crate::batch::project_disc_request(&project,persisted.number).is_err());
         let mut manifest=prepare(&p,1).unwrap();
         manifest.files[0].sha256="0".repeat(64);
         let error=verify_udf(&manifest,&output).expect_err("Incorrect manifest checksum must fail");
@@ -553,7 +561,7 @@ fn verify_mounted_files(p:&PreparedDisc,image:&Path)->Result<()>{
     progress::stage("Mounting image for content verification");
     let (status,stderr)=progress::run_helper(crate::storage::helper_env(&mut Command::new("powershell.exe"),work.path())
         .args(["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File"])
-        .arg(&script).env("DAS_VERIFY_IMAGE",&image).env("DAS_VERIFY_MANIFEST",&manifest),"DAS_VERIFY_PROGRESS ","Verifying mounted image files",progress::Unit::Files).context("Starting mounted image verifier")?;
+        .arg(&script).env("DAS_VERIFY_IMAGE",&image).env("DAS_VERIFY_MANIFEST",&manifest),"DAS_VERIFY_BYTES ","Verifying mounted image files",progress::Unit::Bytes).context("Starting mounted image verifier")?;
     if !status.success(){bail!("Mounted image verification failed: {}",String::from_utf8_lossy(&stderr));}
     Ok(())
 }
