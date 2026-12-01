@@ -18,6 +18,8 @@ impl From<Mode> for Strategy {
 #[derive(Subcommand)]
 enum Command {
     Media,
+    /// Temporary synthetic UDF benchmark (no optical recorder or user files).
+    Benchmark { #[arg(long,default_value_t=16)] mib:u64 },
     Scan { #[arg(required=true)] sources: Vec<PathBuf>, #[arg(short,long)] output: PathBuf, #[arg(long)] extension: Vec<String>, #[arg(long)] exclude: Vec<String>, #[arg(long)] hash: bool },
     Plan { inventory: PathBuf, #[arg(short,long)] output: PathBuf, #[arg(long,default_value_t=50_000_000_000)] capacity: u64, #[arg(long,value_delimiter=',')] capacities: Vec<u64>, #[arg(long,default_value_t=50_000_000)] reserve: u64, #[arg(long,value_enum,default_value="hybrid")] mode: Mode },
     Duplicates { inventory: PathBuf },
@@ -69,6 +71,7 @@ fn run()->Result<()> {
 }
 fn run_command(command:Command)->Result<()>{
     match command {
+        Command::Benchmark{mib}=>{println!("{}",serde_json::to_string_pretty(&disc_archive::benchmark::run(mib)?)?);},
         Command::Media=>{for (name,bytes) in MEDIA {println!("{name}: {bytes} bytes");}},
         Command::Scan{sources,output,extension,exclude,hash}=>{
             let i=scan(&sources,&ScanOptions{extensions:extension,exclude,hash})?;

@@ -222,7 +222,7 @@ pub(crate) fn validate_authorization(id:&str,hash:&str,confirmation:&str)->Resul
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
 #[serde(rename_all="snake_case")]
-pub enum BurnStage{VerifyingImage,InspectingRecorder,CheckingMedia,WritingAndFinalizing,WritingProgress{written_sectors:u64,total_sectors:u64},ReleasingRecorder,WrittenUnverified}
+pub enum BurnStage{Activity(crate::progress::Event),VerifyingImage,InspectingRecorder,CheckingMedia,WritingAndFinalizing,WritingProgress{written_sectors:u64,total_sectors:u64},ReleasingRecorder,WrittenUnverified}
 fn parse_stage(line:&str)->Option<BurnStage>{
     match line.trim(){
         "DAS_STAGE CHECKING_MEDIA"=>Some(BurnStage::CheckingMedia),
@@ -239,6 +239,10 @@ impl WriterProtocol {
     fn observe(&mut self,line:&str)->Option<BurnStage>{
         let line=line.trim();
         if line.is_empty(){return None;}
+        if line.starts_with("DAS_HASH_PROGRESS "){
+            if self.next!=0{self.invalid=true;return None;}
+            return crate::progress::counts(line,"DAS_HASH_PROGRESS ").map(|(done,total)|BurnStage::Activity(crate::progress::Event{stage:"Native approved ISO checksum",done,total:Some(total),unit:crate::progress::Unit::Bytes}));
+        }
         if let Some(data)=line.strip_prefix("DAS_PROGRESS "){
             if self.next!=2{self.invalid=true;return None;}
             let mut fields=data.split_ascii_whitespace();
@@ -316,6 +320,8 @@ mod burn_tests{
     #[test]fn writer_protocol_requires_ordered_lifecycle(){
         let valid=["DAS_STAGE CHECKING_MEDIA","DAS_STAGE WRITING","DAS_STAGE RELEASING","WRITE_COMPLETED"];
         let mut p=WriterProtocol::default();
+        assert!(matches!(p.observe("DAS_HASH_PROGRESS 0 2048"),Some(BurnStage::Activity(_))));
+        assert!(matches!(p.observe("DAS_HASH_PROGRESS 2048 2048"),Some(BurnStage::Activity(_))));
         for line in valid {p.observe(line);}
         assert!(p.completed());
         for lines in [

@@ -144,7 +144,9 @@ $guard = $null
 $telemetry = $null
 try {
     $guard = [System.IO.File]::Open($image,[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::Read)
+    [Console]::WriteLine("DAS_HASH_PROGRESS 0 $bytes")
     Assert-ImageChecksum $guard $bytes $env:DAS_BURN_HASH
+    [Console]::WriteLine("DAS_HASH_PROGRESS $bytes $bytes")
     [Console]::WriteLine('DAS_STAGE CHECKING_MEDIA')
     $rec = New-Object -ComObject IMAPI2.MsftDiscRecorder2
     $rec.InitializeDiscRecorder($env:DAS_BURN_ID)

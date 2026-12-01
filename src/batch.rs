@@ -40,6 +40,38 @@ pub fn project_disc_request(project:&crate::project::Project,number:usize)->Resu
     if matches.len()!=1{bail!("Expected one matching prepared project image, found {}; prepare/recover the image or choose it explicitly",matches.len());}
     Ok(matches.remove(0))
 }
+#[derive(Debug,Clone)]
+pub struct ReadyDisc{pub number:usize,pub label:String,pub files:usize,pub status:String,pub request:Option<Request>}
+#[derive(Debug)]
+pub struct Readiness{pub discs:Vec<ReadyDisc>,pub unavailable_images:usize}
+/// Inspect saved references once per refresh, never once per rendered frame.
+/// "Ready" means metadata matches, not a freshly verified image or blank medium.
+pub fn project_readiness(project:&crate::project::Project)->Result<Readiness>{
+    project.validate()?;
+    let plan=project.plan.as_ref().ok_or_else(||anyhow::anyhow!("Saved project has no plan"))?;
+    let history=project.recording_history.as_ref().ok_or_else(||anyhow::anyhow!("Saved project has no linked journal"))?.snapshot()?;
+    let mut by_disc:std::collections::HashMap<usize,Vec<Request>>=Default::default();
+    let mut unavailable_images=0;
+    for path in &project.prepared_images{
+        let found=(||->Result<(usize,Request)>{
+            let (receipt,_)=crate::image::load_managed_image(path)?.ok_or_else(||anyhow::anyhow!("Missing managed metadata"))?;
+            Ok((receipt.number,managed_request(path,plan)?))
+        })();
+        match found{Ok((n,r))=>by_disc.entry(n).or_default().push(r),Err(_)=>unavailable_images+=1}
+    }
+    let mut discs=Vec::new();
+    for d in &plan.discs{
+        let history_state=crate::jobs::planned_status(d,plan.reserve,&history.records,false);
+        let mut matches=by_disc.remove(&d.number).unwrap_or_default();
+        let (status,request)=if !history_state.pending(){(history_state.label().to_owned(),None)}
+            else if d.files.is_empty(){("Empty disc - inspect plan".into(),None)}
+            else if matches.len()==1{("Ready - saved metadata matches".into(),matches.pop())}
+            else if matches.len()>1{("Attention - multiple matching images".into(),None)}
+            else{("Pending - prepare or recover image".into(),None)};
+        discs.push(ReadyDisc{number:d.number,label:d.label.clone(),files:d.files.len(),status,request});
+    }
+    Ok(Readiness{discs,unavailable_images})
+}
 #[derive(Debug,Serialize)]
 pub struct Outcome{pub recorder:String,pub receipt:Option<BurnReceipt>,pub error:Option<String>}
 pub fn validate(requests:&[Request],confirmation:&str)->Result<()>{
@@ -108,7 +140,18 @@ fn execute_inner(requests:Vec<Request>,journal:&Path,link:Option<&crate::jobs::L
     Ok(run_workers(requests,|r|crate::storage::scoped(settings.clone(),||{
         let (image,manifest)=&prepared[&r.recorder];
         let j=open()?;
-        crate::optical::burn_logged_with_progress(&j,manifest,image,&r.recorder,&r.sha256,confirmation,&mut |stage|progress(&r.recorder,stage))
+        std::thread::scope(|scope|{
+            let (tx,rx)=std::sync::mpsc::channel();
+            let id=&r.recorder;let forward=&progress;
+            let relay=scope.spawn(move||{for stage in rx{forward(id,stage);}});
+            let event_tx=tx.clone();
+            let result=crate::progress::scoped(move|event|{let _=event_tx.send(BurnStage::Activity(event));},||{
+                crate::optical::burn_logged_with_progress(&j,manifest,image,&r.recorder,&r.sha256,confirmation,&mut |stage|{let _=tx.send(stage);})
+            });
+            drop(tx);
+            relay.join().map_err(|_|anyhow::anyhow!("Progress relay failed; inspect journal before retrying"))?;
+            result
+        })
     })))
 }
 #[cfg(test)]

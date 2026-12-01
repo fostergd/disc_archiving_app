@@ -2,9 +2,9 @@
 //! successful verification, image publication or physical recording.
 use std::{cell::RefCell,time::{Duration,Instant}};
 
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,serde::Serialize)]
 pub enum Unit{Bytes,Files}
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,serde::Serialize)]
 pub struct Event{
     pub stage:&'static str,
     pub done:u64,
