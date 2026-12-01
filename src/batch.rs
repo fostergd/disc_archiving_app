@@ -6,6 +6,18 @@ use crate::optical::{BurnReceipt,BurnStage};
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request{pub recorder:String,pub image:PathBuf,pub manifest:PathBuf,pub sha256:String}
+/// Populate an assignment from a managed image without reading its payload.
+/// A matching current plan is mandatory; live history and media checks
+/// remain part of preview and execution. Recorder selection remains explicit.
+pub fn managed_request(image:&Path,plan:&crate::Plan)->Result<Request>{
+    let (receipt,path)=crate::image::load_managed_image(image)?
+        .ok_or_else(||anyhow::anyhow!("Image has no managed manifest and receipt"))?;
+    let manifest:crate::image::PreparedDisc=serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&path)?))?;
+    crate::image::check_planned_manifest(plan,&manifest)?;
+    crate::image::assignment_receipt(&manifest,&receipt.output,&receipt.sha256)?
+        .ok_or_else(||anyhow::anyhow!("Managed image metadata disappeared"))?;
+    Ok(Request{recorder:String::new(),image:receipt.output,manifest:path,sha256:receipt.sha256})
+}
 #[derive(Debug,Serialize)]
 pub struct Outcome{pub recorder:String,pub receipt:Option<BurnReceipt>,pub error:Option<String>}
 pub fn validate(requests:&[Request],confirmation:&str)->Result<()>{

@@ -167,6 +167,29 @@ pub fn burn_preview(manifest:&crate::image::PreparedDisc,image:&std::path::Path,
     Ok(BurnPreview{recorder_id:id.to_owned(),image_bytes:verified.image_bytes,image_sha256:verified.sha256,
         media_type:m.type_name().into(),free_bytes:m.free_bytes().unwrap_or(0),verified_files:verified.files})
 }
+/// GUI assignment preview: a matching managed receipt avoids mounting and
+/// hashing the ISO here. The writer still performs full content/hash checks
+/// under its deny-write guard, plus native preflight, before writing.
+pub fn assignment_preview(manifest:&crate::image::PreparedDisc,image:&std::path::Path,id:&str,approved:&str)->Result<BurnPreview>{
+    validate_authorization(id,approved,"WRITE-ONCE")?;
+    match crate::image::assignment_receipt(manifest,image,approved){
+        Ok(Some(receipt))=>{
+            let discovery=discover()?;
+            let m=eligible(&discovery,id,receipt.bytes)?;
+            // Zero means no files were reverified in this preview; the GUI
+            // explicitly labels this as historical metadata only.
+            Ok(BurnPreview{recorder_id:id.to_owned(),image_bytes:receipt.bytes,image_sha256:receipt.sha256,
+                media_type:m.type_name().into(),free_bytes:m.free_bytes().unwrap_or(0),verified_files:0})
+        }
+        // Legacy or unusable metadata takes the original strict preview path.
+        // An approved SHA mismatch still fails, never grants write authority.
+        Ok(None)|Err(_)=>{
+            let p=burn_preview(manifest,image,id)?;
+            if !p.image_sha256.eq_ignore_ascii_case(approved){bail!("Approved SHA-256 mismatch");}
+            Ok(p)
+        }
+    }
+}
 #[cfg(test)]
 mod preview_tests{
     use super::*;

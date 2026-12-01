@@ -155,6 +155,22 @@ pub fn load_managed_image(image:&Path)->Result<Option<(ImageReceipt,PathBuf)>>{
     Ok(Some((record.image_receipt,path)))
 }
 
+/// A matching sidecar can provide a cheap assignment preview, but it is
+/// historical metadata, not proof of current image content. A mismatched
+/// or missing sidecar cannot qualify for the metadata-only preview.
+pub(crate) fn assignment_receipt(manifest:&PreparedDisc,image:&Path,approved:&str)->Result<Option<ImageReceipt>>{
+    validate_manifest(manifest)?;
+    let Some((receipt,path))=load_managed_image(image)? else{return Ok(None);};
+    let saved:ManagedImageRecord=serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?;
+    saved.validate()?;
+    if serde_json::to_value(&saved.manifest)?!=serde_json::to_value(manifest)?
+        ||!receipt.sha256.eq_ignore_ascii_case(approved)
+        ||serde_json::to_value(&saved.image_receipt)?!=serde_json::to_value(&receipt)?{
+        bail!("Managed image metadata differs from the selected manifest or approved checksum");
+    }
+    Ok(Some(receipt))
+}
+
 // Reject Windows device names, alternate data streams and ambiguous trailing characters
 // before creating staging files or publishing an image.
 fn checked_output_path(parent:&Path,output:&Path)->Result<PathBuf>{
@@ -460,6 +476,14 @@ fn publication_preserves_existing_destination_and_staged_bytes(){
     };
     std::fs::write(&path,serde_json::to_vec(&record).unwrap()).unwrap();
     assert_eq!(load_managed_image(&image).unwrap().unwrap().0.sha256,"b".repeat(64));
+    assert!(assignment_receipt(&record.manifest,&image,&"b".repeat(64)).unwrap().is_some());
+    assert!(assignment_receipt(&record.manifest,&image,&"c".repeat(64)).is_err());
+    let mut wrong=record.manifest.clone();wrong.files[0].sha256="c".repeat(64);
+    assert!(assignment_receipt(&wrong,&image,&"b".repeat(64)).is_err());
+    // Same-sized payload modification is intentionally NOT detected by a
+    // metadata-only preview; the existing mandatory burn verification does it.
+    std::fs::write(&image,vec![1u8;2048]).unwrap();
+    assert!(assignment_receipt(&record.manifest,&image,&"b".repeat(64)).unwrap().is_some());
     std::fs::write(&image,vec![0u8;4096]).unwrap();
     assert!(load_managed_image(&image).is_err());
     std::fs::write(&image,vec![0u8;2048]).unwrap();

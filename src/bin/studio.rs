@@ -400,7 +400,7 @@ impl Studio{
         }
         studio_card(ui,|ui|{
             ui.colored_label(ui.visuals().warn_fg_color,"WINDOWS PREVIEW");
-            ui.label("Physical optical writing has not yet passed hardware acceptance. Use disposable fixtures and expendable media.");
+            ui.label("Single-recorder writing completed in owner testing; full physical readback acceptance remains pending. Use intended archive media only.");
         });
     }
     fn recorded_search(&mut self,ctx:&egui::Context,offset:usize){
@@ -554,7 +554,23 @@ impl Studio{
         self.archive_history_ui(ui);
         if self.history_link.is_some()&&(self.project_path.is_none()||self.dirty){ui.colored_label(ui.visuals().warn_fg_color,"Save a new project revision with its journal link before authorizing physical recording.");if ui.button("Save project").clicked(){self.save_current_project(ctx);return;}}
         ui.heading("2. Assign images to recorders");
-        ui.label("Concurrent recording: assign one distinct verified ISO to each recorder (1 to 16 recorders). Each assignment needs an exact recorder, preparation manifest and approved image checksum.");
+        ui.label("Assign a prepared image to a recorder. Managed images supply the manifest and SHA-256 automatically; select the intended recorder before validation.");
+        if let (Some(receipt),Some(plan))=(&self.image_receipt,&self.plan){
+            if ui.add_enabled(self.burn_requests.len()<16&&self.history_error.is_none(),egui::Button::new(format!("Add last prepared image: {}",receipt.label))).clicked(){
+                match batch::managed_request(&receipt.output,plan){
+                    Ok(request)=>{
+                        if self.burn_requests.iter().any(|r|r.image==request.image){
+                            self.status="Image already assigned; review the existing assignment.".into();
+                        }else{
+                            self.burn_requests.push(request);
+                            self.invalidate_burn_preview();
+                            self.status="Prepared image assigned; choose its recorder.".into();
+                        }
+                    }
+                    Err(e)=>{self.status=format!("{e:#}");self.status_error=true;}
+                }
+            }
+        }
         ui.strong(format!("{} recorder assignments",self.burn_requests.len()));
         ui.weak("Independent workers run concurrently after explicit batch authorization. Physical multi-drive acceptance is still pending.");
         if self.drives.is_none(){ui.label("Refresh recorders to see currently detected devices.");}
@@ -614,7 +630,7 @@ impl Studio{
         if let Some(error)=metadata_error{self.status=error;self.status_error=true;}
         ui.add_space(8.);
         ui.heading("3. Validate all assignments");
-        ui.label("Read-only image and media checks. The writer repeats safety checks before any physical write.");
+        ui.label("Managed image preview checks saved metadata and recorder capacity without rereading the ISO. Legacy images use full preview verification. Full writer checks still run before any physical write.");
         if ui.add_enabled(!self.burn_requests.is_empty()&&self.history_link.is_some()&&self.history_error.is_none(),egui::Button::new("Validate all assignments")).clicked(){
             self.burn_previews.clear();self.burn_confirm=false;
             let requests=self.burn_requests.clone();let link=self.history_link.clone().unwrap();let plan=self.plan.clone();
@@ -634,7 +650,7 @@ impl Studio{
                     for prior in &manifests{
                         if disc_archive::jobs::overlap(prior,&manifest).is_some()||prior.number==manifest.number||prior.label.eq_ignore_ascii_case(&manifest.label){anyhow::bail!("Duplicate disc or file across assignments");}
                     }
-                    let p=optical::burn_preview(&manifest,&image,&r.recorder)?;
+                    let p=optical::assignment_preview(&manifest,&image,&r.recorder,&r.sha256)?;
                     if !p.image_sha256.eq_ignore_ascii_case(&r.sha256){anyhow::bail!("Approved SHA-256 mismatch");}
                     previews.push(p);manifests.push(manifest);
                 }
@@ -646,7 +662,11 @@ impl Studio{
             ui.group(|ui|{
                 ui.strong("Read-only preview passed");
                 ui.label(&p.recorder_id);
-                ui.label(format!("{} | {} verified files",p.media_type,p.verified_files));
+                if p.verified_files==0{
+                    ui.label(format!("{} | saved image metadata matched; full image verification pending",p.media_type));
+                }else{
+                    ui.label(format!("{} | {} files verified in preview",p.media_type,p.verified_files));
+                }
                 ui.add(egui::ProgressBar::new(utilization(p.image_bytes as u128,p.free_bytes as u128)).text(format!("{} image / {} available",gb(p.image_bytes),gb(p.free_bytes))));
                 ui.label(format!("SHA-256: {}",p.image_sha256));
             });
