@@ -1,5 +1,5 @@
 use super::*;
-use std::io::{BufReader,BufWriter,Write};
+use std::io::{BufReader,Write};
 
 pub const PROJECT_VERSION:u32=1;
 #[derive(Debug,Clone,Serialize,Deserialize)]
@@ -51,20 +51,84 @@ impl Project {
 pub fn normalized_save_path(path:&Path)->Result<PathBuf>{
     crate::file_kind::Kind::Project.normalize(path)
 }
-// Write to a temporary sibling, flush it, and publish without overwriting.
-// A failed save never replaces an earlier project.
+// Explicit Save As remains non-overwriting, including CLI callers.
 pub fn save(path:&Path,p:&Project)->Result<()>{
-    p.validate()?;
-    let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    save_new_revision(path,p).map(|_|())
+}
+fn revision_token(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
+fn parent_dir(path:&Path)->&Path{
+    path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+fn flushed_temp(parent:&Path,bytes:&[u8])->Result<tempfile::NamedTempFile>{
     let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
-    {
-        let mut writer=BufWriter::new(tmp.as_file_mut());
-        serde_json::to_writer_pretty(&mut writer,p)?;
-        writer.flush()?;
-    }
+    tmp.as_file_mut().write_all(bytes)?;
+    tmp.as_file_mut().flush()?;
     tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+pub fn save_new_revision(path:&Path,p:&Project)->Result<String>{
+    p.validate()?;
+    let bytes=serde_json::to_vec_pretty(p)?;
+    let tmp=flushed_temp(parent_dir(path),&bytes)?;
     tmp.persist_noclobber(path).map_err(|e|e.error)?;
-    Ok(())
+    Ok(revision_token(&bytes))
+}
+fn read_revision(path:&Path)->Result<Vec<u8>>{
+    let meta=std::fs::symlink_metadata(path)?;
+    if redirected(&meta)||!meta.is_file(){bail!("Project must be a regular non-redirected file");}
+    Ok(std::fs::read(path)?)
+}
+pub fn load_revision(path:&Path)->Result<(Project,String)>{
+    let bytes=read_revision(path)?;
+    let p:Project=serde_json::from_slice(&bytes)?;
+    p.validate()?;
+    Ok((p,revision_token(&bytes)))
+}
+// Cooperating Studio sessions cannot race a replacement. A stale lock after
+// a crash fails closed; it must be inspected before manual removal.
+struct RevisionLock{path:PathBuf,handle:Option<File>}
+impl RevisionLock{
+    fn acquire(path:&Path)->Result<Self>{
+        let mut name=path.file_name().context("Invalid project filename")?.to_os_string();
+        name.push(".autosave.lock");
+        let path=path.with_file_name(name);
+        let handle=File::options().write(true).create_new(true).open(&path)
+            .context("Project save lock exists or cannot be acquired; inspect the existing lock")?;
+        Ok(Self{path,handle:Some(handle)})
+    }
+}
+impl Drop for RevisionLock{
+    fn drop(&mut self){
+        drop(self.handle.take());
+        let _=std::fs::remove_file(&self.path);
+    }
+}
+/// Save changes to the open project. Preserve an exact-byte backup before
+/// atomic replacement. Never overwrite an externally changed revision or
+/// discard its existing recording-history identity. The lock coordinates
+/// Studio writers, not arbitrary external programs.
+pub fn save_revision(path:&Path,expected:&str,p:&Project)->Result<String>{
+    p.validate()?;
+    let _lock=RevisionLock::acquire(path)?;
+    let prior=read_revision(path)?;
+    if revision_token(&prior)!=expected{bail!("Project changed outside this session; reopen or Save As instead");}
+    let old:Project=serde_json::from_slice(&prior)?;
+    old.validate()?;
+    if old.recording_history.is_some()&&old.recording_history!=p.recording_history{
+        bail!("Cannot replace or remove existing project recording history");
+    }
+    let bytes=serde_json::to_vec_pretty(p)?;
+    if prior==bytes{return Ok(revision_token(&bytes));}
+    let parent=parent_dir(path);
+    let tmp=flushed_temp(parent,&bytes)?;
+    let mut backup=tempfile::Builder::new().prefix("das-project-backup-").suffix(".json.das").tempfile_in(parent)?;
+    backup.as_file_mut().write_all(&prior)?;
+    backup.as_file_mut().flush()?;
+    backup.as_file().sync_all()?;
+    let (_backup_handle,backup_path)=backup.keep().map_err(|e|e.error)?;
+    if read_revision(path)?!=prior{bail!("Project changed during save; backup retained at {}",backup_path.display());}
+    tmp.persist(path).map_err(|e|e.error).with_context(||format!("Project replacement failed; backup retained at {}",backup_path.display()))?;
+    Ok(revision_token(&bytes))
 }
 pub fn load(path:&Path)->Result<Project>{
     let p:Project=serde_json::from_reader(BufReader::new(File::open(path)?))?;
@@ -85,6 +149,43 @@ mod tests{
         let p=sample();save(&path,&p).unwrap();let before=std::fs::read(&path).unwrap();
         let q=load(&path).unwrap();assert_eq!(serde_json::to_value(&p).unwrap(),serde_json::to_value(&q).unwrap());
         assert!(save(&path,&Project::default()).is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
+    }
+    #[test]fn guarded_revision_backup_and_external_edit(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("legacy.das.json");
+        let mut p=sample();
+        let token=save_new_revision(&path,&p).unwrap();
+        let original=std::fs::read(&path).unwrap();
+        p.name="Updated archive".into();
+        let updated=save_revision(&path,&token,&p).unwrap();
+        assert_ne!(token,updated);
+        assert_eq!(load_revision(&path).unwrap().1,updated);
+        assert_eq!(load(&path).unwrap().name,p.name);
+        let backups:Vec<_>=std::fs::read_dir(dir.path()).unwrap().map(|e|e.unwrap().path())
+            .filter(|p|p.file_name().unwrap().to_string_lossy().starts_with("das-project-backup-")).collect();
+        assert_eq!(backups.len(),1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(),original);
+        assert_eq!(save_revision(&path,&updated,&p).unwrap(),updated);
+        assert!(save_revision(&path,&token,&sample()).is_err());
+        let lock=RevisionLock::acquire(&path).unwrap();
+        assert!(save_revision(&path,&updated,&sample()).is_err());
+        drop(lock);
+        let mut changed=std::fs::read(&path).unwrap();changed.push(b'\n');
+        std::fs::write(&path,&changed).unwrap();
+        assert!(save_revision(&path,&updated,&sample()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),changed);
+    }
+    #[test]fn revision_preserves_linked_history(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("archive.json.das");
+        let jpath=dir.path().join("jobs.sqlite.daj");
+        let j=crate::jobs::Journal::create(&jpath).unwrap();
+        let mut p=sample();
+        p.recording_history=Some(j.snapshot(&jpath).unwrap().link);
+        let token=save_new_revision(&path,&p).unwrap();
+        p.recording_history=None;
+        assert!(save_revision(&path,&token,&p).is_err());
+        assert!(load(&path).unwrap().recording_history.is_some());
     }
     #[test]fn preferred_filename_and_legacy_readability(){
         let dir=tempfile::tempdir().unwrap();
