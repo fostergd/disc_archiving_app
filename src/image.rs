@@ -433,6 +433,14 @@ mod native_tests{
         let persisted:PreparedDisc=serde_json::from_slice(&original_metadata).unwrap();
         check_planned_manifest(&p,&persisted).unwrap();
         assert_eq!(verify_udf(&persisted,&output).unwrap().sha256,receipt.sha256);
+        for f in &persisted.files{
+            let observed=crate::diagnostic::image_observation(&output,&persisted.label,f);
+            assert_eq!(observed.status,"matches_manifest","{observed:?}");
+        }
+        let mut wrong=persisted.files[0].clone();wrong.sha256="0".repeat(64);
+        assert_eq!(crate::diagnostic::image_observation(&output,&persisted.label,&wrong).status,"checksum_mismatch");
+        wrong.archive="missing.bin".into();
+        assert_eq!(crate::diagnostic::image_observation(&output,&persisted.label,&wrong).status,"missing");
         let locked_events=std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sink=locked_events.clone();
         let (locked,guard,locked_path)=progress::scoped(move|event|sink.borrow_mut().push(event),||verify_udf_for_write(&persisted,&output,&receipt.sha256)).unwrap();

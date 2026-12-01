@@ -26,6 +26,8 @@ enum Command {
     Validate { plan:PathBuf },
     Drives,
     JobsVerify { journal:PathBuf, attempt:i64, #[arg(long)] recorder:String },
+    /// Read-only selected-file comparison; does not change journal verification.
+    JobsDiagnose { journal:PathBuf, attempt:i64, #[arg(long)] archive:String, #[arg(long)] recorder:String, #[arg(long)] confirm:String },
     DiscVerify { manifest:PathBuf, #[arg(long)] recorder:String },
     /// Experimental physical write; requires manual hardware acceptance.
     Burn { manifest:PathBuf, image:PathBuf, #[arg(long)] journal:PathBuf, #[arg(long)] recorder:String, #[arg(long)] sha256:String, #[arg(long)] confirm:String },
@@ -125,6 +127,12 @@ fn run_command(command:Command)->Result<()>{
             let preview=disc_archive::optical::burn_preview(&m,&image,&recorder)?;
             println!("{}",serde_json::to_string_pretty(&preview)?);
         },
+        Command::JobsDiagnose{journal,attempt,archive,recorder,confirm}=>{
+            let j=disc_archive::jobs::Journal::open(&journal)?;
+            let link=j.snapshot(&journal)?.link;
+            let report=disc_archive::diagnostic::diagnose(&link,attempt,&archive,&recorder,&confirm)?;
+            println!("{}",serde_json::to_string_pretty(&report)?);
+        }
         Command::JobsVerify{journal,attempt,recorder}=>{
             let j=disc_archive::jobs::Journal::open(&journal)?;
             println!("{}",serde_json::to_string_pretty(&disc_archive::optical::verify_logged_disc(&j,attempt,&recorder)?)?);
