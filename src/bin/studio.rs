@@ -4,7 +4,15 @@ use disc_archive::editing;
 use disc_archive::file_kind::Kind;
 use eframe::egui;
 use std::{path::PathBuf,sync::mpsc::{self,Receiver},fs::File,io::{BufReader,BufWriter,Write}};
-enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf,String), SaveFailed(String), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<disc_archive::jobs::Snapshot>,String>,String), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(disc_archive::jobs::Snapshot,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,disc_archive::jobs::Snapshot), Error(String) }
+struct HistoryUpdate{
+    snapshot:disc_archive::jobs::Snapshot,
+    catalog:Result<disc_archive::catalog::RecordedSummary,String>,
+}
+fn history_update(snapshot:disc_archive::jobs::Snapshot)->HistoryUpdate{
+    let catalog=disc_archive::catalog::refresh_recorded(&snapshot.link).map_err(|e|format!("{e:#}"));
+    HistoryUpdate{snapshot,catalog}
+}
+enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf,String), SaveFailed(String), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<HistoryUpdate>,String>,String), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(HistoryUpdate,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,HistoryUpdate), RecordedResults(Vec<disc_archive::catalog::RecordedFile>,String,usize), Error(String) }
 struct Studio {
     burn_requests:Vec<disc_archive::batch::Request>, burn_previews:Vec<disc_archive::optical::BurnPreview>, burn_confirm:bool, burn_progress:Option<Receiver<(String,disc_archive::optical::BurnStage)>>, burn_stages:std::collections::BTreeMap<String,disc_archive::optical::BurnStage>, burn_outcomes:Vec<disc_archive::batch::Outcome>,
     drives:Option<disc_archive::optical::Discovery>,
@@ -21,12 +29,13 @@ struct Studio {
     inventory_stale:bool, inventory_search:String, duplicate_groups:Vec<Vec<String>>, dirty:bool, close_prompt:bool, exit_authorized:bool,
     project_name:String, project_path:Option<PathBuf>, project_revision:Option<String>, autosave_due:Option<std::time::Instant>, autosave_blocked:bool, status_error:bool,
     image_disc:usize, image_receipt:Option<disc_archive::image::ImageReceipt>, verify_receipt:Option<disc_archive::image::VerificationReceipt>, image_path:Option<PathBuf>, manifest_path:Option<PathBuf>,
+    recorded_catalog:Option<Result<disc_archive::catalog::RecordedSummary,String>>, recorded_term:String, recorded_rows:Vec<disc_archive::catalog::RecordedFile>, recorded_query:Option<String>, recorded_offset:usize, recorded_next:bool,
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
     fn default()->Self{Self{burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,sources:vec![],source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
-        worker:None,activity:None,activity_started:None,burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
+        worker:None,activity:None,activity_started:None,burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
 fn caps(text:&str)->anyhow::Result<Vec<u64>> {let v=text.split(',').map(|s|s.trim().parse::<u64>()).collect::<Result<Vec<_>,_>>()?;Ok(v)}
 fn save_new<T:serde::Serialize>(path:PathBuf,value:&T)->anyhow::Result<()>{
@@ -36,11 +45,13 @@ fn save_new<T:serde::Serialize>(path:PathBuf,value:&T)->anyhow::Result<()>{
 fn gb(n:u64)->String{format!("{:.2} GB",n as f64/1e9)}
 fn open_project_work(path:PathBuf)->anyhow::Result<Work>{
     let (project,revision)=disc_archive::project::load_revision(&path)?;
-    let history=project.recording_history.as_ref().map(|link|link.snapshot()).transpose().map_err(|e|format!("{e:#}"));
+    let history=project.recording_history.as_ref().map(|link|link.snapshot().map(history_update)).transpose().map_err(|e|format!("{e:#}"));
     Ok(Work::Project(path,project,history,revision))
 }
 impl Studio{
-    fn apply_history(&mut self,snapshot:disc_archive::jobs::Snapshot){
+    fn apply_history(&mut self,update:HistoryUpdate){
+        let HistoryUpdate{snapshot,catalog}=update;
+        self.recorded_catalog=Some(catalog);self.recorded_rows.clear();self.recorded_query=None;self.recorded_offset=0;self.recorded_next=false;
         if self.history_link.as_ref()!=Some(&snapshot.link){self.dirty=true;}
         self.journal_path=Some(snapshot.link.path.clone());
         self.jobs=snapshot.jobs();self.history_records=snapshot.records;
@@ -160,6 +171,21 @@ impl Studio{
     fn clear_catalog_results(&mut self){
         self.catalog_query=None;self.catalog_rows.clear();self.catalog_has_next=false;self.catalog_offset=0;
     }
+    fn create_managed_project_dialog(&mut self,ctx:&egui::Context){
+        if self.project_path.is_some()||self.history_link.is_some()||self.plan.is_some()||self.inventory.is_some()||!self.sources.is_empty(){return;}
+        match self.snapshot(){
+            Ok(project)=>{
+                if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das"]).set_file_name("archive.json.das").save_file(){
+                    self.spawn_named(ctx,"Creating managed project",move||{
+                        let path=disc_archive::project::normalized_save_path(&path)?;
+                        disc_archive::project::create_managed(&path,&project)?;
+                        open_project_work(path)
+                    });
+                }
+            }
+            Err(e)=>{self.status=format!("{e:#}");self.status_error=true;}
+        }
+    }
     fn save_project_dialog(&mut self,ctx:&egui::Context){
         match self.snapshot(){
             Ok(project)=>{
@@ -247,8 +273,9 @@ impl Studio{
                 Work::Plan(p)=>{self.status=format!("{} discs; {} unassigned files",p.discs.len(),p.oversized.len());self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.plan=Some(p);self.comparison.clear();self.dirty=true;self.tab=1;}
                 Work::Comparison(v)=>{self.comparison=v;self.status="Comparison complete".into();self.tab=2;}
                 Work::Duplicates(v)=>{self.status=format!("{} duplicate groups",v.len());self.duplicate_groups=v;self.tab=4;}
-                Work::Project(path,p,history,revision)=>{self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;self.image_receipt=None;self.verify_receipt=None;self.image_path=None;self.manifest_path=None;self.history_link=p.recording_history.clone();self.journal_path=None;self.jobs.clear();self.history_records.clear();self.history_error=None;self.burn_requests.clear();self.invalidate_burn_preview();match history{Ok(Some(snapshot))=>self.apply_history(snapshot),Ok(None)=>{},Err(e)=>self.history_error=Some(e)}self.project_path=Some(path);self.storage=p.storage;self.storage_report=None;self.planning_recorder=None;self.follow_media=false;self.auto_replan_media=false;self.media_checked=None;self.media_message.clear();self.project_name=p.name;self.sources=p.sources;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.inventory=p.inventory;self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status=if let Some(error)=&self.history_error{self.status_error=true;format!("Project opened; linked recording history unavailable: {error}")}else{"Project opened".into()};}
+                Work::Project(path,p,history,revision)=>{self.recorded_catalog=None;self.recorded_rows.clear();self.recorded_query=None;self.recorded_offset=0;self.recorded_next=false;self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;self.image_receipt=None;self.verify_receipt=None;self.image_path=None;self.manifest_path=None;self.history_link=p.recording_history.clone();self.journal_path=None;self.jobs.clear();self.history_records.clear();self.history_error=None;self.burn_requests.clear();self.invalidate_burn_preview();match history{Ok(Some(snapshot))=>self.apply_history(snapshot),Ok(None)=>{},Err(e)=>self.history_error=Some(e)}self.project_path=Some(path);self.storage=p.storage;self.storage_report=None;self.planning_recorder=None;self.follow_media=false;self.auto_replan_media=false;self.media_checked=None;self.media_message.clear();self.project_name=p.name;self.sources=p.sources;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.inventory=p.inventory;self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status=if let Some(error)=&self.history_error{self.status_error=true;format!("Project opened; linked recording history unavailable: {error}")}else{"Project opened".into()};}
                 Work::Saved(path,revision)=>{self.status=format!("Project saved: {}",path.display());self.project_path=Some(path);self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;self.dirty=false;}
+                Work::RecordedResults(mut rows,term,offset)=>{self.recorded_next=rows.len()>100;rows.truncate(100);self.recorded_rows=rows;self.recorded_query=Some(term);self.recorded_offset=offset;self.status="Recording catalog search complete".into();},
                 Work::SaveFailed(message)=>{self.status=message;self.status_error=true;self.autosave_due=None;self.autosave_blocked=true;},
                 Work::Exported(message)=>self.status=message,
                 Work::CatalogOpened(path,projects)=>{self.catalog_path=Some(path);self.catalog_projects=projects;self.catalog_rows.clear();self.catalog_project=None;self.catalog_offset=0;self.catalog_has_next=false;self.catalog_query=None;self.status="Catalog opened".into();self.tab=6;}
@@ -315,6 +342,8 @@ impl Studio{
             if self.dirty{ui.colored_label(ui.visuals().warn_fg_color,"Unsaved project changes");}
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui|{
+                let new_project=self.project_path.is_none()&&self.history_link.is_none()&&self.sources.is_empty()&&self.plan.is_none()&&self.inventory.is_none();
+                if ui.add_enabled(new_project,egui::Button::new("Create managed project")).clicked(){self.create_managed_project_dialog(ctx);}
                 if ui.add(primary_button(ui,"Start selecting files").min_size(egui::vec2(180.0,40.0))).clicked(){self.tab=0;}
                 let can_open=!self.dirty&&self.plan.is_none()&&self.inventory.is_none();
                 if ui.add_enabled(can_open,egui::Button::new("Open saved project").min_size(egui::vec2(170.0,40.0))).clicked(){
@@ -374,12 +403,54 @@ impl Studio{
             ui.label("Physical optical writing has not yet passed hardware acceptance. Use disposable fixtures and expendable media.");
         });
     }
+    fn recorded_search(&mut self,ctx:&egui::Context,offset:usize){
+        let Some(link)=self.history_link.clone()else{return;};
+        let term=self.recorded_term.clone();
+        self.recorded_rows.clear();self.recorded_query=None;self.recorded_next=false;
+        self.spawn_named(ctx,"Searching recorded archive",move||{
+            let rows=disc_archive::catalog::search_recorded(&link,&term,101,offset)?;
+            Ok(Work::RecordedResults(rows,term,offset))
+        });
+    }
+    fn recorded_catalog_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        ui.heading("Automatic project recording catalog");
+        ui.label("Built from the original linked journal, including written discs with failed or missing readback. Historical evidence, not a current media integrity check.");
+        match &self.recorded_catalog{
+            Some(Ok(summary))=>{
+                ui.label(summary.path.display().to_string());
+                ui.label(format!("{} attempts | {} manifest file records | {} attempts missing manifests",summary.attempts,summary.files,summary.missing_manifests));
+            }
+            Some(Err(e))=>{ui.colored_label(ui.visuals().warn_fg_color,format!("Catalog refresh failed: {e}. Original journal retained."));}
+            None=>{ui.label("Link or restore the original project journal to recover recording history.");}
+        }
+        if self.history_link.is_none()||self.history_error.is_some(){return;}
+        ui.horizontal_wrapped(|ui|{
+            if ui.text_edit_singleline(&mut self.recorded_term).changed(){
+                self.recorded_rows.clear();self.recorded_query=None;self.recorded_offset=0;self.recorded_next=false;
+            }
+            if ui.button("Search recorded files").clicked(){self.recorded_search(ctx,0);}
+            if ui.add_enabled(self.recorded_offset>0,egui::Button::new("Previous records")).clicked(){self.recorded_search(ctx,self.recorded_offset.saturating_sub(100));}
+            if ui.add_enabled(self.recorded_next,egui::Button::new("Next records")).clicked(){self.recorded_search(ctx,self.recorded_offset.saturating_add(100));}
+        });
+        if self.recorded_query.as_deref()!=Some(self.recorded_term.as_str()){return;}
+        if self.recorded_rows.is_empty(){ui.label("No matching recorded manifest files.");}
+        for f in &self.recorded_rows{
+            ui.group(|ui|{
+                ui.strong(&f.archive);
+                ui.label(format!("{} | attempt #{} | {} bytes",f.disc,f.attempt,f.bytes));
+                ui.label(job_display_status(&f.write_state,f.verification.as_deref(),f.reconciled));
+                ui.collapsing("Expected checksum",|ui|{ui.label(&f.sha256);});
+            });
+        }
+    }
     fn catalog_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         use disc_archive::catalog::Catalog;
         ui.label(egui::RichText::new("06 / ARCHIVE CATALOG").small().weak().strong());
         ui.heading("Find files in your archive");
         ui.label("Search saved assignments without connecting the source drives. Planned does not mean burned or verified.");
-        ui.heading("1. Choose a catalog");
+        self.recorded_catalog_ui(ui,ctx);
+        ui.separator();
+        ui.heading("Optional manual catalog / planned snapshots");
         ui.horizontal_wrapped(|ui|{
             if ui.button("Create catalog").clicked(){
                 if let Some(path)=rfd::FileDialog::new().add_filter("Archive catalog",&["dac"]).set_file_name("archive.sqlite.dac").save_file(){
@@ -470,7 +541,7 @@ impl Studio{
         ui.heading("Write your verified images");
         ui.group(|ui|{
             ui.colored_label(ui.visuals().warn_fg_color,"Experimental physical writing - irreversible");
-            ui.label("Hardware acceptance is pending. Use expendable blank write-once media only. Never retry automatically.");
+            ui.label("Use intended archive media only after reviewing the target. Physical verification acceptance is pending. Never retry automatically.");
         });
         ui.group(|ui|{
             ui.heading("1. Select a burn journal");
@@ -596,7 +667,7 @@ impl Studio{
                 let saved=disc_archive::project::load(&saved_path)?;
                 if serde_json::to_value(&saved)?!=serde_json::to_value(&current)?{anyhow::bail!("Saved project differs from current project; save and validate a new revision before recording");}
                 let outcomes=batch::execute_project(requests,&saved,"WRITE-ONCE",|id,stage|{let _=tx.send((id.to_owned(),stage));repaint.request_repaint();})?;
-                Ok(Work::BatchDone(outcomes,link.snapshot()?))
+                Ok(Work::BatchDone(outcomes,history_update(link.snapshot()?)))
             });
         }
         if !self.burn_outcomes.is_empty(){
@@ -623,11 +694,11 @@ impl Studio{
         if ui.add_enabled(self.history_link.is_none(),egui::Button::new("Open journal")).clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("Burn journal",&["daj","sqlite","db"]).pick_file(){open=Some((p,false));}}
         if let Some((path,create))=open{
             self.burn_previews.clear();self.burn_confirm=false;self.journal_path=None;self.jobs.clear();self.job_selection=None;self.job_recorder.clear();self.reconcile_note.clear();self.reconcile_confirm=false;self.verify_confirm=false;
-            self.spawn(ctx,move||{let path=if create{Kind::Journal.normalize(&path)?}else{path};let j=if create{Journal::create(&path)?}else{Journal::open(&path)?};Ok(Work::Jobs(j.snapshot(&path)?,"Journal linked to project; save a new revision".into()))});return;
+            self.spawn(ctx,move||{let path=if create{Kind::Journal.normalize(&path)?}else{path};let j=if create{Journal::create(&path)?}else{Journal::open(&path)?};Ok(Work::Jobs(history_update(j.snapshot(&path)?),"Journal linked to project; save project".into()))});return;
         }
         let Some(link)=self.history_link.clone() else{ui.label("Open or create a local journal to see recorded attempts.");return;};
         ui.label(link.path.display().to_string());
-        if ui.button("Refresh linked job history").clicked(){self.spawn(ctx,move||Ok(Work::Jobs(link.snapshot()?,"Journal refreshed".into())));return;}
+        if ui.button("Refresh linked job history").clicked(){self.spawn(ctx,move||Ok(Work::Jobs(history_update(link.snapshot()?),"Journal refreshed".into())));return;}
         if self.history_error.is_some(){ui.colored_label(ui.visuals().error_fg_color,"Restore the original linked journal and refresh before continuing.");return;}
         ui.heading("Recorded attempts");
         if self.jobs.is_empty(){ui.label("No burn attempts in this journal.");}
@@ -657,7 +728,7 @@ impl Studio{
             ui.checkbox(&mut self.reconcile_confirm,"I confirmed the writer has stopped and suspect media was removed.");
             if ui.add_enabled(self.reconcile_confirm&&!self.reconcile_note.trim().is_empty(),egui::Button::new("Record reconciliation")).clicked(){
                 let note=self.reconcile_note.clone();self.reconcile_confirm=false;
-                self.spawn(ctx,move||{let j=link.open()?;j.reconcile(id,"INSPECTED-REMOVE-MEDIA",&note)?;Ok(Work::Jobs(j.snapshot(&link.path)?,"Reconciliation recorded".into()))});return;
+                self.spawn(ctx,move||{let j=link.open()?;j.reconcile(id,"INSPECTED-REMOVE-MEDIA",&note)?;Ok(Work::Jobs(history_update(j.snapshot(&link.path)?),"Reconciliation recorded".into()))});return;
             }
         }
         if written{
@@ -674,7 +745,7 @@ impl Studio{
             ui.add_enabled_ui(recorder_selected,|ui|{ui.checkbox(&mut self.verify_confirm,"The intended disc is inserted in the selected recorder.");});
             if ui.add_enabled(self.verify_confirm&&recorder_selected,egui::Button::new("Verify recorded disc")).clicked(){
                 let recorder=self.job_recorder.clone();self.verify_confirm=false;
-                self.spawn(ctx,move||{let j=link.open()?;let message=match disc_archive::optical::verify_logged_disc(&j,id,&recorder){Ok(r)=>format!("Verified {} files",r.files),Err(e)=>format!("Verification failed: {e:#}")};Ok(Work::Jobs(j.snapshot(&link.path)?,message))});
+                self.spawn(ctx,move||{let j=link.open()?;let message=match disc_archive::optical::verify_logged_disc(&j,id,&recorder){Ok(r)=>format!("Verified {} files",r.files),Err(e)=>format!("Verification failed: {e:#}")};Ok(Work::Jobs(history_update(j.snapshot(&link.path)?),message))});
             }
         }
     }

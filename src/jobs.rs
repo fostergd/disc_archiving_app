@@ -92,8 +92,10 @@ impl Journal{
     }
     pub fn snapshot(&self,path:&Path)->Result<Snapshot>{
         let link=Link{path:path.canonicalize()?,identity:self.identity()?};link.validate()?;
+        // Hold a consistent SQLite read snapshot for job states and manifests.
+        let tx=rusqlite::Transaction::new_unchecked(&self.db,rusqlite::TransactionBehavior::Deferred)?;
         let mut records=Vec::new();
-        let mut q=self.db.prepare("SELECT json FROM manifests WHERE attempt_id=?1")?;
+        let mut q=tx.prepare("SELECT json FROM manifests WHERE attempt_id=?1")?;
         for job in self.list()?{
             let manifest=match q.query_row([job.id],|r|r.get::<_,String>(0)){
                 Ok(json)=>{let m=serde_json::from_str(&json)?;crate::image::validate_manifest(&m)?;Some(m)}
@@ -102,6 +104,8 @@ impl Journal{
             };
             records.push(ArchiveRecord{job,manifest});
         }
+        drop(q);
+        tx.commit()?;
         Ok(Snapshot{link,records})
     }
     // Check the live journal, not a stale GUI list. Written and unreconciled

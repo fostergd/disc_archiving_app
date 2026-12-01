@@ -183,3 +183,159 @@ fn explicit_verified_link_requires_exact_hashed_snapshot(){
     j.record_readback(a,"B",false,"synthetic mismatch").unwrap();
     assert!(db.link_verified(other,n,&jp,a).is_err());
 }
+
+// A separate, rebuildable per-journal catalog. The journal remains the
+// authoritative record. Never initialize or replace an unrelated catalog.
+const RECORDED_APP_ID:i64=0x44415352;
+#[derive(Debug)]
+pub struct RecordedSummary{
+    pub path:std::path::PathBuf,pub attempts:usize,pub files:usize,pub missing_manifests:usize,
+}
+#[derive(Debug)]
+pub struct RecordedFile{
+    pub attempt:i64,pub disc:String,pub archive:String,pub bytes:i64,pub sha256:String,
+    pub write_state:String,pub verification:Option<String>,pub reconciled:bool,
+}
+fn recorded_path(link:&crate::jobs::Link)->Result<std::path::PathBuf>{
+    link.validate()?;
+    let mut name=link.path.file_name().context("Invalid journal filename")?.to_os_string();
+    name.push(".recorded.sqlite.dac");
+    Ok(link.path.with_file_name(name))
+}
+fn recorded_connection(path:&Path,link:&crate::jobs::Link,writable:bool)->Result<Connection>{
+    let flags=if writable{OpenFlags::SQLITE_OPEN_READ_WRITE}else{OpenFlags::SQLITE_OPEN_READ_ONLY};
+    let conn=Connection::open_with_flags(path,flags)?;
+    let app:i64=conn.pragma_query_value(None,"application_id",|r|r.get(0))?;
+    let version:i64=conn.pragma_query_value(None,"user_version",|r|r.get(0))?;
+    if app!=RECORDED_APP_ID||version!=1{bail!("Not a managed recording catalog; existing file preserved");}
+    let owner:String=conn.query_row("SELECT identity FROM owner WHERE singleton=1",[],|r|r.get(0))?;
+    if owner!=link.identity{bail!("Recording catalog journal identity mismatch; existing file preserved");}
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+    Ok(conn)
+}
+fn create_recorded(path:&Path,link:&crate::jobs::Link)->Result<()>{
+    let parent=path.parent().context("Missing catalog parent")?;
+    let temp=tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut conn=Connection::open_with_flags(temp.path(),OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx=conn.transaction()?;
+        tx.pragma_update(None,"application_id",RECORDED_APP_ID)?;
+        tx.execute_batch("PRAGMA user_version=1;
+            CREATE TABLE owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1),identity TEXT NOT NULL);
+            CREATE TABLE attempts(id INTEGER PRIMARY KEY,disc TEXT NOT NULL,number INTEGER NOT NULL,
+                image_sha256 TEXT NOT NULL,write_state TEXT NOT NULL,verification TEXT,reconciled INTEGER NOT NULL,
+                manifest_available INTEGER NOT NULL,recorder TEXT NOT NULL,finished TEXT);
+            CREATE TABLE files(attempt INTEGER NOT NULL REFERENCES attempts(id),archive TEXT NOT NULL,
+                source TEXT NOT NULL,bytes INTEGER NOT NULL,sha256 TEXT NOT NULL,PRIMARY KEY(attempt,archive));
+            CREATE INDEX recorded_hash ON files(sha256);")?;
+        tx.execute("INSERT INTO owner VALUES(1,?1)",[&link.identity])?;
+        tx.commit()?;
+    }
+    temp.as_file().sync_all()?;
+    // A competing creation is acceptable only if the existing database
+    // subsequently validates against this journal identity.
+    match temp.persist_noclobber(path){
+        Ok(_)=>Ok(()),
+        Err(e) if e.error.kind()==std::io::ErrorKind::AlreadyExists=>Ok(()),
+        Err(e)=>Err(e.error.into()),
+    }
+}
+/// Refresh from live, bound journal evidence, without reading source, image
+/// or physical media. The transaction replaces only this derived projection.
+pub fn refresh_recorded(link:&crate::jobs::Link)->Result<RecordedSummary>{
+    let path=recorded_path(link)?;
+    // Validate the original journal before creating anything.
+    let journal=link.open()?;
+    match std::fs::symlink_metadata(&path){
+        Ok(meta)=>{if !meta.is_file()||crate::redirected(&meta){bail!("Managed catalog must be a regular file");}},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>create_recorded(&path,link)?,
+        Err(e)=>return Err(e.into()),
+    }
+    let mut conn=recorded_connection(&path,link,true)?;
+    // Serialize refreshes before taking a fresh journal snapshot, avoiding
+    // stale in-memory snapshots replacing a newer projection.
+    let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let snapshot=journal.snapshot(&link.path)?;
+    if &snapshot.link!=link{bail!("Journal link changed during refresh");}
+    tx.execute_batch("DELETE FROM files; DELETE FROM attempts;")?;
+    let mut files=0usize;
+    let mut missing=0usize;
+    {
+        let mut attempt=tx.prepare("INSERT INTO attempts VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
+        let mut file=tx.prepare("INSERT INTO files VALUES (?1,?2,?3,?4,?5)")?;
+        for record in &snapshot.records{
+            let job=&record.job;
+            let available=record.manifest.is_some();
+            attempt.execute(params![job.id,job.label,job.disc_number,job.sha256,job.state,
+                job.verification_status,job.reconciliation.is_some(),available,job.recorder,job.finished])?;
+            if let Some(m)=&record.manifest{
+                if i64::try_from(m.number)?!=job.disc_number||m.label!=job.label{bail!("Journal manifest identity mismatch");}
+                for f in &m.files{
+                    file.execute(params![job.id,f.archive,f.source.to_str().context("Non-Unicode source")?,i64::try_from(f.bytes)?,f.sha256])?;
+                    files+=1;
+                }
+            }else{missing+=1;}
+        }
+    }
+    tx.commit()?;
+    Ok(RecordedSummary{path,attempts:snapshot.records.len(),files,missing_manifests:missing})
+}
+/// Search historical journal-derived assignments. Failed, unknown and
+/// reconciled attempts are retained, never promoted to verified.
+pub fn search_recorded(link:&crate::jobs::Link,term:&str,limit:usize,offset:usize)->Result<Vec<RecordedFile>>{
+    if limit==0||limit>10000{bail!("Limit must be between 1 and 10000");}
+    // Refresh before searching; a missing or mismatched journal must not
+    // silently expose a stale projection as current history.
+    let summary=refresh_recorded(link)?;
+    let conn=recorded_connection(&summary.path,link,false)?;
+    let mut q=conn.prepare("SELECT a.id,a.disc,f.archive,f.bytes,f.sha256,a.write_state,a.verification,a.reconciled
+        FROM files f JOIN attempts a ON a.id=f.attempt ORDER BY a.id,f.archive")?;
+    let mut rows=q.query([])?;
+    let needle=term.to_lowercase();
+    let mut result=Vec::new();let mut skipped=0usize;
+    while let Some(r)=rows.next()?{
+        let archive:String=r.get(2)?;let hash:String=r.get(4)?;
+        if !archive.to_lowercase().contains(&needle)&&!hash.to_lowercase().contains(&needle){continue;}
+        if skipped<offset{skipped+=1;continue;}
+        result.push(RecordedFile{attempt:r.get(0)?,disc:r.get(1)?,archive,bytes:r.get(3)?,sha256:hash,
+            write_state:r.get(5)?,verification:r.get(6)?,reconciled:r.get(7)?});
+        if result.len()==limit{break;}
+    }
+    Ok(result)
+}
+#[cfg(test)]
+#[test]fn recorded_catalog_recovers_failed_readback_and_refreshes_idempotently(){
+    let t=tempfile::tempdir().unwrap();let jp=t.path().join("jobs.sqlite.daj");
+    let j=crate::jobs::Journal::create(&jp).unwrap();
+    let h="a".repeat(64);
+    let m=crate::image::PreparedDisc{number:1,label:"DISC_001".into(),capacity:10000,reserve:0,estimated_used:2048,
+        files:vec![crate::image::PreparedFile{source:"unavailable".into(),archive:"file.bin".into(),bytes:1,sha256:h.clone()}]};
+    let a=j.begin_bound("A",Path::new("missing.iso"),&h,&m).unwrap();
+    j.finish(a,true,"synthetic").unwrap();
+    j.record_readback(a,"A",false,"synthetic mismatch").unwrap();
+    let link=j.snapshot(&jp).unwrap().link;
+    let first=refresh_recorded(&link).unwrap();
+    assert_eq!((first.attempts,first.files,first.missing_manifests),(1,1,0));
+    let rows=search_recorded(&link,"FILE",10,0).unwrap();
+    assert_eq!(rows.len(),1);assert_eq!(rows[0].write_state,"written_unverified");
+    assert_eq!(rows[0].verification.as_deref(),Some("verification_failed"));
+    assert!(j.check_overlap(&m).is_err());
+    j.record_readback(a,"A",true,"synthetic pass").unwrap();
+    assert_eq!(search_recorded(&link,"",10,0).unwrap()[0].verification.as_deref(),Some("content_verified"));
+    j.record_readback(a,"A",false,"synthetic later failure").unwrap();
+    assert_eq!(search_recorded(&link,"",10,0).unwrap()[0].verification.as_deref(),Some("verification_failed"));
+    assert_eq!(refresh_recorded(&link).unwrap().files,1);
+    // Legacy attempt without a manifest is counted, not fabricated.
+    j.begin("B",Path::new("missing.iso"),&h,2,"DISC_002").unwrap();
+    assert_eq!(refresh_recorded(&link).unwrap().missing_manifests,1);
+}
+#[cfg(test)]
+#[test]fn recorded_catalog_never_replaces_foreign_file(){
+    let t=tempfile::tempdir().unwrap();let jp=t.path().join("jobs.sqlite.daj");
+    let j=crate::jobs::Journal::create(&jp).unwrap();let link=j.snapshot(&jp).unwrap().link;
+    let path=recorded_path(&link).unwrap();
+    std::fs::write(&path,b"keep this file").unwrap();
+    assert!(refresh_recorded(&link).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(),b"keep this file");
+}

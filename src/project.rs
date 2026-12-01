@@ -73,6 +73,27 @@ pub fn save_new_revision(path:&Path,p:&Project)->Result<String>{
     tmp.persist_noclobber(path).map_err(|e|e.error)?;
     Ok(revision_token(&bytes))
 }
+/// Create a brand-new managed project with its own durable journal.
+/// Never infer that a legacy project lacking a link has no recording history.
+pub fn create_managed(path:&Path,p:&Project)->Result<()>{
+    p.validate()?;
+    if p.recording_history.is_some()||p.inventory.is_some()||p.plan.is_some()||!p.sources.is_empty(){
+        bail!("Create a managed project from an empty workspace; link the original journal for an existing archive");
+    }
+    match std::fs::symlink_metadata(path){
+        Ok(_)=>bail!("Project already exists"),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.into()),
+    }
+    let mut name=path.file_name().context("Invalid project filename")?.to_os_string();
+    name.push(".jobs.sqlite.daj");
+    let journal_path=path.with_file_name(name);
+    let journal=crate::jobs::Journal::create(&journal_path)?;
+    let mut project=p.clone();
+    project.recording_history=Some(journal.snapshot(&journal_path)?.link);
+    save_new_revision(path,&project).with_context(||format!("Project creation failed; journal retained at {}",journal_path.display()))?;
+    Ok(())
+}
 fn read_revision(path:&Path)->Result<Vec<u8>>{
     let meta=std::fs::symlink_metadata(path)?;
     if redirected(&meta)||!meta.is_file(){bail!("Project must be a regular non-redirected file");}
@@ -149,6 +170,20 @@ mod tests{
         let p=sample();save(&path,&p).unwrap();let before=std::fs::read(&path).unwrap();
         let q=load(&path).unwrap();assert_eq!(serde_json::to_value(&p).unwrap(),serde_json::to_value(&q).unwrap());
         assert!(save(&path,&Project::default()).is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
+    }
+    #[test]fn managed_new_project_creates_and_preserves_journal(){
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("archive.json.das");
+        let p=Project::default();
+        create_managed(&path,&p).unwrap();
+        let link=load(&path).unwrap().recording_history.unwrap();
+        assert!(link.snapshot().unwrap().records.is_empty());
+        assert!(create_managed(&path,&p).is_err());
+        assert_eq!(load(&path).unwrap().recording_history,Some(link.clone()));
+        let other=t.path().join("existing.json.das");
+        let occupied=t.path().join("existing.json.das.jobs.sqlite.daj");
+        std::fs::write(&occupied,b"existing evidence").unwrap();
+        assert!(create_managed(&other,&p).is_err());
+        assert!(!other.exists());assert_eq!(std::fs::read(occupied).unwrap(),b"existing evidence");
     }
     #[test]fn guarded_revision_backup_and_external_edit(){
         let dir=tempfile::tempdir().unwrap();
