@@ -20,13 +20,24 @@ pub struct Project {
     pub storage:crate::storage::Settings,
     #[serde(default)]
     pub recording_history:Option<crate::jobs::Link>,
+    // References only. Missing or stale files remain visible; they are
+    // checked against the current plan when selected for recording.
+    #[serde(default)]
+    pub prepared_images:Vec<PathBuf>,
 }
 impl Default for Project {
-    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None}}
+    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
 }
 impl Project {
     pub fn validate(&self)->Result<()>{
         self.storage.validate()?;
+        let mut paths=HashSet::new();
+        for path in &self.prepared_images{
+            if !path.is_absolute()||!path.extension().is_some_and(|e|e.eq_ignore_ascii_case("iso"))
+                ||!paths.insert(path.to_string_lossy().to_lowercase()){
+                bail!("Invalid or repeated prepared image reference");
+            }
+        }
         if let Some(link)=&self.recording_history{link.validate()?;}
         if self.version!=PROJECT_VERSION{bail!("Unsupported project version {}",self.version);}
         if self.name.trim().is_empty(){bail!("Project name cannot be empty");}
@@ -184,6 +195,21 @@ mod tests{
         std::fs::write(&occupied,b"existing evidence").unwrap();
         assert!(create_managed(&other,&p).is_err());
         assert!(!other.exists());assert_eq!(std::fs::read(occupied).unwrap(),b"existing evidence");
+    }
+    #[test]fn prepared_image_references_survive_reopen_and_legacy_load(){
+        let t=tempfile::tempdir().unwrap();
+        let path=t.path().join("project.json.das");
+        let mut p=Project::default();
+        p.prepared_images=vec![t.path().join("DISC_001.iso"),t.path().join("DISC_002.iso")];
+        save(&path,&p).unwrap();
+        assert_eq!(load(&path).unwrap().prepared_images,p.prepared_images);
+        let mut legacy=serde_json::to_value(&p).unwrap();
+        legacy.as_object_mut().unwrap().remove("prepared_images");
+        assert!(serde_json::from_value::<Project>(legacy).unwrap().prepared_images.is_empty());
+        p.prepared_images.push(p.prepared_images[0].clone());
+        assert!(p.validate().is_err());
+        p.prepared_images.pop();p.prepared_images.push(PathBuf::from("relative.iso"));
+        assert!(p.validate().is_err());
     }
     #[test]fn guarded_revision_backup_and_external_edit(){
         let dir=tempfile::tempdir().unwrap();

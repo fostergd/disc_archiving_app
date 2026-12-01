@@ -264,14 +264,12 @@ impl WriterProtocol {
 #[cfg(windows)]
 fn burn(manifest:&crate::image::PreparedDisc,image:&std::path::Path,id:&str,hash:&str,confirmation:&str,progress:&mut dyn FnMut(BurnStage))->Result<BurnReceipt>{
     use anyhow::Context;
-    use std::{os::windows::fs::OpenOptionsExt,process::Command};
+    use std::process::Command;
     validate_authorization(id,hash,confirmation)?;
-    let image=image.canonicalize()?;
-    // Deny modification and deletion until the helper has completed.
-    let guard=std::fs::OpenOptions::new().read(true).share_mode(1).open(&image)?;
     progress(BurnStage::VerifyingImage);
-    let verified=crate::image::verify_udf(manifest,&image)?;
-    if !verified.sha256.eq_ignore_ascii_case(hash){bail!("Image differs from explicitly approved checksum");}
+    // The verifier returns its still-held deny-write/delete handle.
+    // Keep it live until the independent native checksum and write finish.
+    let (verified,guard,image)=crate::image::verify_udf_for_write(manifest,image,hash)?;
     progress(BurnStage::InspectingRecorder);
     let discovery=discover()?;
     let media=eligible(&discovery,id,verified.image_bytes)?;
