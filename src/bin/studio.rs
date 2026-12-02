@@ -18,6 +18,7 @@ fn planned_update(path:&std::path::Path,revision:&str)->PlannedUpdate{
 }
 enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf,String,PlannedUpdate), SaveFailed(String), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<HistoryUpdate>,String>,String,PlannedUpdate), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf,bool), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(HistoryUpdate,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,HistoryUpdate), RecordedResults(Vec<disc_archive::catalog::RecordedFile>,String,usize), PlannedResults(Vec<disc_archive::catalog::PlannedFile>,String,usize), Diagnostic(disc_archive::diagnostic::Report), ProjectAssignment(disc_archive::batch::Request), ReadyDiscs(Result<disc_archive::batch::Readiness,String>), Error(String) }
 struct Studio {
+    copy_right_button_held:bool,
     burn_requests:Vec<disc_archive::batch::Request>, burn_previews:Vec<disc_archive::optical::BurnPreview>, burn_confirm:bool, burn_progress:Option<Receiver<(String,disc_archive::optical::BurnStage)>>, burn_stages:std::collections::BTreeMap<String,disc_archive::optical::BurnStage>, burn_outcomes:Vec<disc_archive::batch::Outcome>,
     drives:Option<disc_archive::optical::Discovery>,
     storage:disc_archive::storage::Settings, planning_recorder:Option<String>, storage_report:Option<String>,
@@ -42,7 +43,7 @@ struct Studio {
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
-    fn default()->Self{Self{burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
+    fn default()->Self{Self{copy_right_button_held:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
         worker:None,activity:None,activity_started:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
@@ -925,6 +926,7 @@ impl Studio{
             if let Some(d)=&self.drives{
                 if d.recorders.is_empty(){ui.colored_label(ui.visuals().warn_fg_color,"No usable recorders detected. Physical checks are unavailable; existing recording history is unchanged.");}
                 for e in &d.errors{ui.colored_label(ui.visuals().error_fg_color,format!("Discovery error: {e}"));}
+                if !d.errors.is_empty()&&ui.button("Copy discovery errors").clicked(){ui.ctx().copy_text(d.errors.join("\n"));}
                 if !d.errors.is_empty(){ui.label("If connected by Remote Desktop, compare discovery in a local console session or review the Windows removable storage remote-access policy. No policy is changed by this app.");}
             }
             let recorder_selected=self.drives.as_ref().is_some_and(|d|d.recorders.iter().any(|r|r.id==self.job_recorder));
@@ -997,6 +999,7 @@ impl Studio{
         let Some(d)=&self.drives else{ui.label("No current discovery result.");return;};
         ui.strong(format!("{} detected recorders",d.recorders.len()));
         for e in &d.errors{ui.colored_label(ui.visuals().error_fg_color,format!("Discovery error: {e}"));}
+        if !d.errors.is_empty()&&ui.button("Copy discovery errors").clicked(){ui.ctx().copy_text(d.errors.join("\n"));}
         if d.recorders.is_empty(){ui.label("No usable recorders reported by IMAPI. This can indicate access or initialization errors rather than absent hardware.");}
         if !d.errors.is_empty(){ui.label("Remote Desktop can restrict direct device access. Compare with local console discovery and review Windows removable storage access policy. The app does not change these settings.");}
         for r in &d.recorders{
@@ -1712,8 +1715,65 @@ impl Studio{
         self.monitor_media(ctx);
     }
 }
+/// Convert a right press into egui's normal copy event *before* input
+/// processing can clear the selection. Swallow its matching release only.
+/// No clipboard writes are synthesized without a known text selection.
+fn copy_selected_on_right_click(input:&mut egui::RawInput,mut selected:bool,held:&mut bool){
+    if !input.focused{*held=false;return;}
+    let mut events=Vec::with_capacity(input.events.len());
+    for event in std::mem::take(&mut input.events){
+        match &event{
+            egui::Event::PointerButton{button:egui::PointerButton::Secondary,pressed:true,..} if selected=>{
+                if !*held{events.push(egui::Event::Copy);}
+                *held=true;
+            }
+            egui::Event::PointerButton{button:egui::PointerButton::Secondary,pressed:false,..} if *held=>{*held=false;}
+            egui::Event::PointerButton{button:egui::PointerButton::Primary,pressed:true,..}=>{
+                selected=false;events.push(event);
+            }
+            _=>events.push(event),
+        }
+    }
+    input.events=events;
+}
 impl eframe::App for Studio{
+    fn raw_input_hook(&mut self,ctx:&egui::Context,input:&mut egui::RawInput){
+        let label_selected=egui::text_selection::LabelSelectionState::load(ctx).has_selection();
+        let focused=ctx.memory(|m|m.focused());
+        let edit_selected=focused.and_then(|id|egui::TextEdit::load_state(ctx,id))
+            .is_some_and(|state|!state.cursor.is_empty());
+        let selecting=ctx.input(|i|i.pointer.primary_down());
+        copy_selected_on_right_click(input,(label_selected||edit_selected)&&!selecting,&mut self.copy_right_button_held);
+    }
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){self.render(ctx);}
+}
+#[cfg(test)]
+mod right_click_copy_tests{
+    use super::*;
+    fn pointer(button:egui::PointerButton,pressed:bool)->egui::Event{
+        egui::Event::PointerButton{pos:egui::pos2(10.,20.),button,pressed,modifiers:egui::Modifiers::NONE}
+    }
+    #[test]
+    fn right_press_copies_without_delivering_selection_clearing_click(){
+        let mut held=false;
+        let mut input=egui::RawInput{focused:true,events:vec![pointer(egui::PointerButton::Secondary,true)],..Default::default()};
+        copy_selected_on_right_click(&mut input,true,&mut held);
+        assert!(held&&matches!(input.events.as_slice(),[egui::Event::Copy]));
+        input.events=vec![pointer(egui::PointerButton::Secondary,false)];
+        copy_selected_on_right_click(&mut input,false,&mut held);
+        assert!(!held&&input.events.is_empty());
+    }
+    #[test]
+    fn no_selection_and_new_primary_click_preserve_normal_input(){
+        let mut held=false;
+        let mut input=egui::RawInput{focused:true,events:vec![pointer(egui::PointerButton::Secondary,true),pointer(egui::PointerButton::Secondary,false)],..Default::default()};
+        copy_selected_on_right_click(&mut input,false,&mut held);
+        assert!(!held&&input.events.len()==2);
+        input.events.insert(0,pointer(egui::PointerButton::Primary,true));
+        copy_selected_on_right_click(&mut input,true,&mut held);
+        assert!(!held&&input.events.len()==3);
+        assert!(!input.events.iter().any(|e|matches!(e,egui::Event::Copy)));
+    }
 }
 fn elapsed_text(value:std::time::Duration)->String{
     let secs=value.as_secs();
