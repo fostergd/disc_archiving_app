@@ -6,14 +6,31 @@ function Test-BlankWriteOnceStatus([int]$mediaStatus) {
     # in the actual writer. APPENDABLE is an informational capability bit.
     return (($mediaStatus -band 2) -ne 0 -and ($mediaStatus -band (-bnot 14)) -eq 0)
 }
-function Assert-ImageChecksum([IO.Stream]$guard,[long]$bytes,[string]$expectedHash) {
+function Assert-ImageChecksum([IO.Stream]$guard,[long]$bytes,[string]$expectedHash,[switch]$ReportProgress) {
     if ($expectedHash -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid expected checksum' }
     if ($guard.Length -ne $bytes) { throw 'Image size changed' }
     $guard.Position = 0
     $sha = [Security.Cryptography.SHA256]::Create()
-    try { $hash = [BitConverter]::ToString($sha.ComputeHash($guard)).Replace('-','') }
+    try {
+        $buffer = New-Object byte[] (4 * 1024 * 1024)
+        [long]$done = 0
+        [long]$reported = 0
+        if ($ReportProgress) { [Console]::WriteLine("DAS_HASH_PROGRESS 0 $bytes") }
+        while (($n = $guard.Read($buffer,0,$buffer.Length)) -gt 0) {
+            [void]$sha.TransformBlock($buffer,0,$n,$buffer,0)
+            $done += $n
+            if ($done -gt $bytes) { throw 'Image grew during checksum' }
+            if ($ReportProgress -and ($done - $reported) -ge (32 * 1024 * 1024) -and $done -lt $bytes) {
+                [Console]::WriteLine("DAS_HASH_PROGRESS $done $bytes")
+                $reported = $done
+            }
+        }
+        [void]$sha.TransformFinalBlock([byte[]]@(),0,0)
+        $hash = [BitConverter]::ToString($sha.Hash).Replace('-','')
+    }
     finally { $sha.Dispose() }
-    if ($hash -ne $expectedHash -or $guard.Position -ne $bytes -or $guard.Length -ne $bytes) { throw 'Image checksum or length changed' }
+    if ($hash -ne $expectedHash -or $done -ne $bytes -or $guard.Position -ne $bytes -or $guard.Length -ne $bytes) { throw 'Image checksum or length changed' }
+    if ($ReportProgress) { [Console]::WriteLine("DAS_HASH_PROGRESS $bytes $bytes") }
 }
 if (-not $TelemetrySelfTest) {
 if ($env:DAS_BURN_CONFIRM -cne 'WRITE-ONCE') { throw 'Explicit WRITE-ONCE confirmation required' }
@@ -144,9 +161,7 @@ $guard = $null
 $telemetry = $null
 try {
     $guard = [System.IO.File]::Open($image,[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::Read)
-    [Console]::WriteLine("DAS_HASH_PROGRESS 0 $bytes")
-    Assert-ImageChecksum $guard $bytes $env:DAS_BURN_HASH
-    [Console]::WriteLine("DAS_HASH_PROGRESS $bytes $bytes")
+    Assert-ImageChecksum $guard $bytes $env:DAS_BURN_HASH -ReportProgress
     [Console]::WriteLine('DAS_STAGE CHECKING_MEDIA')
     $rec = New-Object -ComObject IMAPI2.MsftDiscRecorder2
     $rec.InitializeDiscRecorder($env:DAS_BURN_ID)

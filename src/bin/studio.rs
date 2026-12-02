@@ -323,7 +323,7 @@ impl Studio{
                 Work::Drives(d)=>{self.status=format!("{} recorders detected; {} discovery errors",d.recorders.len(),d.errors.len());self.drives=Some(d);}
                 Work::Jobs(snapshot,message)=>{self.apply_history(snapshot);self.status_error=message.starts_with("Verification failed:")||message.starts_with("Quick structure check failed:");self.status=message;self.reconcile_confirm=false;self.verify_confirm=false;}
                 Work::BatchPreview(v)=>{self.burn_previews=v;self.burn_confirm=false;self.status="Batch preview complete; inspect each target before authorizing".into();}
-                Work::BatchDone(outcomes,snapshot)=>{self.burn_progress=None;self.apply_history(snapshot);self.status=format!("Batch finished: {} written, {} errors; physical verification separate",outcomes.iter().filter(|o|o.receipt.is_some()).count(),outcomes.iter().filter(|o|o.error.is_some()).count());self.burn_outcomes=outcomes;}
+                Work::BatchDone(outcomes,snapshot)=>{self.burn_progress=None;self.burn_requests.clear();self.apply_history(snapshot);self.status=format!("Batch finished: {} written, {} errors; physical verification separate",outcomes.iter().filter(|o|o.receipt.is_some()).count(),outcomes.iter().filter(|o|o.error.is_some()).count());self.burn_outcomes=outcomes;}
                 Work::Error(e)=>{self.status_error=true;self.burn_progress=None;self.burn_confirm=false;self.status=e;self.reconcile_confirm=false;self.verify_confirm=false;},
             }
         }
@@ -703,6 +703,7 @@ impl Studio{
         ui.weak("Independent workers run concurrently after explicit batch authorization. Physical multi-drive acceptance is still pending.");
         if self.drives.is_none(){ui.label("Refresh recorders to see currently detected devices.");}
         let mut changed=false;
+        ui.collapsing("Advanced manual / imported assignments",|ui|{
         if ui.button("Load explicit batch assignments (JSON)").clicked(){
             if let Some(path)=rfd::FileDialog::new().add_filter("Batch assignments",&["dab","json"]).pick_file(){
                 self.burn_requests.clear();changed=true;
@@ -724,6 +725,9 @@ impl Studio{
         if ui.add_enabled(self.burn_requests.len()<16,egui::Button::new("Add recorder assignment (parallel burn)")).clicked(){
             self.burn_requests.push(batch::Request{recorder:String::new(),image:PathBuf::new(),manifest:PathBuf::new(),sha256:String::new()});changed=true;
         }
+        });
+        if changed{self.invalidate_burn_preview();}
+        if self.worker.is_some(){return;}
         if ui.button("Refresh recorders").clicked(){self.refresh_drive_snapshot(ctx);return;}
         let mut remove=None;
         let mut metadata_error=None;
@@ -732,7 +736,14 @@ impl Studio{
                 ui.heading(format!("Recorder assignment {}",i+1));
                 let prior=r.recorder.clone();
                 egui::ComboBox::from_label("Recorder").selected_text(if r.recorder.is_empty(){"Select recorder"}else{&r.recorder}).show_ui(ui,|ui|{
-                    if let Some(d)=&self.drives{for rec in &d.recorders{ui.selectable_value(&mut r.recorder,rec.id.clone(),format!("{} {} {}",rec.vendor,rec.product,rec.paths.join(", ")));}}
+                    if let Some(d)=&self.drives{for rec in &d.recorders{
+                        let state=match &rec.media{
+                            Some(m) if m.blank_candidate()=>format!("{} blank, {} available",m.type_name(),gb(m.free_bytes().unwrap_or(0))),
+                            Some(m)=>m.rejection().unwrap_or_else(||"Not eligible".into()),
+                            None=>rec.inspection_error.clone().unwrap_or_else(||"No inspected media".into()),
+                        };
+                        ui.selectable_value(&mut r.recorder,rec.id.clone(),format!("{} {} {} | {}",rec.vendor,rec.product,rec.paths.join(", "),state));
+                    }}
                 });
                 changed|=prior!=r.recorder;
                 ui.label(if r.image.as_os_str().is_empty(){"No image selected".into()}else{r.image.file_name().unwrap_or(r.image.as_os_str()).to_string_lossy().into_owned()});

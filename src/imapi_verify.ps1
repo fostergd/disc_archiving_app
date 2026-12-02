@@ -42,7 +42,21 @@ try {
         try {
             $inputStream = [System.IO.File]::OpenRead($item.FullName)
             try {
-                $hash = [System.BitConverter]::ToString($hasher.ComputeHash($inputStream)).Replace('-', '')
+                $buffer = New-Object byte[] (4 * 1024 * 1024)
+                [long]$read = 0
+                [long]$last = 0
+                while (($n = $inputStream.Read($buffer,0,$buffer.Length)) -gt 0) {
+                    [void]$hasher.TransformBlock($buffer,0,$n,$buffer,0)
+                    $read += $n
+                    if ($read -gt [long]$f.bytes) { throw "File grew during verification: $relative" }
+                    if (($read - $last) -ge (32 * 1024 * 1024) -and $read -lt [long]$f.bytes) {
+                        Write-Output ("DAS_VERIFY_BYTES " + ($payloadChecked + $read) + " " + $payloadTotal)
+                        $last = $read
+                    }
+                }
+                [void]$hasher.TransformFinalBlock([byte[]]@(),0,0)
+                if ($read -ne [long]$f.bytes) { throw "File length changed: $relative" }
+                $hash = [System.BitConverter]::ToString($hasher.Hash).Replace('-', '')
             } finally {
                 $inputStream.Dispose()
             }

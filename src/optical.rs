@@ -234,14 +234,20 @@ fn parse_stage(line:&str)->Option<BurnStage>{
 // Accept only the ordered native protocol. A completion marker alone is not evidence
 // that the expected writer lifecycle ran.
 #[derive(Default)]
-struct WriterProtocol { next: usize, invalid: bool, last_progress:Option<(u64,u64)> }
+struct WriterProtocol { next: usize, invalid: bool, last_progress:Option<(u64,u64)>, last_hash_progress:Option<(u64,u64)> }
 impl WriterProtocol {
     fn observe(&mut self,line:&str)->Option<BurnStage>{
         let line=line.trim();
         if line.is_empty(){return None;}
         if line.starts_with("DAS_HASH_PROGRESS "){
             if self.next!=0{self.invalid=true;return None;}
-            return crate::progress::counts(line,"DAS_HASH_PROGRESS ").map(|(done,total)|BurnStage::Activity(crate::progress::Event{stage:"Native approved ISO checksum",done,total:Some(total),unit:crate::progress::Unit::Bytes}));
+            if let Some((done,total))=crate::progress::counts(line,"DAS_HASH_PROGRESS "){
+                if self.last_hash_progress.is_none_or(|(old,n)|n==total&&done>=old){
+                    self.last_hash_progress=Some((done,total));
+                    return Some(BurnStage::Activity(crate::progress::Event{stage:"Native approved ISO checksum",done,total:Some(total),unit:crate::progress::Unit::Bytes}));
+                }
+            }
+            return None;
         }
         if let Some(data)=line.strip_prefix("DAS_PROGRESS "){
             if self.next!=2{self.invalid=true;return None;}
@@ -321,6 +327,9 @@ mod burn_tests{
         let valid=["DAS_STAGE CHECKING_MEDIA","DAS_STAGE WRITING","DAS_STAGE RELEASING","WRITE_COMPLETED"];
         let mut p=WriterProtocol::default();
         assert!(matches!(p.observe("DAS_HASH_PROGRESS 0 2048"),Some(BurnStage::Activity(_))));
+        assert!(matches!(p.observe("DAS_HASH_PROGRESS 1024 2048"),Some(BurnStage::Activity(_))));
+        assert_eq!(p.observe("DAS_HASH_PROGRESS 512 2048"),None);
+        assert_eq!(p.observe("DAS_HASH_PROGRESS 1024 4096"),None);
         assert!(matches!(p.observe("DAS_HASH_PROGRESS 2048 2048"),Some(BurnStage::Activity(_))));
         for line in valid {p.observe(line);}
         assert!(p.completed());

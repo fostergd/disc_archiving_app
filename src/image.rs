@@ -482,9 +482,15 @@ mod native_tests{
         let project=crate::project::Project{plan:Some(p.clone()),capacities:p.discs.iter().map(|d|d.capacity).collect(),reserve:p.reserve,strategy:p.strategy,recording_history:Some(journal.snapshot(&jp).unwrap().link),prepared_images:vec![output.canonicalize().unwrap()],..Default::default()};
         let request=crate::batch::project_disc_request(&project,persisted.number).unwrap();
         assert_eq!(request.sha256,receipt.sha256);assert!(request.recorder.is_empty());
+        let ready=crate::batch::project_readiness(&project).unwrap();
+        assert_eq!(ready.discs.len(),1);assert!(ready.discs[0].request.is_some());
+        let mut missing=project.clone();missing.prepared_images=vec![tmp.path().join("missing.iso")];
+        let attention=crate::batch::project_readiness(&missing).unwrap();
+        assert_eq!(attention.unavailable_images,1);assert!(attention.discs[0].request.is_none());
         let id=journal.begin_bound("fixture",&output,&receipt.sha256,&persisted).unwrap();
         journal.finish(id,true,"fixture").unwrap();
         assert!(crate::batch::project_disc_request(&project,persisted.number).is_err());
+        assert!(crate::batch::project_readiness(&project).unwrap().discs[0].request.is_none());
         let mut manifest=prepare(&p,1).unwrap();
         manifest.files[0].sha256="0".repeat(64);
         let error=verify_udf(&manifest,&output).expect_err("Incorrect manifest checksum must fail");
