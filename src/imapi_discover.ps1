@@ -8,10 +8,14 @@ try {
     for ($i = 0; $i -lt $master.Count; $i++) {
         $rec = $null
         $format = $null
+        $stage = 'Enumerating recorder identity'
         try {
             $id = [string]$master.Item($i)
+            $stage = 'Creating IMAPI recorder'
             $rec = New-Object -ComObject IMAPI2.MsftDiscRecorder2
+            $stage = 'Initializing IMAPI recorder'
             $rec.InitializeDiscRecorder($id)
+            $stage = 'Reading recorder properties'
             $row = [ordered]@{
                 id = $id
                 vendor = [string]$rec.VendorId
@@ -39,7 +43,19 @@ try {
                 }
             } catch { $row.inspection_error = $_.Exception.Message }
             $rows += $row
-        } catch { $errors += $_.Exception.Message }
+        } catch {
+            $exception = $_.Exception
+            $details = @()
+            while ($null -ne $exception -and $details.Count -lt 8) {
+                $details += ('0x{0:X8}: {1}' -f $exception.HResult, $exception.Message)
+                $exception = $exception.InnerException
+            }
+            $hint = ''
+            if ($env:SESSIONNAME -like 'RDP-*') {
+                $hint = ' Remote Desktop session detected. Check Windows Removable Storage Access policy and direct device access; compare with a local console session.'
+            }
+            $errors += ("Recorder index $i - $stage - " + ($details -join ' | ') + $hint)
+        }
         finally {
             foreach ($obj in @($format,$rec)) {
                 if ($null -ne $obj) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($obj) }

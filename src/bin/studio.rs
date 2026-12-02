@@ -922,6 +922,11 @@ impl Studio{
             });
             if prior!=self.job_recorder{self.verify_confirm=false;}
             if ui.button("Refresh recorder list").clicked(){self.refresh_drive_snapshot(ctx);return;}
+            if let Some(d)=&self.drives{
+                if d.recorders.is_empty(){ui.colored_label(ui.visuals().warn_fg_color,"No usable recorders detected. Physical checks are unavailable; existing recording history is unchanged.");}
+                for e in &d.errors{ui.colored_label(ui.visuals().error_fg_color,format!("Discovery error: {e}"));}
+                if !d.errors.is_empty(){ui.label("If connected by Remote Desktop, compare discovery in a local console session or review the Windows removable storage remote-access policy. No policy is changed by this app.");}
+            }
             let recorder_selected=self.drives.as_ref().is_some_and(|d|d.recorders.iter().any(|r|r.id==self.job_recorder));
             if !recorder_selected{self.verify_confirm=false;}
             ui.add_enabled_ui(recorder_selected,|ui|{ui.checkbox(&mut self.verify_confirm,"The intended disc is inserted in the selected recorder.");});
@@ -992,7 +997,8 @@ impl Studio{
         let Some(d)=&self.drives else{ui.label("No current discovery result.");return;};
         ui.strong(format!("{} detected recorders",d.recorders.len()));
         for e in &d.errors{ui.colored_label(ui.visuals().error_fg_color,format!("Discovery error: {e}"));}
-        if d.recorders.is_empty(){ui.label("No recorders reported by IMAPI.");}
+        if d.recorders.is_empty(){ui.label("No usable recorders reported by IMAPI. This can indicate access or initialization errors rather than absent hardware.");}
+        if !d.errors.is_empty(){ui.label("Remote Desktop can restrict direct device access. Compare with local console discovery and review Windows removable storage access policy. The app does not change these settings.");}
         for r in &d.recorders{
             ui.group(|ui|{
                 ui.heading(format!("{} {} ({})",r.vendor,r.product,r.revision));
