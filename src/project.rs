@@ -7,6 +7,9 @@ pub struct Project {
     pub version:u32,
     pub name:String,
     pub sources:Vec<PathBuf>,
+    /// Explicit opt-in; older projects and new sources are static until selected.
+    #[serde(default)]
+    pub refreshable_sources:Vec<PathBuf>,
     pub extensions:Vec<String>,
     pub exclusions:Vec<String>,
     pub hash:bool,
@@ -26,11 +29,15 @@ pub struct Project {
     pub prepared_images:Vec<PathBuf>,
 }
 impl Default for Project {
-    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
+    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
 }
 impl Project {
     pub fn validate(&self)->Result<()>{
         self.storage.validate()?;
+        let mut refresh=HashSet::new();
+        for root in &self.refreshable_sources{
+            if !self.sources.contains(root)||!refresh.insert(root){bail!("Refresh policy references an absent or repeated source");}
+        }
         let mut paths=HashSet::new();
         for path in &self.prepared_images{
             if !path.is_absolute()||!path.extension().is_some_and(|e|e.eq_ignore_ascii_case("iso"))

@@ -16,7 +16,7 @@ type PlannedUpdate=Result<disc_archive::catalog::PlannedSummary,String>;
 fn planned_update(path:&std::path::Path,revision:&str)->PlannedUpdate{
     disc_archive::catalog::refresh_planned(path,revision).map_err(|e|format!("{e:#}"))
 }
-enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf,String,PlannedUpdate), SaveFailed(String), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<HistoryUpdate>,String>,String,PlannedUpdate), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf,bool), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(HistoryUpdate,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,HistoryUpdate), RecordedResults(Vec<disc_archive::catalog::RecordedFile>,String,usize), PlannedResults(Vec<disc_archive::catalog::PlannedFile>,String,usize), Diagnostic(disc_archive::diagnostic::Report), ProjectAssignment(disc_archive::batch::Request), ReadyDiscs(Result<disc_archive::batch::Readiness,String>), Error(String) }
+enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf,String,PlannedUpdate), SaveFailed(String), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<HistoryUpdate>,String>,String,PlannedUpdate), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf,bool), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(HistoryUpdate,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,HistoryUpdate), RecordedResults(Vec<disc_archive::catalog::RecordedFile>,String,usize), PlannedResults(Vec<disc_archive::catalog::PlannedFile>,String,usize), Diagnostic(disc_archive::diagnostic::Report), ProjectAssignment(disc_archive::batch::Request), ReadyDiscs(Result<disc_archive::batch::Readiness,String>), SourceRefresh(disc_archive::refresh::Report), Error(String) }
 struct Studio {
     copy_right_button_held:bool,
     burn_requests:Vec<disc_archive::batch::Request>, burn_previews:Vec<disc_archive::optical::BurnPreview>, burn_confirm:bool, burn_progress:Option<Receiver<(String,disc_archive::optical::BurnStage)>>, burn_stages:std::collections::BTreeMap<String,disc_archive::optical::BurnStage>, burn_outcomes:Vec<disc_archive::batch::Outcome>,
@@ -26,7 +26,7 @@ struct Studio {
     journal_path:Option<PathBuf>, jobs:Vec<disc_archive::jobs::Job>,
     history_link:Option<disc_archive::jobs::Link>, history_records:Vec<disc_archive::jobs::ArchiveRecord>, history_error:Option<String>, job_selection:Option<i64>, job_recorder:String, reconcile_note:String, reconcile_confirm:bool, verify_confirm:bool,
     diagnostic_file:String,diagnostic_report:Option<disc_archive::diagnostic::Report>,
-    sources:Vec<PathBuf>, source_text:String, extensions:String, exclusions:String, hash:bool,
+    sources:Vec<PathBuf>, refreshable_sources:Vec<PathBuf>, refresh_report:Option<disc_archive::refresh::Report>, source_text:String, extensions:String, exclusions:String, hash:bool,
     capacities:String, reserve:String, strategy:Strategy, inventory:Option<Inventory>, plan:Option<Plan>,
     comparison:Vec<editing::Summary>, worker:Option<Receiver<Work>>, status:String, selected:Option<usize>,
     activity:Option<std::sync::Arc<std::sync::Mutex<disc_archive::progress::Snapshot>>>, activity_started:Option<std::time::Instant>,
@@ -43,7 +43,7 @@ struct Studio {
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
-    fn default()->Self{Self{copy_right_button_held:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
+    fn default()->Self{Self{copy_right_button_held:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],refresh_report:None,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
         worker:None,activity:None,activity_started:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
@@ -168,6 +168,7 @@ impl Studio{
         self.status="Media inspection complete (no physical writing)".into();
     }
     fn source_changed(&mut self){
+        self.refresh_report=None;
         self.dirty=true;
         self.inventory_stale=self.inventory.is_some();
         self.comparison.clear();
@@ -302,8 +303,9 @@ impl Studio{
                 Work::Plan(p)=>{self.status=format!("{} discs; {} unassigned files",p.discs.len(),p.oversized.len());self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.plan=Some(p);self.comparison.clear();self.dirty=true;self.tab=1;}
                 Work::Comparison(v)=>{self.comparison=v;self.status="Comparison complete".into();self.tab=2;}
                 Work::Duplicates(v)=>{self.status=format!("{} duplicate groups",v.len());self.duplicate_groups=v;self.tab=4;}
-                Work::Project(path,p,history,revision,catalog)=>{self.readiness=None;self.diagnostic_file.clear();self.diagnostic_report=None;self.apply_planned_catalog(catalog);self.prepared_images=p.prepared_images.clone();self.recorded_catalog=None;self.recorded_rows.clear();self.recorded_query=None;self.recorded_offset=0;self.recorded_next=false;self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;self.image_receipt=None;self.verify_receipt=None;self.image_path=None;self.manifest_path=None;self.history_link=p.recording_history.clone();self.journal_path=None;self.jobs.clear();self.history_records.clear();self.history_error=None;self.burn_requests.clear();self.invalidate_burn_preview();match history{Ok(Some(snapshot))=>self.apply_history(snapshot),Ok(None)=>{},Err(e)=>self.history_error=Some(e)}self.project_path=Some(path);self.storage=p.storage;self.storage_report=None;self.planning_recorder=None;self.follow_media=false;self.auto_replan_media=false;self.media_checked=None;self.media_message.clear();self.project_name=p.name;self.sources=p.sources;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.inventory=p.inventory;self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status=if let Some(error)=&self.history_error{self.status_error=true;format!("Project opened; linked recording history unavailable: {error}")}else{"Project opened".into()};}
-                Work::Saved(path,revision,catalog)=>{self.readiness=None;self.apply_planned_catalog(catalog);self.status=format!("Project saved: {}",path.display());self.project_path=Some(path);self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;self.dirty=false;}
+                Work::Project(path,p,history,revision,catalog)=>{self.readiness=None;self.diagnostic_file.clear();self.diagnostic_report=None;self.apply_planned_catalog(catalog);self.prepared_images=p.prepared_images.clone();self.recorded_catalog=None;self.recorded_rows.clear();self.recorded_query=None;self.recorded_offset=0;self.recorded_next=false;self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;self.image_receipt=None;self.verify_receipt=None;self.image_path=None;self.manifest_path=None;self.history_link=p.recording_history.clone();self.journal_path=None;self.jobs.clear();self.history_records.clear();self.history_error=None;self.burn_requests.clear();self.invalidate_burn_preview();match history{Ok(Some(snapshot))=>self.apply_history(snapshot),Ok(None)=>{},Err(e)=>self.history_error=Some(e)}self.project_path=Some(path);self.storage=p.storage;self.storage_report=None;self.planning_recorder=None;self.follow_media=false;self.auto_replan_media=false;self.media_checked=None;self.media_message.clear();self.project_name=p.name;self.sources=p.sources;self.refreshable_sources=p.refreshable_sources;self.refresh_report=None;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.inventory=p.inventory;self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status=if let Some(error)=&self.history_error{self.status_error=true;format!("Project opened; linked recording history unavailable: {error}")}else{"Project opened".into()};}
+                Work::Saved(path,revision,catalog)=>{self.readiness=None;self.refresh_report=None;self.apply_planned_catalog(catalog);self.status=format!("Project saved: {}",path.display());self.project_path=Some(path);self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;self.dirty=false;}
+                Work::SourceRefresh(report)=>{self.status=format!("Source refresh review: {} candidate additions; plan unchanged",report.count(disc_archive::refresh::Kind::New));self.refresh_report=Some(report);},
                 Work::ReadyDiscs(result)=>{self.readiness=Some(result);self.status="Saved disc readiness refreshed; live checks still required".into();},
                 Work::ProjectAssignment(request)=>{
                     if self.burn_requests.len()>=16||self.burn_requests.iter().any(|r|r.image==request.image){
@@ -339,7 +341,7 @@ impl Studio{
     fn snapshot(&self)->anyhow::Result<disc_archive::project::Project>{
         if self.inventory_stale{anyhow::bail!("Rescan changed sources before saving a project with inventory.");}
         let (reserve,strategy)=self.plan.as_ref().map(|p|(p.reserve,p.strategy)).unwrap_or((self.reserve.trim().parse()?,self.strategy));
-        Ok(disc_archive::project::Project{name:self.project_name.clone(),sources:self.sources.clone(),extensions:self.extensions.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),exclusions:self.exclusions.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),hash:self.hash,capacities:caps(&self.capacities)?,reserve,strategy,naming_pattern:self.pattern.clone(),inventory:self.inventory.clone(),plan:self.plan.clone(),storage:self.storage.clone(),recording_history:self.history_link.clone(),prepared_images:self.prepared_images.clone(),..Default::default()})
+        Ok(disc_archive::project::Project{name:self.project_name.clone(),sources:self.sources.clone(),refreshable_sources:self.refreshable_sources.clone(),extensions:self.extensions.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),exclusions:self.exclusions.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),hash:self.hash,capacities:caps(&self.capacities)?,reserve,strategy,naming_pattern:self.pattern.clone(),inventory:self.inventory.clone(),plan:self.plan.clone(),storage:self.storage.clone(),recording_history:self.history_link.clone(),prepared_images:self.prepared_images.clone(),..Default::default()})
     }
     fn begin_plan(&mut self,ctx:&egui::Context,compare:bool){
         let follow=if self.follow_media{self.planning_recorder.clone()}else{None};
@@ -528,6 +530,8 @@ impl Studio{
         ui.label(egui::RichText::new("06 / ARCHIVE CATALOG").small().weak().strong());
         ui.heading("Find files in your archive");
         ui.label("Search saved assignments without connecting the source drives. Planned does not mean burned or verified.");
+        self.source_refresh_ui(ui,ctx,false);
+        ui.separator();
         self.planned_catalog_ui(ui,ctx);
         ui.separator();
         self.recorded_catalog_ui(ui,ctx);
@@ -1128,8 +1132,47 @@ impl Studio{
             studio_card(ui,|ui|self.source_results_ui(ui,ctx));
         }
     }
+    fn source_refresh_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,settings:bool){
+        use disc_archive::refresh::Kind;
+        ui.collapsing("Source refresh / check for new files",|ui|{
+            ui.label("Static sources are not walked during refresh. Select the sources that may grow. Review only; no plan or recorded history changes.");
+            if settings{
+                for root in &self.sources{
+                    let mut enabled=self.refreshable_sources.contains(root);
+                    if ui.checkbox(&mut enabled,format!("Refresh {}",root.display())).changed(){
+                        if enabled{self.refreshable_sources.push(root.clone());}else{self.refreshable_sources.retain(|p|p!=root);}
+                        self.dirty=true;self.refresh_report=None;
+                    }
+                }
+            }
+            ui.label(format!("{} refreshable / {} total sources",self.refreshable_sources.len(),self.sources.len()));
+            let can=self.project_path.is_some()&&self.project_revision.is_some()&&self.inventory.is_some()&&!self.inventory_stale&&!self.dirty&&!self.refreshable_sources.is_empty()&&self.worker.is_none();
+            if ui.add_enabled(can,egui::Button::new("Check for new files")).clicked(){
+                let path=self.project_path.clone().unwrap();let expected=self.project_revision.clone().unwrap();
+                self.refresh_report=None;
+                self.spawn_named(ctx,"Checking refreshable sources",move||Ok(Work::SourceRefresh(disc_archive::refresh::inspect_saved(&path,&expected)?)));
+            }
+            if !can{ui.label("Select refreshable sources, scan the initial inventory, and save the project before checking.");}
+            if !self.dirty{
+                if let Some(report)=&self.refresh_report{
+                    ui.label("Snapshot only. Matching path and size do not prove identical content. No file hashing performed.");
+                    if !report.history_complete{ui.colored_label(ui.visuals().warn_fg_color,"Recording history incomplete or unlinked; new candidates are not cleared for archiving.");}
+                    for warning in &report.warnings{ui.colored_label(ui.visuals().warn_fg_color,warning);}
+                    for kind in [Kind::New,Kind::Known,Kind::Recorded,Kind::Changed,Kind::Conflict,Kind::Missing]{
+                        ui.label(format!("{}: {}",kind.label(),report.count(kind)));
+                    }
+                    let rows:Vec<_>=report.rows.iter().filter(|r|!matches!(r.kind,Kind::Known|Kind::Recorded)).collect();
+                    egui::ScrollArea::vertical().id_salt(("refresh_results",settings)).max_height(220.).show_rows(ui,24.,rows.len(),|ui,range|{
+                        for i in range{let r=rows[i];ui.label(format!("{} | {} | {} bytes",r.kind.label(),r.entry.archive,r.entry.bytes));}
+                    });
+                    ui.weak("Applying additions and updating pending discs will be implemented separately.");
+                }
+            }
+        });
+    }
     fn source_selection_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         let editable=self.plan.is_none();
+        self.source_refresh_ui(ui,ctx,true);
         if !editable{ui.label("This plan uses the current inventory. Close the plan explicitly before changing its sources.");}
         ui.add_enabled_ui(editable,|ui|{
             ui.add_space(8.0);
@@ -1154,7 +1197,7 @@ impl Studio{
             });
             ui.horizontal(|ui|{
                 ui.strong(format!("Selected sources ({})",self.sources.len()));
-                if ui.add_enabled(!self.sources.is_empty(),egui::Button::new("Clear list")).clicked(){self.sources.clear();self.source_changed();}
+                if ui.add_enabled(!self.sources.is_empty(),egui::Button::new("Clear list")).clicked(){self.sources.clear();self.refreshable_sources.clear();self.source_changed();}
             });
             if self.sources.is_empty(){ui.label("No sources selected.");}
             let mut remove=None;
@@ -1163,7 +1206,7 @@ impl Studio{
                     ui.horizontal_wrapped(|ui|{if ui.small_button("Remove").clicked(){remove=Some(i);}ui.label(p.display().to_string());});
                 }
             });
-            if let Some(i)=remove{self.sources.remove(i);self.source_changed();}
+            if let Some(i)=remove{let root=self.sources.remove(i);self.refreshable_sources.retain(|p|p!=&root);self.source_changed();}
             ui.add_space(8.0);
             ui.heading("Scan options");
             if ui.checkbox(&mut self.hash,"Calculate file checksums (SHA-256)").changed(){self.source_changed();}

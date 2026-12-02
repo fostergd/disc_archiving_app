@@ -437,6 +437,7 @@ pub mod diagnostic;
 pub mod jobs;
 
 pub mod batch;
+pub mod refresh;
 pub mod benchmark;
 pub mod storage;
 pub mod progress;
