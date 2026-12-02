@@ -1207,16 +1207,22 @@ impl Studio{
             let available:Vec<&disc_archive::Entry>=if self.plan.is_none(){
                 self.inventory.iter().flat_map(|i|&i.files).collect()
             }else{
-                self.refresh_report.iter().flat_map(|r|&r.rows).filter(|r|r.kind==disc_archive::refresh::Kind::New).map(|r|&r.entry).collect()
+                let mut files:Vec<_>=self.refresh_report.iter().flat_map(|r|&r.rows).filter(|r|r.kind==disc_archive::refresh::Kind::New).map(|r|&r.entry).collect();
+                if let Some(plan)=&self.plan{
+                    files.extend(plan.discs.iter().filter(|d|!d.locked&&disc_archive::jobs::planned_status(d,plan.reserve,&self.history_records,self.history_error.is_some()).pending()).flat_map(|d|&d.files));
+                    files.extend(&plan.oversized);
+                }
+                files
             };
             let selected:Vec<_>=available.into_iter().filter(|f|!filter.is_empty()&&f.archive.to_lowercase().contains(&filter)&&!disc_archive::manual_archive::declared(&self.manual_archive,f)).collect();
             ui.label(format!("{} matching eligible files",selected.len()));
             egui::ScrollArea::vertical().id_salt("manual_candidates").max_height(140.).show_rows(ui,24.,selected.len(),|ui,range|{
                 for i in range{ui.label(&selected[i].archive);}
             });
-            if self.plan.is_some(){ui.label("For an existing plan, run Check for new files first. Existing disc assignments are not changed by this control.");}
+            if self.plan.is_some(){ui.label("Includes new refresh candidates and unlocked pending assignments. The worker checks the saved journal and image metadata before removing any selected assignment; locked, prepared and recorded discs are protected.");}
+            ui.label("Before marking assigned files, confirm no unregistered/manual ISO was prepared from those assignments.");
             if !can{ui.label("Save the current project and finish pending work first.");}
-            ui.checkbox(&mut self.manual_confirm,"I confirm all matching listed files were archived elsewhere.");
+            ui.checkbox(&mut self.manual_confirm,"I confirm all matching files were archived elsewhere and any selected pending assignments can be removed.");
             if ui.add_enabled(can&&self.manual_confirm&&!selected.is_empty(),egui::Button::new(format!("Mark all {} matching files",selected.len()))).clicked(){
                 let files:Vec<_>=selected.into_iter().cloned().collect();let note=self.manual_note.clone();
                 let path=self.project_path.clone().unwrap();let rev=self.project_revision.clone().unwrap();self.manual_confirm=false;
@@ -1226,13 +1232,26 @@ impl Studio{
                 });
                 return;
             }
-            ui.separator();ui.label(format!("{} external archive declarations",self.manual_archive.len()));
+            ui.separator();
+            if ui.add_enabled(can&&self.plan.is_none()&&self.inventory.is_some(),egui::Button::new("Import matching archive history from another project")).clicked(){
+                if let Some(other)=rfd::FileDialog::new().add_filter("Saved archive project",&["das","json"]).pick_file(){
+                    let path=self.project_path.clone().unwrap();let rev=self.project_revision.clone().unwrap();
+                    self.spawn_named(ctx,"Matching external archive history",move||{
+                        disc_archive::manual_archive::import_saved(&path,&rev,&other)?;
+                        open_project_work(path)
+                    });
+                    return;
+                }
+            }
+            ui.weak("Import matches current file checksums to prior owner declarations or successful full readbacks. No new recorder or verified status is invented.");
+            ui.label(format!("{} external archive declarations",self.manual_archive.len()));
             let mut revoke=None;
             egui::ScrollArea::vertical().id_salt("manual_marks").max_height(180.).show(ui,|ui|{
                 for mark in &self.manual_archive{
                     if !filter.is_empty()&&!mark.entry.archive.to_lowercase().contains(&filter){continue;}
                     ui.horizontal_wrapped(|ui|{
                         ui.label(format!("{} | {}",mark.entry.archive,mark.note));
+                        if let Some(origin)=&mark.imported_from{ui.weak(format!("Imported: {origin}"));}
                         if ui.add_enabled(can,egui::Button::new("Undo mark")).clicked(){revoke=Some((mark.entry.source.clone(),mark.entry.archive.clone()));}
                     });
                 }
@@ -1741,7 +1760,7 @@ impl Studio{
                         self.spawn(ctx,move||Ok(Work::Inventory(serde_json::from_reader(BufReader::new(File::open(path)?))?)));
                     }}
                     if ui.add_enabled(self.inventory.is_some(),egui::Button::new("Save inventory")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Source inventory",&["dai"]).set_file_name("inventory.json.dai").save_file(){self.status=Kind::Inventory.normalize(&path).and_then(|path|save_new(path,self.inventory.as_ref().unwrap())).map(|_|"Inventory saved".into()).unwrap_or_else(|e|e.to_string());}}
-                    if ui.add_enabled(self.plan.is_none()&&!self.inventory_stale,egui::Button::new("Load plan")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Disc plan",&["dap","json"]).pick_file(){let inventory=self.inventory.clone();self.spawn(ctx,move||{let p:Plan=serde_json::from_reader(BufReader::new(File::open(path)?))?;editing::validate(&p)?;let project=disc_archive::project::Project{inventory,plan:Some(p.clone()),reserve:p.reserve,strategy:p.strategy,..Default::default()};project.validate()?;Ok(Work::Plan(p))});}}
+                    if ui.add_enabled(self.plan.is_none()&&!self.inventory_stale,egui::Button::new("Load plan")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Disc plan",&["dap","json"]).pick_file(){let inventory=self.inventory.clone();let marks=self.manual_archive.clone();self.spawn(ctx,move||{let p:Plan=serde_json::from_reader(BufReader::new(File::open(path)?))?;editing::validate(&p)?;for f in p.discs.iter().flat_map(|d|&d.files).chain(&p.oversized){if disc_archive::manual_archive::current_match(&marks,f)?==Some(true){anyhow::bail!("Imported plan contains an externally archived file; create a new plan from the inventory");}}let project=disc_archive::project::Project{inventory,manual_archive:marks,plan:Some(p.clone()),reserve:p.reserve,strategy:p.strategy,..Default::default()};project.validate()?;Ok(Work::Plan(p))});}}
                     if ui.add_enabled(self.plan.is_some(),egui::Button::new("Save plan as")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Disc plan",&["dap"]).set_file_name("plan.json.dap").save_file(){let p=self.plan.as_ref().unwrap().clone();self.spawn(ctx,move||{save_new(Kind::Plan.normalize(&path)?,&p)?;Ok(Work::Exported("Plan exported; project changes remain unsaved".into()))});}}
                     if ui.add_enabled(self.plan.is_some(),egui::Button::new("Close plan")).clicked(){ui.close_menu();self.status="Save the plan before closing; use the separate confirmation below.".into();self.tab=3;}
                     });
@@ -1830,7 +1849,7 @@ impl Studio{
                 _=>{ui.label("Closing disc plan discards unsaved edits.");if ui.button("Confirm close plan").clicked(){self.plan=None;self.selected=None;self.dirty=true;self.tab=0;self.status="Plan closed".into();}if ui.button("Cancel").clicked(){self.tab=1;}}
             });});
         });
-        if self.tab!=initial_tab{self.burn_confirm=false;self.verify_confirm=false;self.reconcile_confirm=false;if self.tab==1{self.media_checked=None;}}
+        if self.tab!=initial_tab{self.burn_confirm=false;self.verify_confirm=false;self.reconcile_confirm=false;self.manual_confirm=false;if self.tab==1{self.media_checked=None;}}
         self.maybe_autosave(ctx);
         self.monitor_media(ctx);
     }
