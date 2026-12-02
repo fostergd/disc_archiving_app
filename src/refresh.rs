@@ -1,19 +1,20 @@
 //! Read-only refresh review against authoritative saved inventory, plan and journal.
-//! This module never changes source files, disc assignments or recording status.
+//! Review and explicitly approved append-only plan updates. Never writes media.
 use super::*;
 use crate::project::Project;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
-pub enum Kind{New,Known,Recorded,Changed,Conflict,Missing}
+pub enum Kind{New,Known,Recorded,Changed,Conflict,Missing,Duplicate,HistoryBlocked}
 impl Kind{
     pub fn label(self)->&'static str{match self{
         Self::New=>"Candidate new file",Self::Known=>"Known path and size",Self::Recorded=>"Recorded path and size",
-        Self::Changed=>"Size changed",Self::Conflict=>"Path conflict / review",Self::Missing=>"Not found in completed refresh"
+        Self::Changed=>"Content or size changed",Self::Conflict=>"Path conflict / review",Self::Missing=>"Not found in completed refresh",
+        Self::Duplicate=>"Matching known content / review",Self::HistoryBlocked=>"Unresolved recording evidence"
     }}
 }
-#[derive(Debug,Serialize,Deserialize)]
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Row{pub kind:Kind,pub entry:Entry}
-#[derive(Debug,Serialize,Deserialize)]
+#[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Report{pub rows:Vec<Row>,pub warnings:Vec<String>,pub history_complete:bool}
 impl Report{pub fn count(&self,kind:Kind)->usize{self.rows.iter().filter(|r|r.kind==kind).count()}}
 fn key(path:&Path)->String{
@@ -62,13 +63,17 @@ pub fn inspect(p:&Project)->Result<Report>{
     let mut index=Index::default();
     for f in &inventory.files{index.add(f.clone(),false);}
     if let Some(plan)=&p.plan{for f in plan.discs.iter().flat_map(|d|&d.files).chain(&plan.oversized){index.add(f.clone(),false);}}
+    let mut uncertain=Index::default();
     match p.recording_history.as_ref().map(|l|l.snapshot()){
         Some(Ok(snapshot))=>{
             report.history_complete=true;
             for r in snapshot.records{
                 if r.job.state!="written_unverified"&&r.job.reconciliation.is_some(){continue;}
                 if let Some(m)=r.manifest{
-                    for f in m.files{index.add(Entry{source:f.source,archive:f.archive,bytes:f.bytes,sha256:Some(f.sha256)},true);}
+                    for f in m.files{
+                        let e=Entry{source:f.source,archive:f.archive,bytes:f.bytes,sha256:Some(f.sha256)};
+                        if r.job.state=="written_unverified"{index.add(e,true);}else{uncertain.add(e,false);}
+                    }
                 }else{report.history_complete=false;report.warnings.push("A recording attempt lacks its manifest; review history before applying any additions".into());}
             }
         }
@@ -119,7 +124,8 @@ pub fn inspect(p:&Project)->Result<Report>{
     let mut seen=HashSet::new();
     for f in &candidates{fresh.add(f.clone(),false);seen.insert(key(&f.source));}
     for f in candidates{
-        let kind=if fresh.classify(&f)==Kind::Conflict{Kind::Conflict}else{index.classify(&f)};
+        let kind=if fresh.classify(&f)==Kind::Conflict{Kind::Conflict}
+            else if uncertain.classify(&f)!=Kind::New{Kind::HistoryBlocked}else{index.classify(&f)};
         report.rows.push(Row{kind,entry:f});
     }
     for f in &inventory.files{
@@ -129,6 +135,164 @@ pub fn inspect(p:&Project)->Result<Report>{
     }
     report.rows.sort_by(|a,b|natural_cmp(&a.entry.archive,&b.entry.archive));
     Ok(report)
+}
+
+/// Review exact candidates and a plan delta before allowing an append.
+/// Existing discs (including pending ones) are immutable in this increment:
+/// unregistered legacy/prepared images and external writers may exist.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Addition{
+    pub entry:Entry,
+    pub modified:std::time::SystemTime,
+}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+pub struct Proposal{
+    pub revision:String,
+    pub additions:Vec<Addition>,
+    pub held_duplicates:Vec<Entry>,
+    pub new_discs:Vec<Disc>,
+    pub unassigned:Vec<Entry>,
+}
+fn clean_candidates(report:&Report)->Result<Vec<Entry>>{
+    if !report.history_complete||!report.warnings.is_empty(){bail!("Resolve refresh or history warnings before updating the plan");}
+    Ok(report.rows.iter().filter(|r|r.kind==Kind::New).map(|r|r.entry.clone()).collect())
+}
+fn file_stamp(e:&Entry)->Result<std::time::SystemTime>{
+    let m=std::fs::symlink_metadata(&e.source)?;
+    if redirected(&m)||!m.is_file()||m.len()!=e.bytes||e.source.canonicalize()?!=e.source{
+        bail!("Candidate identity changed: {}",e.archive);
+    }
+    Ok(m.modified()?)
+}
+fn hash_candidate(e:&Entry)->Result<String>{
+    let before=file_stamp(e)?;
+    let h=digest_stage(&e.source,"Checking candidate file content",e.bytes)?;
+    if file_stamp(e)?!=before{bail!("Candidate changed during checksum: {}",e.archive);}
+    Ok(h)
+}
+fn bound_history(p:&Project)->Result<crate::jobs::Snapshot>{
+    let snapshot=p.recording_history.as_ref().context("Link the original recording journal before adding files")?.snapshot()?;
+    for r in &snapshot.records{
+        if r.job.state!="written_unverified"&&r.job.reconciliation.is_none(){bail!("Unresolved recording attempt; inspect journal before updating plan");}
+        if r.manifest.is_none()&&r.job.reconciliation.is_none(){bail!("Recording manifest missing; inspect journal");}
+    }
+    Ok(snapshot)
+}
+fn known_hashes(p:&Project,history:&crate::jobs::Snapshot)->HashMap<u64,HashSet<String>>{
+    let mut result:HashMap<u64,HashSet<String>>=HashMap::new();
+    for e in p.inventory.iter().flat_map(|i|&i.files){
+        if let Some(h)=&e.sha256{result.entry(e.bytes).or_default().insert(h.to_ascii_lowercase());}
+    }
+    for f in history.records.iter().filter(|r|r.job.state=="written_unverified").filter_map(|r|r.manifest.as_ref()).flat_map(|m|&m.files){
+        result.entry(f.bytes).or_default().insert(f.sha256.to_ascii_lowercase());
+    }
+    result
+}
+fn occupied(path:&Path)->Result<bool>{
+    match std::fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}
+}
+fn append_plan(path:&Path,p:&Project,history:&crate::jobs::Snapshot,additions:&[Addition])->Result<(Vec<Disc>,Vec<Entry>)>{
+    let prior=p.plan.as_ref().context("Create an initial disc plan before adding files")?;
+    let mut number=prior.discs.iter().map(|d|d.number).max().unwrap_or(0);
+    let mut labels:HashSet<String>=prior.discs.iter().map(|d|d.label.to_ascii_lowercase()).collect();
+    // Reserve identities even for reconciled historical attempts.
+    for r in &history.records{
+        number=number.max(usize::try_from(r.job.disc_number).context("Invalid historic disc number")?);
+        labels.insert(r.job.label.to_ascii_lowercase());
+    }
+    // Reserve identities and content from all registered prepared images.
+    // Unknown/missing metadata prevents a safe update, rather than guessing.
+    let mut prepared_sources=HashSet::new();let mut prepared_names=HashSet::new();
+    for image in &p.prepared_images{
+        let (receipt,manifest)=crate::image::load_managed_image(image)?.context("Prepared image metadata unavailable; recover it before updating plan")?;
+        let m:crate::image::PreparedDisc=serde_json::from_reader(std::io::BufReader::new(File::open(manifest)?))?;
+        crate::image::validate_manifest(&m)?;
+        number=number.max(receipt.number);labels.insert(receipt.label.to_ascii_lowercase());
+        for f in m.files{prepared_sources.insert(key(&f.source));prepared_names.insert(f.archive.to_lowercase());}
+    }
+    for a in additions{
+        if prepared_sources.contains(&key(&a.entry.source))||prepared_names.contains(&a.entry.archive.to_lowercase()){
+            bail!("Candidate overlaps prepared image evidence: {}",a.entry.archive);
+        }
+    }
+    let mut capacities=p.capacities.clone();
+    for d in &prior.discs{if let Some(i)=capacities.iter().position(|c|*c==d.capacity){capacities.remove(i);}}
+    let last=*p.capacities.last().context("No configured capacity")?;
+    if capacities.last()!=Some(&last){capacities.push(last);}
+    let entries:Vec<_>=additions.iter().map(|a|a.entry.clone()).collect();
+    let mut next=plan_mixed(&entries,&capacities,prior.reserve,prior.strategy)?;
+    let pattern=&p.naming_pattern;
+    if !pattern.contains("{n}")&&!pattern.contains("{n:03}")&&!pattern.contains("{n:04}"){bail!("Invalid disc naming pattern");}
+    let dir=crate::image::project_image_directory(path,&p.storage)?;
+    if let Ok(meta)=std::fs::symlink_metadata(&dir){if !meta.is_dir()||redirected(&meta){bail!("Project image directory is redirected or invalid");}}
+    for d in &mut next.discs{
+        number=number.checked_add(1).context("Disc number overflow")?;
+        d.number=number;
+        d.label=pattern.replace("{n:03}",&format!("{:03}",number)).replace("{n:04}",&format!("{:04}",number)).replace("{n}",&number.to_string());
+        if !labels.insert(d.label.to_ascii_lowercase()){bail!("New disc label collides with existing or historical disc");}
+    }
+    editing::validate(&next)?;
+    for d in &next.discs{
+        let iso=dir.join(format!("{}.iso",d.label));
+        let sidecar=crate::file_kind::Kind::Manifest.normalize(&iso)?;
+        if occupied(&iso)?||occupied(&sidecar)?{bail!("New disc destination is occupied; retain existing image and inspect");}
+    }
+    Ok((next.discs,next.oversized))
+}
+pub fn propose_saved(path:&Path,expected:&str,reviewed:&Report)->Result<Proposal>{
+    let (p,rev)=crate::project::load_revision(path)?;
+    if rev!=expected{bail!("Project changed; repeat refresh");}
+    let candidates=clean_candidates(reviewed)?;
+    if candidates.is_empty(){bail!("No candidate additions");}
+    let current=inspect_saved(path,expected)?;
+    if clean_candidates(&current)?!=candidates{bail!("Candidate list changed; repeat refresh");}
+    let history=bound_history(&p)?;
+    let mut known=known_hashes(&p,&history);
+    let mut additions=Vec::new();let mut held_duplicates=Vec::new();
+    for mut e in candidates{
+        let modified=file_stamp(&e)?;
+        if p.hash||known.contains_key(&e.bytes){
+            let hash=hash_candidate(&e)?;
+            if file_stamp(&e)?!=modified{bail!("Candidate changed during review");}
+            if known.get(&e.bytes).is_some_and(|hashes|hashes.contains(&hash)){
+                e.sha256=Some(hash);held_duplicates.push(e);continue;
+            }
+            known.entry(e.bytes).or_default().insert(hash.clone());
+            e.sha256=Some(hash);
+        }
+        additions.push(Addition{entry:e,modified});
+    }
+    let (new_discs,unassigned)=append_plan(path,&p,&history,&additions)?;
+    if crate::project::load_revision(path)?.1!=expected{bail!("Project changed; repeat refresh");}
+    Ok(Proposal{revision:rev,additions,held_duplicates,new_discs,unassigned})
+}
+pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
+    let (mut p,rev)=crate::project::load_revision(path)?;
+    if rev!=expected||proposal.revision!=expected{bail!("Project changed; repeat refresh");}
+    if proposal.additions.is_empty(){bail!("No reviewed additions");}
+    // Re-read live metadata and history. Do not add newly discovered files
+    // behind the user's back, even if they fit the same plan.
+    let current=clean_candidates(&inspect_saved(path,expected)?)?;
+    let mut reviewed:Vec<_>=proposal.additions.iter().map(|a|a.entry.clone()).chain(proposal.held_duplicates.iter().cloned()).collect();
+    for e in &mut reviewed{e.sha256=None;}
+    sort_entries(&mut reviewed);
+    if reviewed!=current{bail!("Candidate list changed; repeat refresh");}
+    for a in &proposal.additions{if file_stamp(&a.entry)?!=a.modified{bail!("Candidate modified since review: {}",a.entry.archive);}}
+    let history=bound_history(&p)?;
+    let hashes=known_hashes(&p,&history);
+    for a in &proposal.additions{
+        if let Some(h)=&a.entry.sha256{if hashes.get(&a.entry.bytes).is_some_and(|set|set.contains(&h.to_ascii_lowercase())){bail!("New matching archive history; repeat refresh");}}
+        else if hashes.contains_key(&a.entry.bytes)||p.hash{bail!("New checksum review required; repeat refresh");}
+    }
+    let (discs,unassigned)=append_plan(path,&p,&history,&proposal.additions)?;
+    if serde_json::to_value((&discs,&unassigned))?!=serde_json::to_value((&proposal.new_discs,&proposal.unassigned))?{bail!("Plan delta changed; repeat review");}
+    let inventory=p.inventory.as_mut().context("Missing inventory")?;
+    inventory.files.extend(proposal.additions.iter().map(|a|a.entry.clone()));
+    sort_entries(&mut inventory.files);
+    let plan=p.plan.as_mut().context("Missing plan")?;
+    plan.discs.extend(discs);plan.oversized.extend(unassigned);
+    p.validate()?;
+    crate::project::save_revision(path,expected,&p)
 }
 
 #[cfg(test)]
@@ -162,6 +326,35 @@ mod tests{
         assert!(inspect_saved(&path,"stale").is_err());
         std::fs::remove_dir_all(&active).unwrap();let failed=inspect(&p).unwrap();
         assert!(failed.rows.is_empty()&&!failed.warnings.is_empty());
+    }
+    #[test]
+    fn append_preserves_old_discs_and_history_and_rejects_stale_review(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("source");std::fs::create_dir(&root).unwrap();
+        put(&root,"original.bin",b"original");
+        let path=t.path().join("project.json.das");
+        crate::project::create_managed(&path,&Project::default()).unwrap();
+        let (mut p,rev)=crate::project::load_revision(&path).unwrap();
+        p.sources=vec![root.clone()];p.refreshable_sources=p.sources.clone();p.hash=true;
+        p.inventory=Some(scan(&p.sources,&ScanOptions{hash:true,..Default::default()}).unwrap());
+        p.plan=Some(plan_mixed(&p.inventory.as_ref().unwrap().files,&p.capacities,p.reserve,p.strategy).unwrap());
+        p.plan.as_mut().unwrap().discs[0].locked=true;
+        let before=serde_json::to_value(&p.plan.as_ref().unwrap().discs[0]).unwrap();
+        let link=p.recording_history.clone().unwrap();let rev=crate::project::save_revision(&path,&rev,&p).unwrap();
+        put(&root,"copy.bin",b"original");put(&root,"new.bin",b"new");
+        let report=inspect_saved(&path,&rev).unwrap();
+        let proposal=propose_saved(&path,&rev,&report).unwrap();
+        assert_eq!(proposal.additions.len(),1);assert_eq!(proposal.held_duplicates.len(),1);
+        assert_eq!(proposal.new_discs[0].number,2);
+        put(&root,"unreviewed.bin",b"extra");
+        assert!(apply_saved(&path,&rev,&proposal).is_err());
+        std::fs::remove_file(root.join("unreviewed.bin")).unwrap();
+        let next=apply_saved(&path,&rev,&proposal).unwrap();
+        let saved=crate::project::load(&path).unwrap();
+        assert_eq!(saved.recording_history,Some(link));
+        assert_eq!(serde_json::to_value(&saved.plan.as_ref().unwrap().discs[0]).unwrap(),before);
+        assert_eq!(saved.plan.as_ref().unwrap().discs.len(),2);
+        assert_eq!(saved.inventory.unwrap().files.len(),2);
+        assert_ne!(next,rev);assert!(apply_saved(&path,&rev,&proposal).is_err());
     }
     #[test]
     fn historical_and_path_collisions_are_not_new(){
