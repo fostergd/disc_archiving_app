@@ -438,6 +438,7 @@ pub mod jobs;
 
 pub mod batch;
 pub mod refresh;
+pub mod manual_archive;
 pub mod benchmark;
 pub mod storage;
 pub mod progress;

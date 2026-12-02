@@ -10,6 +10,9 @@ pub struct Project {
     /// Explicit opt-in; older projects and new sources are static until selected.
     #[serde(default)]
     pub refreshable_sources:Vec<PathBuf>,
+    /// Owner declarations, not evidence of a recorder write or verification.
+    #[serde(default)]
+    pub manual_archive:Vec<crate::manual_archive::Mark>,
     pub extensions:Vec<String>,
     pub exclusions:Vec<String>,
     pub hash:bool,
@@ -29,11 +32,12 @@ pub struct Project {
     pub prepared_images:Vec<PathBuf>,
 }
 impl Default for Project {
-    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
+    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],manual_archive:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
 }
 impl Project {
     pub fn validate(&self)->Result<()>{
         self.storage.validate()?;
+        crate::manual_archive::validate(&self.manual_archive)?;
         let mut refresh=HashSet::new();
         for root in &self.refreshable_sources{
             if !self.sources.contains(root)||!refresh.insert(root){bail!("Refresh policy references an absent or repeated source");}
@@ -59,7 +63,7 @@ impl Project {
                 for f in p.discs.iter().flat_map(|d|&d.files).chain(&p.oversized){
                     if inventory.remove(f.archive.as_str())!=Some(f){bail!("Plan entry differs from inventory: {}",f.archive);}
                 }
-                if !inventory.is_empty(){bail!("Plan omits inventory files");}
+                if inventory.values().any(|f|!crate::manual_archive::declared(&self.manual_archive,f)){bail!("Plan omits inventory files without external archive declarations");}
             }
         }
         Ok(())

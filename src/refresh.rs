@@ -4,12 +4,12 @@ use super::*;
 use crate::project::Project;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
-pub enum Kind{New,Known,Recorded,Changed,Conflict,Missing,Duplicate,HistoryBlocked}
+pub enum Kind{New,Known,Recorded,Changed,Conflict,Missing,Duplicate,HistoryBlocked,Declared}
 impl Kind{
     pub fn label(self)->&'static str{match self{
         Self::New=>"Candidate new file",Self::Known=>"Known path and size",Self::Recorded=>"Recorded path and size",
         Self::Changed=>"Content or size changed",Self::Conflict=>"Path conflict / review",Self::Missing=>"Not found in completed refresh",
-        Self::Duplicate=>"Matching known content / review",Self::HistoryBlocked=>"Unresolved recording evidence"
+        Self::Duplicate=>"Matching known content / review",Self::HistoryBlocked=>"Unresolved recording evidence",Self::Declared=>"Marked archived externally (owner declaration)"
     }}
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
@@ -125,7 +125,18 @@ pub fn inspect(p:&Project)->Result<Report>{
     for f in &candidates{fresh.add(f.clone(),false);seen.insert(key(&f.source));}
     for f in candidates{
         let kind=if fresh.classify(&f)==Kind::Conflict{Kind::Conflict}
-            else if uncertain.classify(&f)!=Kind::New{Kind::HistoryBlocked}else{index.classify(&f)};
+            else if uncertain.classify(&f)!=Kind::New{Kind::HistoryBlocked}
+            else {
+                let known=index.classify(&f);
+                if matches!(known,Kind::New|Kind::Known){
+                    match crate::manual_archive::current_match(&p.manual_archive,&f){
+                        Ok(Some(true))=>Kind::Declared,
+                        Ok(Some(false))=>Kind::Changed,
+                        Ok(None)=>known,
+                        Err(_)=>Kind::Conflict,
+                    }
+                }else{known}
+            };
         report.rows.push(Row{kind,entry:f});
     }
     for f in &inventory.files{
@@ -182,6 +193,9 @@ fn known_hashes(p:&Project,history:&crate::jobs::Snapshot)->HashMap<u64,HashSet<
     let mut result:HashMap<u64,HashSet<String>>=HashMap::new();
     for e in p.inventory.iter().flat_map(|i|&i.files){
         if let Some(h)=&e.sha256{result.entry(e.bytes).or_default().insert(h.to_ascii_lowercase());}
+    }
+    for mark in &p.manual_archive{
+        if let Some(h)=&mark.entry.sha256{result.entry(mark.entry.bytes).or_default().insert(h.to_ascii_lowercase());}
     }
     for f in history.records.iter().filter(|r|r.job.state=="written_unverified").filter_map(|r|r.manifest.as_ref()).flat_map(|m|&m.files){
         result.entry(f.bytes).or_default().insert(f.sha256.to_ascii_lowercase());
