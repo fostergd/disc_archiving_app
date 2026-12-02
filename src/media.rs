@@ -1,0 +1,90 @@
+//! Shared non-secret configuration and path mapping for read-only media APIs.
+//! Transport and credential storage are separate, not yet enabled.
+use super::*;
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+pub enum Service{Sonarr,Radarr,Lidarr}
+impl Service{pub fn label(self)->&'static str{match self{Self::Sonarr=>"Sonarr",Self::Radarr=>"Radarr",Self::Lidarr=>"Lidarr"}}}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Mapping{pub remote_root:String,pub local_root:PathBuf}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct ConnectionSettings{
+    pub instance:String,pub service:Service,pub base_url:String,pub mappings:Vec<Mapping>,
+}
+fn valid_component(c:&str)->bool{
+    if c.is_empty()||c=="."||c==".."||c.ends_with('.')||c.ends_with(' ')||
+        c.chars().any(|x|x.is_control()||"<>:\"\\|?*".contains(x)){return false;}
+    let stem=c.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    !matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$")
+        &&!["COM","LPT"].iter().any(|p|stem.strip_prefix(p).is_some_and(|s|matches!(s,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³")))
+}
+// POSIX roots are case-sensitive; Windows drive/UNC roots are not.
+fn remote(path:&str)->Result<(String,Vec<String>,bool)>{
+    let normalized=path.replace('\\',"/");
+    let (prefix,rest,fold)=if let Some(s)=normalized.strip_prefix("//"){
+        ("//".to_owned(),s,true)
+    }else if normalized.as_bytes().get(1)==Some(&b':')&&normalized.as_bytes().first().is_some_and(|c|c.is_ascii_alphabetic())&&normalized.as_bytes().get(2)==Some(&b'/'){
+        (normalized[..2].to_ascii_lowercase(),&normalized[3..],true)
+    }else if let Some(s)=normalized.strip_prefix('/'){("/".to_owned(),s,false)}
+    else{bail!("Remote path must be absolute");};
+    let rest=rest.trim_end_matches('/');
+    let parts:Vec<String>=if rest.is_empty(){vec![]}else{rest.split('/').map(str::to_owned).collect()};
+    if parts.iter().any(|c|!valid_component(c))||(prefix=="//"&&parts.len()<2){bail!("Unsafe remote path component");}
+    Ok((prefix,parts,fold))
+}
+fn equal(a:&str,b:&str,fold:bool)->bool{if fold{a.to_lowercase()==b.to_lowercase()}else{a==b}}
+fn base_url(s:&str)->Result<()>{
+    let rest=s.strip_prefix("https://").or_else(||s.strip_prefix("http://")).context("Use http:// or https://")?;
+    if s.trim()!=s||s.chars().any(|c|c.is_whitespace()||c.is_control()||matches!(c,'@'|'?'|'#'|'\\'|'%')){bail!("URL must not contain credentials, query, fragment or escaped components");}
+    let mut parts=rest.split('/');
+    let host=parts.next().unwrap_or("");
+    if host.is_empty()||host.chars().any(|c|!c.is_ascii_alphanumeric()&&!".-:[]".contains(c)){bail!("Invalid server address");}
+    if parts.any(|p|p==".."||p=="."||p.chars().any(|c|!c.is_ascii_alphanumeric()&&!"-._~".contains(c))){bail!("Invalid URL base path");}
+    Ok(())
+}
+impl ConnectionSettings{
+    pub fn validate(&self)->Result<()>{
+        if self.instance.is_empty()||self.instance.len()>64||!self.instance.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){bail!("Use a unique instance ID containing letters, numbers, dash or underscore");}
+        base_url(&self.base_url)?;
+        let mut roots=HashSet::new();
+        for m in &self.mappings{
+            let (prefix,parts,fold)=remote(&m.remote_root)?;
+            let key=if fold{format!("{prefix}/{}",parts.join("/").to_lowercase())}else{format!("{prefix}/{}",parts.join("/"))};
+            if !roots.insert(key)||!m.local_root.is_absolute()||m.local_root.components().any(|c|matches!(c,std::path::Component::ParentDir)){bail!("Mapping root repeated or local root not absolute");}
+        }
+        Ok(())
+    }
+    pub fn map_path(&self,path:&str)->Result<PathBuf>{
+        self.validate()?;
+        let (prefix,parts,fold)=remote(path)?;
+        let mut best=None;
+        for m in &self.mappings{
+            let (mp,root,mfold)=remote(&m.remote_root)?;
+            if fold==mfold&&prefix==mp&&root.len()<=parts.len()&&root.iter().zip(&parts).all(|(a,b)|equal(a,b,fold))
+                &&best.as_ref().is_none_or(|(n,_)|root.len()>*n){
+                best=Some((root.len(),&m.local_root));
+            }
+        }
+        let (n,local)=best.context("No path mapping matches media file")?;
+        if n==parts.len(){bail!("Mapped path is a root, not a file");}
+        let mut result=local.clone();for c in &parts[n..]{result.push(c);}
+        Ok(result)
+    }
+}
+pub fn validate_connections(c:&[ConnectionSettings])->Result<()>{
+    let mut ids=HashSet::new();for v in c{v.validate()?;if !ids.insert(v.instance.to_ascii_lowercase()){bail!("Duplicate media instance ID");}}Ok(())
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn longest_component_mapping_and_secret_free_settings(){
+        let t=tempfile::tempdir().unwrap();
+        let c=ConnectionSettings{instance:"tv-main".into(),service:Service::Sonarr,base_url:"https://host:8989/sonarr".into(),mappings:vec![
+            Mapping{remote_root:"/tv".into(),local_root:t.path().join("all")},
+            Mapping{remote_root:"/tv/special".into(),local_root:t.path().join("special")},
+            Mapping{remote_root:"C:/Media".into(),local_root:t.path().join("win")}]};
+        assert_eq!(c.map_path("/tv/special/Show.mkv").unwrap(),t.path().join("special/Show.mkv"));
+        assert_eq!(c.map_path("c:\\MEDIA\\Show.mkv").unwrap(),t.path().join("win/Show.mkv"));
+        for bad in ["/tv2/Show.mkv","/TV/Show.mkv","/tv/../secret","/tv/CON.txt","/tv/a:stream","/tv"]{assert!(c.map_path(bad).is_err(),"{bad}");}
+        let mut c=c;c.base_url="http://host?apikey=secret".into();assert!(c.validate().is_err());
+    }
+}

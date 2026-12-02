@@ -163,10 +163,19 @@ pub fn revoke_saved(path:&Path,revision:&str,source:&Path,archive:&str)->Result<
     let (mut p,rev)=crate::project::load_revision(path)?;
     if rev!=revision{bail!("Project changed; reopen and review");}
     let i=p.manual_archive.iter().position(|m|m.entry.source==source&&m.entry.archive==archive).context("Declaration not found")?;
-    p.manual_archive.remove(i);
-    // Validation refuses to omit inventory entries without their declaration.
-    // A separate reviewed plan reconciliation is needed in that case.
-    p.validate().context("Cannot undo a declaration used to omit files from an existing plan; reconcile the plan first")?;
+    let mark=p.manual_archive.remove(i);
+    // Restore an omitted inventory entry to unassigned, not a physical disc.
+    // Its saved metadata is retained; normal preparation still checks content.
+    if let (Some(plan),Some(inventory))=(&mut p.plan,&p.inventory){
+        for f in &inventory.files{
+            if compatible(&mark.entry,f)&&!declared(&p.manual_archive,f)
+                &&!plan.discs.iter().flat_map(|d|&d.files).chain(&plan.oversized).any(|e|e==f){
+                plan.oversized.push(f.clone());
+            }
+        }
+        sort_entries(&mut plan.oversized);
+    }
+    p.validate()?;
     crate::project::save_revision(path,revision,&p)
 }
 
@@ -179,22 +188,43 @@ pub fn import_saved(path:&Path,revision:&str,other:&Path)->Result<(String,usize)
     let (mut target,rev)=crate::project::load_revision(path)?;
     if rev!=revision{bail!("Project changed; reopen and review");}
     if target.plan.is_some(){bail!("Import external history before creating a plan; existing assignments are not silently changed");}
+    let evidence=collect_evidence(other)?;
+    apply_evidence(path,revision,&mut target,&evidence.rows)
+}
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+pub struct Evidence{
+    pub entry:Entry,pub note:String,pub provenance:String,
+}
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+pub struct EvidenceSnapshot{
+    pub project:PathBuf,pub revision:String,pub rows:Vec<Evidence>,
+}
+pub fn collect_evidence(other:&Path)->Result<EvidenceSnapshot>{
     let (origin,origin_rev)=crate::project::load_revision(other)?;
-    let mut evidence:Vec<(Entry,String)>=origin.manual_archive.iter().map(|m|
-        (m.entry.clone(),format!("Owner declaration: {}",m.note))).collect();
+    let provenance=format!("{} | saved project revision {}",origin.name,origin_rev);
+    // Do not recursively re-export imported declarations as independent
+    // claims: register the original source of those claims instead.
+    let mut evidence:Vec<Evidence>=origin.manual_archive.iter().filter(|m|m.imported_from.is_none()).map(|m|
+        Evidence{entry:m.entry.clone(),note:format!("Owner declaration: {}",m.note),provenance:provenance.clone()}).collect();
     if let Some(link)=&origin.recording_history{
         for r in link.snapshot()?.records{
             if r.job.state!="written_unverified"||r.job.verification_status.as_deref()!=Some("content_verified"){continue;}
             if let Some(manifest)=r.manifest{
                 for f in manifest.files{
-                    evidence.push((Entry{source:f.source,archive:f.archive,bytes:f.bytes,sha256:Some(f.sha256)},format!("Successful full readback in source journal, disc {}",r.job.label)));
+                    evidence.push(Evidence{entry:Entry{source:f.source,archive:f.archive,bytes:f.bytes,sha256:Some(f.sha256)},note:format!("Successful full readback in source journal, disc {}",r.job.label),provenance:provenance.clone()});
                 }
             }
         }
     }
+    if crate::project::load_revision(other)?.1!=origin_rev{bail!("Source project changed during evidence collection");}
+    Ok(EvidenceSnapshot{project:other.canonicalize()?,revision:origin_rev,rows:evidence})
+}
+pub(crate) fn apply_evidence(path:&Path,revision:&str,target:&mut Project,evidence:&[Evidence])->Result<(String,usize)>{
+    if target.plan.is_some(){bail!("Import external history before planning");}
     let mut by_path:HashMap<String,Vec<usize>>=HashMap::new();
     let mut by_hash:HashMap<(u64,String),Vec<usize>>=HashMap::new();
-    for (i,(e,_)) in evidence.iter().enumerate(){
+    for (i,row) in evidence.iter().enumerate(){
+        let e=&row.entry;
         by_path.entry(source_key(&e.source)).or_default().push(i);
         if let Some(h)=&e.sha256{by_hash.entry((e.bytes,h.to_ascii_lowercase())).or_default().push(i);}
     }
@@ -205,22 +235,21 @@ pub fn import_saved(path:&Path,revision:&str,other:&Path)->Result<(String,usize)
         if target.manual_archive.iter().any(|m|same_path(&m.entry,e)){continue;}
         let mut choices=by_path.get(&source_key(&e.source)).cloned().unwrap_or_default();
         if let Some(h)=&e.sha256{if let Some(ids)=by_hash.get(&(e.bytes,h.to_ascii_lowercase())){choices.extend(ids);}}
-        choices.retain(|&i|evidence[i].0.bytes==e.bytes);
+        choices.retain(|&i|evidence[i].entry.bytes==e.bytes);
         if choices.is_empty(){continue;}
         let modified=stamp(e)?;
         let hash=digest_stage(&e.source,"Matching external archive evidence",e.bytes)?;
         if stamp(e)?!=modified||e.sha256.as_ref().is_some_and(|h|!h.eq_ignore_ascii_case(&hash)){bail!("Source changed during import: {}",e.archive);}
-        if let Some(i)=choices.into_iter().find(|&i|evidence[i].0.sha256.as_ref().is_some_and(|h|h.eq_ignore_ascii_case(&hash))){
+        if let Some(i)=choices.into_iter().find(|&i|evidence[i].entry.sha256.as_ref().is_some_and(|h|h.eq_ignore_ascii_case(&hash))){
             let mut entry=e.clone();entry.sha256=Some(hash);
-            marks.push(Mark{entry,modified,declared_at:std::time::SystemTime::now(),note:evidence[i].1.clone(),
-                imported_from:Some(format!("{} | saved project revision {}",origin.name,origin_rev))});
+            marks.push(Mark{entry,modified,declared_at:std::time::SystemTime::now(),note:evidence[i].note.clone(),
+                imported_from:Some(evidence[i].provenance.clone())});
         }
     }
-    if crate::project::load_revision(other)?.1!=origin_rev{bail!("Source project changed during import");}
     let count=marks.len();
-    if count==0{return Ok((rev,0));}
+    if count==0{return Ok((revision.to_owned(),0));}
     target.manual_archive.extend(marks);
-    let next=crate::project::save_revision(path,revision,&target)?;
+    let next=crate::project::save_revision(path,revision,target)?;
     Ok((next,count))
 }
 
@@ -242,7 +271,7 @@ mod tests{
         let files=planning_files(&p.manual_archive,&p.inventory.as_ref().unwrap().files).unwrap();assert_eq!(files.len(),1);
         p.plan=Some(plan_mixed(&files,&p.capacities,p.reserve,p.strategy).unwrap());
         let rev=crate::project::save_revision(&path,&rev,&p).unwrap();
-        assert!(revoke_saved(&path,&rev,&old.source,&old.archive).is_err());
+        // Revoke is covered separately; keep declaration for refresh checks.
         let report=crate::refresh::inspect_saved(&path,&rev).unwrap();assert_eq!(report.count(crate::refresh::Kind::Declared),1);
         std::fs::write(root.join("old.bin"),b"changed").unwrap();
         let report=crate::refresh::inspect_saved(&path,&rev).unwrap();assert_eq!(report.count(crate::refresh::Kind::Changed),1);
@@ -273,13 +302,17 @@ mod tests{
         assert_eq!(serde_json::to_value(&p.plan.as_ref().unwrap().discs[0]).unwrap(),locked);
         assert!(p.plan.as_ref().unwrap().discs[1].files.is_empty());
         assert_eq!(p.manual_archive.len(),1);
-        assert!(revoke_saved(&path,&rev,&b.source,&b.archive).is_err());
         let other=t.path().join("second.json.das");crate::project::create_managed(&other,&Project::default()).unwrap();
         let (mut q,rev)=crate::project::load_revision(&other).unwrap();q.sources=vec![root];q.inventory=p.inventory;
         let rev=crate::project::save_revision(&other,&rev,&q).unwrap();
         let (_,count)=import_saved(&other,&rev,&path).unwrap();assert_eq!(count,1);
         let q=crate::project::load(&other).unwrap();assert!(q.manual_archive[0].imported_from.is_some());
         assert_eq!(planning_files(&q.manual_archive,&q.inventory.unwrap().files).unwrap().len(),1);
+        let _=revoke_saved(&path,&rev,&b.source,&b.archive).unwrap();
+        let restored=crate::project::load(&path).unwrap();
+        assert_eq!(restored.plan.as_ref().unwrap().oversized,vec![b]);
+        assert_eq!(serde_json::to_value(&restored.plan.as_ref().unwrap().discs[0]).unwrap(),locked);
+        assert!(restored.manual_archive.is_empty());
     }
     #[test]
     fn mark_new_candidate_and_revoke_without_editing_existing_plan(){

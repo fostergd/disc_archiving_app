@@ -13,6 +13,8 @@ pub struct Project {
     /// Owner declarations, not evidence of a recorder write or verification.
     #[serde(default)]
     pub manual_archive:Vec<crate::manual_archive::Mark>,
+    #[serde(default)]
+    pub media_connections:Vec<crate::media::ConnectionSettings>,
     pub extensions:Vec<String>,
     pub exclusions:Vec<String>,
     pub hash:bool,
@@ -32,12 +34,13 @@ pub struct Project {
     pub prepared_images:Vec<PathBuf>,
 }
 impl Default for Project {
-    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],manual_archive:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
+    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],manual_archive:vec![],media_connections:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
 }
 impl Project {
     pub fn validate(&self)->Result<()>{
         self.storage.validate()?;
         crate::manual_archive::validate(&self.manual_archive)?;
+        crate::media::validate_connections(&self.media_connections)?;
         let mut refresh=HashSet::new();
         for root in &self.refreshable_sources{
             if !self.sources.contains(root)||!refresh.insert(root){bail!("Refresh policy references an absent or repeated source");}
@@ -150,6 +153,44 @@ impl Drop for RevisionLock{
 /// atomic replacement. Never overwrite an externally changed revision or
 /// discard its existing recording-history identity. The lock coordinates
 /// Studio writers, not arbitrary external programs.
+
+// Prevent generic plan edits from invalidating recorded or prepared discs.
+// Permit explicit lock/unlock on an otherwise identical assignment.
+fn same_assignment(a:&Disc,b:&Disc)->bool{
+    a.number==b.number&&a.label==b.label&&a.capacity==b.capacity&&a.estimated_used==b.estimated_used&&a.files==b.files
+}
+fn present(path:&Path)->Result<bool>{
+    match std::fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}
+}
+fn protect_plan(path:&Path,old:&Project,next:&Project)->Result<()>{
+    if old.prepared_images.iter().any(|img|!next.prepared_images.contains(img)){bail!("Cannot discard prepared image references from this saved project");}
+    let Some(prior)=&old.plan else{return Ok(());};
+    let changed:Vec<_>=prior.discs.iter().filter(|d|!next.plan.as_ref().is_some_and(|p|
+        p.reserve==prior.reserve&&p.discs.iter().any(|n|same_assignment(d,n)))).collect();
+    if changed.is_empty(){return Ok(());}
+    if changed.iter().any(|d|d.locked){bail!("Unlock a pending disc separately before changing its assignment");}
+    let history=old.recording_history.as_ref().map(|l|l.snapshot()).transpose()?;
+    let mut prepared=Vec::new();
+    for path in &old.prepared_images{
+        let (receipt,_)=crate::image::load_managed_image(path)?.context("Prepared image metadata unavailable; inspect before editing plan")?;
+        prepared.push(receipt);
+    }
+    let dir=crate::image::project_image_directory(path,&old.storage)?;
+    match std::fs::symlink_metadata(&dir){
+        Ok(m) if redirected(&m)||!m.is_dir()=>bail!("Project image directory invalid"),
+        Err(e) if e.kind()!=std::io::ErrorKind::NotFound=>return Err(e.into()),_=>{}
+    }
+    for d in changed{
+        if history.as_ref().is_some_and(|h|!crate::jobs::planned_status(d,prior.reserve,&h.records,false).pending())
+            ||prepared.iter().any(|r|r.number==d.number||r.label.eq_ignore_ascii_case(&d.label)){
+            bail!("Cannot change recorded, uncertain or prepared disc {}",d.label);
+        }
+        let iso=dir.join(format!("{}.iso",d.label));
+        if present(&iso)?||present(&crate::file_kind::Kind::Manifest.normalize(&iso)?)?{bail!("Existing image or manifest protects disc {}",d.label);}
+    }
+    Ok(())
+}
+
 pub fn save_revision(path:&Path,expected:&str,p:&Project)->Result<String>{
     p.validate()?;
     let _lock=RevisionLock::acquire(path)?;
@@ -160,6 +201,7 @@ pub fn save_revision(path:&Path,expected:&str,p:&Project)->Result<String>{
     if old.recording_history.is_some()&&old.recording_history!=p.recording_history{
         bail!("Cannot replace or remove existing project recording history");
     }
+    protect_plan(path,&old,p)?;
     let bytes=serde_json::to_vec_pretty(p)?;
     if prior==bytes{return Ok(revision_token(&bytes));}
     let parent=parent_dir(path);
@@ -246,6 +288,19 @@ mod tests{
         std::fs::write(&path,&changed).unwrap();
         assert!(save_revision(&path,&updated,&sample()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(),changed);
+    }
+    #[test]fn revision_blocks_changes_to_locked_or_existing_image_assignments(){
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("project.json.das");
+        let mut p=sample();let rev=save_new_revision(&path,&p).unwrap();
+        p.plan.as_mut().unwrap().discs[0].label="CHANGED".into();
+        assert!(save_revision(&path,&rev,&p).is_err());
+        let mut p=load(&path).unwrap();p.plan.as_mut().unwrap().discs[0].locked=false;
+        let rev=save_revision(&path,&rev,&p).unwrap();
+        let dir=crate::image::project_image_directory(&path,&p.storage).unwrap();std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("DISC_001.iso"),b"existing").unwrap();
+        p.plan.as_mut().unwrap().discs[0].label="CHANGED".into();
+        assert!(save_revision(&path,&rev,&p).is_err());
+        assert_eq!(load(&path).unwrap().plan.unwrap().discs[0].label,"DISC_001");
     }
     #[test]fn revision_preserves_linked_history(){
         let dir=tempfile::tempdir().unwrap();
