@@ -235,6 +235,13 @@ impl Studio{
             self.autosave_due=None;return;
         }
         let now=std::time::Instant::now();
+        // A press and release can span multiple frames with no input events.
+        // Do not let an automatic save disable the controls mid-gesture.
+        if ctx.input(|i|i.pointer.any_down()){
+            self.autosave_due=Some(now+std::time::Duration::from_secs(1));
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            return;
+        }
         if self.autosave_due.is_none()||ctx.input(|i|!i.events.is_empty()){
             self.autosave_due=Some(now+std::time::Duration::from_secs(1));
         }
@@ -1597,17 +1604,17 @@ impl Studio{
             ui.add_enabled_ui(self.worker.is_none(),|ui|{
                 ui.horizontal_wrapped(|ui|{
                     ui.menu_button("Project",|ui|{
-                    if ui.add_enabled(!self.dirty&&self.plan.is_none()&&self.inventory.is_none(),egui::Button::new("Open project")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){self.spawn(ctx,move||{open_project_work(path)});}}
-                    if ui.button("Save project").clicked(){self.save_current_project(ctx);}
-                if ui.button("Save new project revision (Save As)").clicked(){self.save_project_dialog(ctx);}
-                    if ui.button("Close project").clicked(){self.tab=5;}
-                    if ui.add_enabled(self.plan.is_none()&&self.inventory.is_none()&&self.sources.is_empty(),egui::Button::new("Load inventory")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Source inventory",&["dai","json"]).pick_file(){
+                    if ui.add_enabled(!self.dirty&&self.plan.is_none()&&self.inventory.is_none(),egui::Button::new("Open project")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){self.spawn(ctx,move||{open_project_work(path)});}}
+                    if ui.button("Save project").clicked(){ui.close_menu();self.save_current_project(ctx);}
+                if ui.button("Save new project revision (Save As)").clicked(){ui.close_menu();self.save_project_dialog(ctx);}
+                    if ui.button("Close project").clicked(){ui.close_menu();self.tab=5;}
+                    if ui.add_enabled(self.plan.is_none()&&self.inventory.is_none()&&self.sources.is_empty(),egui::Button::new("Load inventory")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Source inventory",&["dai","json"]).pick_file(){
                         self.spawn(ctx,move||Ok(Work::Inventory(serde_json::from_reader(BufReader::new(File::open(path)?))?)));
                     }}
-                    if ui.add_enabled(self.inventory.is_some(),egui::Button::new("Save inventory")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Source inventory",&["dai"]).set_file_name("inventory.json.dai").save_file(){self.status=Kind::Inventory.normalize(&path).and_then(|path|save_new(path,self.inventory.as_ref().unwrap())).map(|_|"Inventory saved".into()).unwrap_or_else(|e|e.to_string());}}
-                    if ui.add_enabled(self.plan.is_none()&&!self.inventory_stale,egui::Button::new("Load plan")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Disc plan",&["dap","json"]).pick_file(){let inventory=self.inventory.clone();self.spawn(ctx,move||{let p:Plan=serde_json::from_reader(BufReader::new(File::open(path)?))?;editing::validate(&p)?;let project=disc_archive::project::Project{inventory,plan:Some(p.clone()),reserve:p.reserve,strategy:p.strategy,..Default::default()};project.validate()?;Ok(Work::Plan(p))});}}
-                    if ui.add_enabled(self.plan.is_some(),egui::Button::new("Save plan as")).clicked(){if let Some(path)=rfd::FileDialog::new().add_filter("Disc plan",&["dap"]).set_file_name("plan.json.dap").save_file(){let p=self.plan.as_ref().unwrap().clone();self.spawn(ctx,move||{save_new(Kind::Plan.normalize(&path)?,&p)?;Ok(Work::Exported("Plan exported; project changes remain unsaved".into()))});}}
-                    if ui.add_enabled(self.plan.is_some(),egui::Button::new("Close plan")).clicked(){self.status="Save the plan before closing; use the separate confirmation below.".into();self.tab=3;}
+                    if ui.add_enabled(self.inventory.is_some(),egui::Button::new("Save inventory")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Source inventory",&["dai"]).set_file_name("inventory.json.dai").save_file(){self.status=Kind::Inventory.normalize(&path).and_then(|path|save_new(path,self.inventory.as_ref().unwrap())).map(|_|"Inventory saved".into()).unwrap_or_else(|e|e.to_string());}}
+                    if ui.add_enabled(self.plan.is_none()&&!self.inventory_stale,egui::Button::new("Load plan")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Disc plan",&["dap","json"]).pick_file(){let inventory=self.inventory.clone();self.spawn(ctx,move||{let p:Plan=serde_json::from_reader(BufReader::new(File::open(path)?))?;editing::validate(&p)?;let project=disc_archive::project::Project{inventory,plan:Some(p.clone()),reserve:p.reserve,strategy:p.strategy,..Default::default()};project.validate()?;Ok(Work::Plan(p))});}}
+                    if ui.add_enabled(self.plan.is_some(),egui::Button::new("Save plan as")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Disc plan",&["dap"]).set_file_name("plan.json.dap").save_file(){let p=self.plan.as_ref().unwrap().clone();self.spawn(ctx,move||{save_new(Kind::Plan.normalize(&path)?,&p)?;Ok(Work::Exported("Plan exported; project changes remain unsaved".into()))});}}
+                    if ui.add_enabled(self.plan.is_some(),egui::Button::new("Close plan")).clicked(){ui.close_menu();self.status="Save the plan before closing; use the separate confirmation below.".into();self.tab=3;}
                     });
                     ui.separator();
                     ui.label("Project name");
@@ -2082,6 +2089,24 @@ mod close_lifecycle_tests{
         assert!(out.viewport_output.values().flat_map(|v|v.commands.iter()).any(|c|matches!(c,egui::ViewportCommand::Close)));
         let _=ctx.run(egui::RawInput::default(),|ctx|s.render(ctx));
         assert!(s.worker.is_none()&&!s.close_prompt);
+    }
+    #[test]
+    fn autosave_does_not_interrupt_held_pointer_gesture(){
+        let ctx=egui::Context::default();
+        let mut s=Studio::default();
+        s.dirty=true;
+        s.project_revision=Some("fixture".into());
+        s.project_path=Some("nonexistent-fixture.json.das".into());
+        let input=egui::RawInput{events:vec![egui::Event::PointerButton{
+            pos:egui::pos2(30.,30.),button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE}],..Default::default()};
+        let _=ctx.run(input,|ctx|{assert!(ctx.input(|i|i.pointer.any_down()));});
+        s.autosave_due=Some(std::time::Instant::now()-std::time::Duration::from_secs(2));
+        let _=ctx.run(egui::RawInput::default(),|ctx|{
+            assert!(ctx.input(|i|i.pointer.any_down()));
+            s.maybe_autosave(ctx);
+        });
+        assert!(s.worker.is_none()&&s.dirty);
+        assert!(s.autosave_due.is_some_and(|due|due>std::time::Instant::now()));
     }
     #[test]
     fn autosave_respects_exit_and_failed_revision_guards(){
