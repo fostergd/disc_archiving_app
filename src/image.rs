@@ -214,8 +214,16 @@ fn project_image_destination_and_recovery_are_non_destructive(){
     assert!(prepare_project_image(&project,"stale",1).is_err());
     assert_eq!(std::fs::read(&path).unwrap(),vec![0u8;2048]);
     let mut changed=p.clone();changed.plan.as_mut().unwrap().discs[0].files[0].sha256=Some("c".repeat(64));
-    let revision=crate::project::save_revision(&project,&token,&changed).unwrap();
-    assert!(prepare_project_image(&project,&revision,1).is_err());
+    // The saved-plan guard now rejects a mismatched assignment before it
+    // can invalidate a recoverable image. Also retain the manifest-level check.
+    assert!(check_planned_manifest(changed.plan.as_ref().unwrap(),&record.manifest).is_err());
+    let before=std::fs::read(&project).unwrap();
+    let manifest_before=std::fs::read(&sidecar).unwrap();
+    let error=crate::project::save_revision(&project,&token,&changed).unwrap_err();
+    assert!(error.to_string().contains("Existing image or manifest protects disc"));
+    assert_eq!(std::fs::read(&project).unwrap(),before);
+    assert_eq!(std::fs::read(&sidecar).unwrap(),manifest_before);
+    assert!(prepare_project_image(&project,&token,1).unwrap().2);
     assert_eq!(std::fs::read(&path).unwrap(),vec![0u8;2048]);
 }
 #[cfg(test)]

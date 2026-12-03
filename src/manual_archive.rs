@@ -297,7 +297,7 @@ mod tests{
         std::fs::create_dir(&image_dir).unwrap();let iso=image_dir.join("DISC_002.iso");std::fs::write(&iso,b"placeholder").unwrap();
         assert!(mark_saved(&path,&rev,&[b.clone()],"external").is_err());
         std::fs::remove_file(&iso).unwrap();
-        let rev=mark_saved(&path,&rev,&[b.clone()],"external").unwrap();
+        let origin_rev=mark_saved(&path,&rev,&[b.clone()],"external").unwrap();
         let p=crate::project::load(&path).unwrap();
         assert_eq!(serde_json::to_value(&p.plan.as_ref().unwrap().discs[0]).unwrap(),locked);
         assert!(p.plan.as_ref().unwrap().discs[1].files.is_empty());
@@ -308,7 +308,9 @@ mod tests{
         let (_,count)=import_saved(&other,&rev,&path).unwrap();assert_eq!(count,1);
         let q=crate::project::load(&other).unwrap();assert!(q.manual_archive[0].imported_from.is_some());
         assert_eq!(planning_files(&q.manual_archive,&q.inventory.unwrap().files).unwrap().len(),1);
-        let _=revoke_saved(&path,&rev,&b.source,&b.archive).unwrap();
+        // The target import must not authorize an edit to the origin.
+        assert!(revoke_saved(&path,&rev,&b.source,&b.archive).is_err());
+        let _=revoke_saved(&path,&origin_rev,&b.source,&b.archive).unwrap();
         let restored=crate::project::load(&path).unwrap();
         assert_eq!(restored.plan.as_ref().unwrap().oversized,vec![b]);
         assert_eq!(serde_json::to_value(&restored.plan.as_ref().unwrap().discs[0]).unwrap(),locked);
