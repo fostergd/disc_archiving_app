@@ -8,7 +8,7 @@ const MAX_SNAPSHOT:usize=256*1024*1024;
 const MAX_FILES:usize=500_000;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
-pub enum Kind{AddedCandidate,MissingObservation,PossibleRename,PossibleUpgrade,IdentityConflict,AvailabilityChanged}
+pub enum Kind{AddedCandidate,MissingObservation,PossibleRename,PossibleUpgrade,IdentityConflict,AvailabilityChanged,LocalMetadataChanged}
 #[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Change{
     pub kind:Kind,pub before_id:Option<u64>,pub after_id:Option<u64>,
@@ -20,7 +20,9 @@ pub struct Snapshot{
     pub observed_utc_ms:u64,pub complete:bool,pub review:Review,
     pub previous_id:Option<i64>,pub changes:Vec<Change>,pub unchanged_metadata:usize,
 }
-pub struct View{pub snapshot:Option<Snapshot>,pub stale:bool,pub identity_changed:bool}
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct PendingChange{pub observation_id:i64,pub observed_utc_ms:u64,pub change:Change}
+pub struct View{pub snapshot:Option<Snapshot>,pub snapshot_id:Option<i64>,pub unresolved:Vec<PendingChange>,pub stale:bool,pub identity_changed:bool}
 pub struct Attempt{id:i64,project:PathBuf,revision:String,settings:ConnectionSettings}
 fn timestamp()->Result<u64>{
     Ok(u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis())?)
@@ -122,18 +124,50 @@ fn success(db:&Connection,c:&ConnectionSettings)->Result<Option<(i64,String,Stri
 }
 pub fn load(project:&Path,revision:&str,c:&ConnectionSettings)->Result<View>{
     check_project(project,revision,c)?;
-    let Some(db)=open(project,false)? else{return Ok(View{snapshot:None,stale:true,identity_changed:false});};
-    let mut view=View{snapshot:None,stale:true,identity_changed:false};
+    let Some(mut db)=open(project,false)? else{return Ok(View{snapshot:None,snapshot_id:None,unresolved:vec![],stale:true,identity_changed:false});};
+    let mut view=View{snapshot:None,snapshot_id:None,unresolved:vec![],stale:true,identity_changed:false};
+    // Read one consistent database generation, including the linked historical
+    // changes. A later refresh cannot mix its rows into this review.
+    let tx=db.transaction()?;
     let fp=fingerprint(c)?;
-    let last=latest(&db,c)?;
-    if let Some((id,settings,raw))=success(&db,c)?{
+    let last=latest(&tx,c)?;
+    if let Some((id,settings,raw))=success(&tx,c)?{
         if settings==fp{
-            view.snapshot=Some(decode(raw,c)?);
+            let snapshot=decode(raw,c)?;
+            view.unresolved=unresolved(&tx,c,id,&snapshot)?;
+            view.snapshot_id=Some(id);view.snapshot=Some(snapshot);
             view.stale=!last.as_ref().is_some_and(|(n,f,state)|*n==id&&f==&fp&&*state==1);
         }else{view.identity_changed=true;}
     }
     if last.as_ref().is_some_and(|(_,f,_)|f!=&fp){view.identity_changed=true;view.stale=true;}
-    check_project(project,revision,c)?;Ok(view)
+    tx.commit()?;check_project(project,revision,c)?;Ok(view)
+}
+// No automatic acknowledgement: preserve each historical event until a
+// separate explicit resolution workflow exists. Follow only the current
+// identity chain, so a changed URL/mapping cannot inherit older claims.
+fn unresolved(db:&Connection,c:&ConnectionSettings,id:i64,snapshot:&Snapshot)->Result<Vec<PendingChange>>{
+    const MAX_EVENTS:usize=1_000_000;
+    const MAX_CHAIN:usize=10_000;
+    let mut events=Vec::new();let mut cursor=id;let mut prior=snapshot.previous_id;
+    let mut depth=0;
+    let mut append=|id:i64,s:&Snapshot|->Result<()>{
+        if s.changes.len()>MAX_EVENTS-events.len(){bail!("Unresolved media review exceeds safe event limit; history retained");}
+        events.extend(s.changes.iter().cloned().map(|change|PendingChange{observation_id:id,observed_utc_ms:s.observed_utc_ms,change}));Ok(())
+    };
+    append(id,snapshot)?;
+    while let Some(n)=prior{
+        depth+=1;
+        if depth>MAX_CHAIN||n<=0||n>=cursor{bail!("Media observation chain exceeds limit or is invalid");}
+        let raw:String=db.query_row("SELECT snapshot FROM attempts WHERE id=?1 AND instance=?2 AND settings=?3 AND state=1",
+            params![n,instance(c),fingerprint(c)?],|r|r.get(0))?;
+        let s=decode(raw,c)?;
+        append(n,&s)?;cursor=n;prior=s.previous_id;
+    }
+    // Newest observations first, order within each observation remains stable.
+    Ok(events)
+}
+pub fn page_bounds(total:usize,page:usize)->(usize,usize,usize){
+    let last=total.saturating_sub(1)/100;let page=page.min(last);(page,last,page*100)
 }
 fn change(kind:Kind,a:Option<&MediaFile>,b:Option<&MediaFile>)->Change{
     Change{kind,before_id:a.map(|v|v.file_id),after_id:b.map(|v|v.file_id),
@@ -155,6 +189,7 @@ fn compare(old:&Review,new:&Review)->(Vec<Change>,usize){
                 else if prior.bytes!=f.bytes{Some(Kind::PossibleUpgrade)}
                 else if prior.remote_path!=f.remote_path||prior.local_path!=f.local_path{Some(Kind::PossibleRename)}
                 else if prior.state!=f.state{Some(Kind::AvailabilityChanged)}
+                else if prior.modified!=f.modified{Some(Kind::LocalMetadataChanged)}
                 else{None};
             if let Some(k)=kind{changes.push(change(k,Some(prior),Some(f)));}else{same+=1;}
         }else if let Some(old_rows)=gone.get(&f.parent_id){
@@ -215,7 +250,7 @@ mod tests{
     fn file(c:&ConnectionSettings,id:u64,parent:u64,name:&str,bytes:u64)->MediaFile{
         let remote_path=format!("/tv/{name}");
         MediaFile{instance:c.instance.clone(),service:c.service,parent_id:parent,file_id:id,local_path:c.map_path(&remote_path).ok(),
-            remote_path,bytes,state:FileState::Unavailable}
+            remote_path,bytes,state:FileState::Unavailable,modified:None}
     }
     fn review(files:Vec<MediaFile>)->Review{Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}}
     struct Failed;
@@ -262,6 +297,24 @@ mod tests{
         let (changes,same)=compare(&old,&new);
         assert_eq!(same,1);assert_eq!(changes.iter().map(|v|v.kind).collect::<Vec<_>>(),vec![Kind::PossibleRename,Kind::PossibleUpgrade,Kind::PossibleUpgrade,Kind::AddedCandidate,Kind::MissingObservation]);
         assert_eq!(changes[2].before_id,Some(5));assert_eq!(changes[2].after_id,Some(6));
+    }
+    #[test]fn unresolved_events_survive_unchanged_refresh_and_reopen(){
+        let t=tempfile::tempdir().unwrap();let(p,r,c)=fixture(&t);
+        let first=begin(&p,&r,&c).unwrap();finish(&first,review(vec![])).unwrap();
+        let second=begin(&p,&r,&c).unwrap();
+        let files=(1..=205).map(|id|file(&c,id,id,&format!("file-{id}"),1)).collect::<Vec<_>>();
+        finish(&second,review(files.clone())).unwrap();
+        let third=begin(&p,&r,&c).unwrap();finish(&third,review(files)).unwrap();
+        let view=load(&p,&r,&c).unwrap();
+        assert_eq!(view.snapshot_id,Some(third.id));assert_eq!(view.unresolved.len(),205);
+        assert!(view.unresolved.iter().all(|e|e.observation_id==second.id&&e.change.kind==Kind::AddedCandidate));
+        assert_eq!(page_bounds(205,99),(2,2,200));assert_eq!(page_bounds(0,99),(0,0,0));
+    }
+    #[test]fn timestamp_change_is_not_content_proof(){
+        let t=tempfile::tempdir().unwrap();let(_,_,c)=fixture(&t);
+        let mut f=file(&c,1,1,"a",1);f.modified=Some(std::time::UNIX_EPOCH);
+        let old=review(vec![f.clone()]);f.modified=Some(std::time::UNIX_EPOCH+std::time::Duration::from_secs(1));
+        let (changes,same)=compare(&old,&review(vec![f]));assert_eq!(same,0);assert_eq!(changes[0].kind,Kind::LocalMetadataChanged);
     }
     #[test]fn foreign_database_and_invalid_review_are_not_replaced(){
         let t=tempfile::tempdir().unwrap();let(p,r,c)=fixture(&t);let path=database_path(&p).unwrap();

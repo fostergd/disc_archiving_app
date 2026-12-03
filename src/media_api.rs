@@ -49,6 +49,8 @@ pub enum FileState{Ready,Unmapped,Unavailable,SizeMismatch,Unsafe}
 pub struct MediaFile{
     pub instance:String,pub service:Service,pub parent_id:u64,pub file_id:u64,
     pub remote_path:String,pub bytes:u64,pub local_path:Option<PathBuf>,pub state:FileState,
+    #[serde(default)]
+    pub modified:Option<std::time::SystemTime>,
 }
 #[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Review{pub version:Version,pub files:Vec<MediaFile>}
@@ -71,22 +73,24 @@ pub fn detect(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Version>{
     if !supported{bail!("Application major version not yet supported");}
     Ok(Version{application:c.service.label().into(),version:ver.into(),api:version_path(c.service).into()})
 }
-fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->(Option<PathBuf>,FileState){
-    let Ok(local)=c.map_path(path) else{return (None,FileState::Unmapped);};
+fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->(Option<PathBuf>,FileState,Option<std::time::SystemTime>){
+    let Ok(local)=c.map_path(path) else{return (None,FileState::Unmapped,None);};
+    let mut modified=None;
     // Check every existing ancestor for redirects; never follow a junction/symlink
     // into another tree. No payload reads or hashes in inventory discovery.
     let ancestors:Vec<_>=local.ancestors().filter(|p|!p.as_os_str().is_empty()).collect();
     for p in ancestors.into_iter().rev(){
         let m=match std::fs::symlink_metadata(p){
-            Ok(m)=>m,Err(_)=>return (Some(local.clone()),FileState::Unavailable),
+            Ok(m)=>m,Err(_)=>return (Some(local.clone()),FileState::Unavailable,None),
         };
-        if redirected(&m){return (Some(local.clone()),FileState::Unsafe);}
+        if redirected(&m){return (Some(local.clone()),FileState::Unsafe,None);}
         if p==local{
-            if !m.is_file(){return (Some(local.clone()),FileState::Unsafe);}
-            if m.len()!=bytes{return (Some(local.clone()),FileState::SizeMismatch);}
-        }else if !m.is_dir(){return (Some(local.clone()),FileState::Unsafe);}
+            if !m.is_file(){return (Some(local.clone()),FileState::Unsafe,None);}
+            modified=m.modified().ok();
+            if m.len()!=bytes{return (Some(local.clone()),FileState::SizeMismatch,modified);}
+        }else if !m.is_dir(){return (Some(local.clone()),FileState::Unsafe,None);}
     }
-    (Some(local),FileState::Ready)
+    (Some(local),FileState::Ready,modified)
 }
 /// Only existing file resources, not wanted episodes, queue or download records.
 /// Partial failures return no snapshot: callers must retain previous inventory.
@@ -116,8 +120,8 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
                 Some(path)=>path.to_owned(),
                 None=>crate::media::relative_file_path(text(p,"path")?,text(f,"relativePath")?)?,
             };
-            let (local_path,state)=mapped(c,&path,bytes);
-            files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:id,file_id,remote_path:path,bytes,local_path,state});
+            let (local_path,state,modified)=mapped(c,&path,bytes);
+            files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:id,file_id,remote_path:path,bytes,local_path,state,modified});
         }
     }
     Ok(Review{version,files})

@@ -443,6 +443,7 @@ pub mod shared_history;
 pub mod media;
 pub mod media_api;
 pub mod media_inventory;
+pub mod media_match;
 pub mod benchmark;
 pub mod storage;
 pub mod progress;
