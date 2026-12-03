@@ -74,7 +74,8 @@ fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->(Option<PathBuf>,FileState
     let Ok(local)=c.map_path(path) else{return (None,FileState::Unmapped);};
     // Check every existing ancestor for redirects; never follow a junction/symlink
     // into another tree. No payload reads or hashes in inventory discovery.
-    for p in local.ancestors().filter(|p|!p.as_os_str().is_empty()){
+    let ancestors:Vec<_>=local.ancestors().filter(|p|!p.as_os_str().is_empty()).collect();
+    for p in ancestors.into_iter().rev(){
         let m=match std::fs::symlink_metadata(p){
             Ok(m)=>m,Err(_)=>return (Some(local.clone()),FileState::Unavailable),
         };
@@ -108,9 +109,14 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
             let owner=match c.service{Service::Sonarr=>"seriesId",Service::Radarr=>"movieId",Service::Lidarr=>"artistId"};
             if f.get(owner).is_some_and(|v|!v.is_null()&&v.as_u64()!=Some(id)){bail!("Media file parent ID mismatch");}
             let bytes=f.get("size").and_then(Value::as_u64).context("Missing media file size")?;
-            let path=text(f,"path")?;
-            let (local_path,state)=mapped(c,path,bytes);
-            files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:id,file_id,remote_path:path.into(),bytes,local_path,state});
+            // Sonarr/Radarr may expose only relativePath; Lidarr normally
+            // provides an absolute path. Never resolve against process CWD.
+            let path=match f.get("path").and_then(Value::as_str).filter(|v|!v.is_empty()){
+                Some(path)=>path.to_owned(),
+                None=>crate::media::relative_file_path(text(p,"path")?,text(f,"relativePath")?)?,
+            };
+            let (local_path,state)=mapped(c,&path,bytes);
+            files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:id,file_id,remote_path:path,bytes,local_path,state});
         }
     }
     Ok(Review{version,files})
@@ -120,7 +126,7 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
 #[path="media_windows.rs"]
 mod native;
 #[cfg(windows)]
-pub use native::{store_key,load_key,delete_key,WindowsGet};
+pub use native::{store_key,load_key,delete_key,prompt_and_store_key,WindowsGet};
 
 #[cfg(test)]
 mod tests{
@@ -164,6 +170,26 @@ mod tests{
             assert_eq!(result.files[0].parent_id,7);assert_eq!(result.files[0].file_id,1);
             assert!(mock.items.is_empty());
         }
+    }
+    #[test]fn relative_file_paths_require_safe_absolute_parent(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("Show")).unwrap();std::fs::write(root.join("Show/episode.bin"),b"abc").unwrap();
+        let c=config(Service::Sonarr,&root);
+        for rel in ["episode.bin","../escape.bin","/absolute.bin","C:/escape.bin","CON.bin","a//b"]{
+            let mut mock=Mock{items:vec![
+                (Request::Status,json!({"appName":"Sonarr","version":"4.0"})),
+                (Request::Parents,json!([{"id":7,"path":"/library/Show"}])),
+                (Request::Files(7),json!([{"id":1,"relativePath":rel,"size":3}]))
+            ].into()};
+            let result=inventory(&c,&mut mock);
+            if rel=="episode.bin"{let result=result.unwrap();assert_eq!(result.files[0].state,FileState::Ready);assert_eq!(result.files[0].remote_path,"/library/Show/episode.bin");}
+            else{assert!(result.is_err());}
+        }
+        for parent in ["relative","/library/../outside"]{
+            assert!(crate::media::relative_file_path(parent,"file.bin").is_err());
+        }
+        assert_eq!(crate::media::relative_file_path("C:\\Movies\\Title","movie.mkv").unwrap(),"C:/Movies/Title/movie.mkv");
+        assert_eq!(crate::media::relative_file_path("//host/share/Artist","Album\\track.flac").unwrap(),"//host/share/Artist/Album/track.flac");
     }
     #[test]fn wrong_service_unknown_version_duplicate_and_partial_inventory_fail_closed(){
         let t=tempfile::tempdir().unwrap();let c=config(Service::Sonarr,t.path());

@@ -16,6 +16,13 @@ extern "system"{
     fn CredDeleteW(target:*const u16,kind:u32,flags:u32)->Bool;
     fn CredFree(p:*mut c_void);
 }
+#[repr(C)]
+struct CredUiInfo{size:u32,parent:Handle,message:*const u16,caption:*const u16,banner:Handle}
+#[link(name="credui")]
+extern "system"{
+    fn CredUIPromptForCredentialsW(info:*const CredUiInfo,target:*const u16,reserved:*mut c_void,error:u32,
+        username:*mut u16,username_len:u32,password:*mut u16,password_len:u32,save:*mut Bool,flags:u32)->u32;
+}
 #[link(name="winhttp")]
 extern "system"{
     fn WinHttpOpen(agent:*const u16,access:u32,proxy:*const u16,bypass:*const u16,flags:u32)->Handle;
@@ -51,12 +58,44 @@ pub fn load_key(c:&ConnectionSettings)->Result<ApiKey>{
     success(unsafe{CredReadW(t.as_ptr(),1,0,&mut p)},"No accessible API key for this connection")?;
     if p.is_null(){bail!("Invalid credential response");}
     struct Owned(*mut Credential);
-    impl Drop for Owned{fn drop(&mut self){unsafe{CredFree(self.0.cast());}}}
+    impl Drop for Owned{fn drop(&mut self){unsafe{
+        let value=&*self.0;
+        if !value.blob.is_null()&&value.blob_size<=256{for i in 0..value.blob_size as usize{std::ptr::write_volatile(value.blob.add(i),0);}}
+        CredFree(self.0.cast());
+    }}}
     let guard=Owned(p);
     let value=unsafe{&*guard.0};
     if value.blob.is_null()||value.blob_size==0||value.blob_size>256{bail!("Invalid stored API key");}
     let bytes=unsafe{std::slice::from_raw_parts(value.blob,value.blob_size as usize)};
     ApiKey::new(std::str::from_utf8(bytes).map_err(|_|anyhow::anyhow!("Invalid stored API key"))?)
+}
+/// The OS password field is deliberately outside egui's text editing,
+/// selection, copy and undo history. The dialog itself never persists a key.
+/// Return false on cancel without replacing an existing credential.
+pub fn prompt_and_store_key(c:&ConnectionSettings)->Result<bool>{
+    let _=endpoint(c,true)?;
+    let mut prompt_target=target(c)?;prompt_target.pop();
+    prompt_target.extend("/Prompt".encode_utf16());prompt_target.push(0);
+    let caption=wide("Disc Archive Studio - media API key");
+    let message=wide(&format!("Enter the {} API key for {} in the password field. Do not enter your Windows password. OK stores the key in your Windows Credential Manager.",c.service.label(),c.base_url));
+    let info=CredUiInfo{size:std::mem::size_of::<CredUiInfo>() as u32,parent:null_mut(),message:message.as_ptr(),caption:caption.as_ptr(),banner:null_mut()};
+    let mut user=[0u16;514];let label=wide("Media API key");user[..label.len()].copy_from_slice(&label);
+    struct Password([u16;257]);
+    impl Drop for Password{fn drop(&mut self){for b in &mut self.0{unsafe{std::ptr::write_volatile(b,0)}}}}
+    let mut password=Password([0;257]);let mut save=0;
+    // DO_NOT_PERSIST | ALWAYS_SHOW_UI | GENERIC_CREDENTIALS | KEEP_USERNAME
+    let result=unsafe{CredUIPromptForCredentialsW(&info,prompt_target.as_ptr(),null_mut(),0,user.as_mut_ptr(),user.len() as u32,
+        password.0.as_mut_ptr(),password.0.len() as u32,&mut save,0x2|0x80|0x40000|0x100000)};
+    if result==1223{return Ok(false);}
+    if result!=0{bail!("Windows credential entry dialog failed");}
+    let n=password.0.iter().position(|b|*b==0).context("Invalid API key length")?;
+    let mut key=ApiKey(Vec::with_capacity(n));
+    for &b in &password.0[..n]{
+        if b>127||!(b as u8).is_ascii_alphanumeric()&&b!=45&&b!=95{bail!("Invalid API key format");}
+        key.0.push(b as u8);
+    }
+    if key.0.is_empty(){bail!("Invalid API key format");}
+    store_key(c,&key)?;Ok(true)
 }
 pub fn delete_key(c:&ConnectionSettings)->Result<()>{
     let t=target(c)?;success(unsafe{CredDeleteW(t.as_ptr(),1,0)},"Windows Credential Manager could not remove the API key")
@@ -84,7 +123,7 @@ fn endpoint(c:&ConnectionSettings,allow_http:bool)->Result<Endpoint>{
     let port=port.map(|p|p.parse::<u16>().ok().filter(|p|*p!=0).context("Invalid server port")).transpose()?.unwrap_or(if https{443}else{80});
     Ok(Endpoint{host:host.into(),port,base:if base.trim_end_matches('/').is_empty(){String::new()}else{format!("/{}",base.trim_end_matches('/'))},https})
 }
-pub struct WindowsGet{service:Service,ep:Endpoint,key:ApiKey,session:Internet}
+pub struct WindowsGet{service:Service,ep:Endpoint,key:ApiKey,session:Internet,started:std::time::Instant}
 impl WindowsGet{
     /// Explicit HTTP opt-in is per invocation, never silently inferred.
     pub fn new(c:&ConnectionSettings,key:ApiKey,allow_http:bool)->Result<Self>{
@@ -92,12 +131,13 @@ impl WindowsGet{
         // Direct connection, no implicit proxy or alternate destination.
         let session=Internet::new(unsafe{WinHttpOpen(wide("DiscArchiveStudio").as_ptr(),1,null(),null(),0)})?;
         success(unsafe{WinHttpSetTimeouts(session.0,5000,5000,10000,15000)},"Could not configure HTTP timeouts")?;
-        Ok(Self{service:c.service,ep,key,session})
+        Ok(Self{service:c.service,ep,key,session,started:std::time::Instant::now()})
     }
 }
 impl GetTransport for WindowsGet{
     fn get(&mut self,r:Request)->Result<Vec<u8>>{
         if matches!(r,Request::Files(0)){bail!("Invalid file request");}
+        if self.started.elapsed()>std::time::Duration::from_secs(300){bail!("Media API review exceeded time limit");}
         let connection=Internet::new(unsafe{WinHttpConnect(self.session.0,wide(&self.ep.host).as_ptr(),self.ep.port,0)})?;
         let path=wide(&format!("{}{}",self.ep.base,r.path(self.service)));
         let request=Internet::new(unsafe{WinHttpOpenRequest(connection.0,wide("GET").as_ptr(),path.as_ptr(),null(),null(),null(),if self.ep.https{0x00800000}else{0})})?;
@@ -105,8 +145,11 @@ impl GetTransport for WindowsGet{
         // Normal Schannel certificate and hostname checks are not overridden.
         let disable:u32=1|2|4;
         success(unsafe{WinHttpSetOption(request.0,63,(&disable as *const u32).cast(),4)},"Could not disable HTTP redirection and ambient authentication")?;
+        let high:u32=2;
+        success(unsafe{WinHttpSetOption(request.0,77,(&high as *const u32).cast(),4)},"Could not disable automatic logon")?;
         // Construct header directly in a single owned UTF-16 buffer.
-        let mut headers:Vec<u16>="Accept: application/json\r\nX-Api-Key: ".encode_utf16().collect();
+        let mut headers:Vec<u16>=Vec::with_capacity(64+self.key.0.len());
+        headers.extend("Accept: application/json\r\nX-Api-Key: ".encode_utf16());
         headers.extend(self.key.as_str().encode_utf16());headers.extend("\r\n".encode_utf16());
         let sent=unsafe{WinHttpSendRequest(request.0,headers.as_ptr(),headers.len() as u32,null_mut(),0,0,0)};
         for b in &mut headers{unsafe{std::ptr::write_volatile(b,0)}}

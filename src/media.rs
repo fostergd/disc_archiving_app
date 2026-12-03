@@ -32,7 +32,15 @@ fn remote(path:&str)->Result<(String,Vec<String>,bool)>{
     Ok((prefix,parts,fold))
 }
 fn equal(a:&str,b:&str,fold:bool)->bool{if fold{a.to_lowercase()==b.to_lowercase()}else{a==b}}
+pub(crate) fn relative_file_path(parent:&str,relative:&str)->Result<String>{
+    remote(parent)?;
+    let rel=relative.replace('\\',"/");
+    if rel.split('/').any(|part|!valid_component(part)){bail!("Unsafe relative media file path");}
+    let joined=format!("{}/{}",parent.replace('\\',"/").trim_end_matches('/'),rel);
+    remote(&joined)?;Ok(joined)
+}
 fn base_url(s:&str)->Result<()>{
+    if s.len()>2048{bail!("Server URL exceeds length limit");}
     let rest=s.strip_prefix("https://").or_else(||s.strip_prefix("http://")).context("Use http:// or https://")?;
     if s.trim()!=s||s.chars().any(|c|c.is_whitespace()||c.is_control()||matches!(c,'@'|'?'|'#'|'\\'|'%')){bail!("URL must not contain credentials, query, fragment or escaped components");}
     let mut parts=rest.split('/');
