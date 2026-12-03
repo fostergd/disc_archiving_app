@@ -50,7 +50,7 @@ fn candidate(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64,p:&
     if view.historical.iter().any(|e|e.change.kind!=inv::Kind::AddedCandidate&&(e.change.before_id==Some(file_id)||e.change.after_id==Some(file_id))){
         bail!("Selected identity has unresolved version or availability changes");
     }
-    if p.media_provenance.iter().any(|pr|pr.settings.instance.eq_ignore_ascii_case(&c.instance)&&pr.settings.service==c.service&&pr.file_id==file_id){
+    if p.media_provenance.iter().any(|pr|pr.settings.instance.eq_ignore_ascii_case(&c.instance)&&pr.file_id==file_id){
         bail!("Media identity already accepted; inspect version provenance instead of appending it again");
     }
     let (source,modified)=media_match::checked_file(file)?;
@@ -261,6 +261,53 @@ mod tests{
         assert!(crate::project::save_revision(&project,&latest,&p).is_err());
         assert_eq!(serde_json::to_value(&plan.discs[0]).unwrap(),original);assert_eq!(plan.discs.len(),2);assert_eq!(plan.discs[1].files.len(),1);
         assert!(apply(&project,&proposal).is_err());
+    }
+    #[test]fn cross_instance_batch_rejects_duplicate_content_and_retains_both_identities(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        let mut connections=vec![];
+        for instance in ["a","b"]{
+            let local=root.join(instance);std::fs::create_dir(&local).unwrap();
+            connections.push(ConnectionSettings{instance:instance.into(),service:Service::Sonarr,base_url:format!("https://{instance}.invalid"),
+                mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local}]});
+        }
+        let project=root.join("batch.json.das");let mut p=crate::project::Project::default();p.media_connections=connections.clone();
+        crate::project::create_managed(&project,&p).unwrap();let(_,rev)=crate::project::load_revision(&project).unwrap();
+        let mut selections=vec![];
+        for (i,c) in connections.iter().enumerate(){
+            let path=c.mappings[0].local_root.join("one.bin");
+            std::fs::write(&path,if i==0{b"abc"}else{b"def"}).unwrap();
+            let duplicate=c.mappings[0].local_root.join("two.bin");std::fs::write(&duplicate,b"abc").unwrap();
+            let files=[(1,path),(2,duplicate)].into_iter().map(|(file_id,local_path)|MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id,
+                remote_path:format!("/tv/{}",local_path.file_name().unwrap().to_string_lossy()),bytes:3,state:FileState::Ready,
+                modified:Some(std::fs::metadata(&local_path).unwrap().modified().unwrap()),local_path:Some(local_path)}).collect();
+            let attempt=inv::begin(&project,&rev,c).unwrap();inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
+            let id=inv::load(&project,&rev,c).unwrap().snapshot_id.unwrap();
+            for file in 1..=2{inv::review_and_store(&project,&rev,c,id,file,None).unwrap();}
+            selections.push(Selection{settings:c.clone(),observation_id:id,file_id:1});
+        }
+        let mut duplicate=selections.clone();duplicate[1].file_id=2;
+        let before=std::fs::read(&project).unwrap();assert!(propose_selections(&project,&rev,&duplicate).is_err());
+        let proposal=propose_selections(&project,&rev,&selections).unwrap();
+        assert_eq!(proposal.selections.len(),2);assert_eq!(std::fs::read(&project).unwrap(),before);
+        apply(&project,&proposal).unwrap();let p=crate::project::load(&project).unwrap();
+        assert_eq!(p.media_provenance.len(),2);assert_ne!(p.media_provenance[0].settings.instance,p.media_provenance[1].settings.instance);
+    }
+    #[test]fn legacy_binding_requires_unique_checksum_and_preserves_old_assignment(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        let local=root.join("media");std::fs::create_dir(&local).unwrap();let path=local.join("old.bin");std::fs::write(&path,b"abc").unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local}]};
+        let entry=Entry{source:path.clone(),archive:"Media/tv/1/1/old.bin".into(),bytes:3,sha256:Some(format!("{:x}",Sha256::digest(b"abc")))};
+        let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];p.media_appended=vec![entry.clone()];
+        p.inventory=Some(Inventory{files:vec![entry.clone()],..Default::default()});p.plan=Some(plan_mixed(&[entry],&p.capacities,p.reserve,p.strategy).unwrap());
+        let old_plan=serde_json::to_value(&p.plan).unwrap();let project=root.join("legacy.json.das");let rev=crate::project::save_new_revision(&project,&p).unwrap();
+        let attempt=inv::begin(&project,&rev,&c).unwrap();
+        inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files:vec![MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:1,remote_path:"/tv/old.bin".into(),bytes:3,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(&path).unwrap().modified().unwrap())}]}).unwrap();
+        let id=inv::load(&project,&rev,&c).unwrap().snapshot_id.unwrap();let selection=Selection{settings:c,observation_id:id,file_id:1};
+        assert!(bind_legacy(&project,&rev,&selection).is_err());
+        assert_eq!(review_version(&project,&rev,&selection,None).unwrap().state,VersionState::LegacyAssociation);
+        let next=bind_legacy(&project,&rev,&selection).unwrap();let p=crate::project::load(&project).unwrap();
+        assert_eq!(serde_json::to_value(&p.plan).unwrap(),old_plan);assert!(p.media_provenance[0].recovered);
+        assert!(bind_legacy(&project,&next,&selection).is_err());
     }
     #[test]fn initial_media_batch_and_duplicate_hold_are_atomic(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();

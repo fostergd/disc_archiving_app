@@ -23,7 +23,7 @@ pub struct Snapshot{
 #[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct PendingChange{pub observation_id:i64,pub observed_utc_ms:u64,pub change:Change}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct AuditRow{pub sequence:i64,pub revision:String,pub utc_ms:u64,pub observation_id:i64,pub acknowledged:bool}
+pub struct AuditRow{pub sequence:i64,pub revision:String,pub utc_ms:u64,pub observation_id:i64,pub acknowledged:bool,pub kind:Kind,pub before_id:Option<u64>,pub after_id:Option<u64>}
 pub struct View{pub snapshot:Option<Snapshot>,pub snapshot_id:Option<i64>,pub unresolved:Vec<PendingChange>,pub historical:Vec<PendingChange>,pub baseline_ids:HashSet<u64>,pub audit:Vec<AuditRow>,pub stale:bool,pub identity_changed:bool}
 pub struct Attempt{id:i64,project:PathBuf,revision:String,settings:ConnectionSettings}
 fn timestamp()->Result<u64>{
@@ -193,7 +193,7 @@ fn audit_rows(db:&Connection,c:&ConnectionSettings,events:&[PendingChange])->Res
             let raw:String=row.get(2)?;
             let (revision,utc_ms,stored,acknowledged):(String,u64,PendingChange,bool)=serde_json::from_str(&raw)?;
             if &stored!=*event{bail!("Invalid acknowledgement audit identity");}
-            result.push(AuditRow{sequence:row.get(0)?,revision,utc_ms,observation_id:stored.observation_id,acknowledged});
+            result.push(AuditRow{sequence:row.get(0)?,revision,utc_ms,observation_id:stored.observation_id,acknowledged,kind:stored.change.kind,before_id:stored.change.before_id,after_id:stored.change.after_id});
         }
     }
     Ok(result)

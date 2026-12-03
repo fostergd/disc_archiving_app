@@ -131,6 +131,13 @@ pub fn inspect(project:&Path,revision:&str,c:&ConnectionSettings,observation_id:
 mod tests{
     use super::*;
     use crate::{media::{Service,Mapping},media_api::{Version,Review},media_inventory as inv};
+    #[test]fn physical_identity_detects_hardlinks_when_available(){
+        let t=tempfile::tempdir().unwrap();let a=t.path().join("a.bin");let b=t.path().join("b.bin");let c=t.path().join("c.bin");
+        std::fs::write(&a,b"abc").unwrap();std::fs::write(&c,b"abc").unwrap();std::fs::hard_link(&a,&b).unwrap();
+        let first=file_identity(&a).unwrap();let alias=file_identity(&b).unwrap();
+        assert_eq!(first,alias);
+        if let Some(id)=first{assert_ne!(file_identity(&c).unwrap(),Some(id));}
+    }
     #[test]fn selected_checksum_matches_declared_content_and_detects_overlap_without_mutating_project(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
         let media=root.join("media");std::fs::create_dir(&media).unwrap();
