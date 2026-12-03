@@ -5,6 +5,9 @@ use crate::{media::ConnectionSettings,media_api::{Review,MediaFile,FileState}};
 use rusqlite::{Connection,OpenFlags,OptionalExtension,params};
 const APP:i64=0x4441534d;
 const MAX_SNAPSHOT:usize=256*1024*1024;
+// A bounded review may refuse a very large history; never truncate it or
+// infer that an omitted observation was resolved.
+const MAX_HISTORY_READ:usize=1024*1024*1024;
 const MAX_FILES:usize=500_000;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
@@ -161,7 +164,7 @@ fn unresolved(db:&Connection,c:&ConnectionSettings,id:i64,snapshot:&Snapshot)->R
     const MAX_EVENTS:usize=1_000_000;
     const MAX_CHAIN:usize=10_000;
     let mut events=Vec::new();let mut cursor=id;let mut prior=snapshot.previous_id;
-    let mut depth=0;let mut baseline=HashSet::new();
+    let mut depth=0;let mut baseline=HashSet::new();let mut decoded_bytes=0usize;let fp=fingerprint(c)?;let inst=instance(c);
     if prior.is_none(){baseline.extend(snapshot.review.files.iter().map(|f|f.file_id));}
     let mut append=|id:i64,s:&Snapshot|->Result<()>{
         if s.changes.len()>MAX_EVENTS-events.len(){bail!("Unresolved media review exceeds safe event limit; history retained");}
@@ -172,7 +175,9 @@ fn unresolved(db:&Connection,c:&ConnectionSettings,id:i64,snapshot:&Snapshot)->R
         progress::checkpoint()?;depth+=1;
         if depth>MAX_CHAIN||n<=0||n>=cursor{bail!("Media observation chain exceeds limit or is invalid");}
         let raw:String=db.query_row("SELECT snapshot FROM attempts WHERE id=?1 AND instance=?2 AND settings=?3 AND state=1",
-            params![n,instance(c),fingerprint(c)?],|r|r.get(0))?;
+            params![n,inst,fp],|r|r.get(0))?;
+        decoded_bytes=decoded_bytes.saturating_add(raw.len());
+        if decoded_bytes>MAX_HISTORY_READ{bail!("Historical review exceeds safe read budget; history retained");}
         let s=decode(raw,c)?;
         append(n,&s)?;cursor=n;prior=s.previous_id;
         if prior.is_none(){baseline.extend(s.review.files.iter().map(|f|f.file_id));}
@@ -205,6 +210,10 @@ pub fn project_audit(project:&Path,rev:&str)->Result<Vec<AuditRow>>{
     let exists=tx.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='acknowledgement_log'",[],|r|r.get::<_,i64>(0)).optional()?.is_some();
     if !exists{return Ok(vec![]);}
     let mut result=vec![];
+    let mut decoded_bytes=0usize;
+    // Keep only one observation in memory. Adjacent actions concerning that
+    // observation reuse it; other observations are subject to the read budget.
+    let mut cached:Option<(i64,Snapshot)>=None;
     {
         let mut q=tx.prepare("SELECT id,identity,payload FROM acknowledgement_log ORDER BY id DESC")?;
         let mut rows=q.query([])?;
@@ -213,9 +222,13 @@ pub fn project_audit(project:&Path,rev:&str)->Result<Vec<AuditRow>>{
             if result.len()>=1_000_000{bail!("Project audit exceeds safe review limit");}
             let key:String=row.get(1)?;let raw:String=row.get(2)?;
             let (revision,utc_ms,event,acknowledged):(String,u64,PendingChange,bool)=serde_json::from_str(&raw)?;
-            let snapshot_raw:String=tx.query_row("SELECT snapshot FROM attempts WHERE id=?1 AND state=1",params![event.observation_id],|r|r.get(0))?;
-            if snapshot_raw.len()>MAX_SNAPSHOT{bail!("Snapshot exceeds limit");}
-            let snapshot:Snapshot=serde_json::from_str(&snapshot_raw)?;
+            if cached.as_ref().is_none_or(|(id,_)|*id!=event.observation_id){
+                let snapshot_raw:String=tx.query_row("SELECT snapshot FROM attempts WHERE id=?1 AND state=1",params![event.observation_id],|r|r.get(0))?;
+                decoded_bytes=decoded_bytes.saturating_add(snapshot_raw.len());
+                if snapshot_raw.len()>MAX_SNAPSHOT||decoded_bytes>MAX_HISTORY_READ{bail!("Audit exceeds safe read budget; history retained");}
+                cached=Some((event.observation_id,serde_json::from_str(&snapshot_raw)?));
+            }
+            let snapshot=&cached.as_ref().unwrap().1;
             let c=&snapshot.settings;let fp=fingerprint(c)?;
             if fp!=snapshot.settings_sha256||!snapshot.complete||snapshot.observed_utc_ms!=event.observed_utc_ms||!snapshot.changes.contains(&event.change)||event_key(c,&event)?!=key{bail!("Audit observation identity mismatch");}
             result.push(AuditRow{instance:c.instance.clone(),settings_sha256:fp,sequence:row.get(0)?,revision,utc_ms,observation_id:event.observation_id,acknowledged,kind:event.change.kind,before_id:event.change.before_id,after_id:event.change.after_id});
@@ -380,6 +393,36 @@ mod tests{
     fn review(files:Vec<MediaFile>)->Review{Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}}
     struct Failed;
     impl GetTransport for Failed{fn get(&mut self,_:Request)->Result<Vec<u8>>{bail!("Synthetic unavailable")}}
+    #[test]fn cancelled_refresh_retains_previous_complete_observation(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        struct CancelAfterStatus(Arc<AtomicBool>);
+        impl GetTransport for CancelAfterStatus{
+            fn get(&mut self,r:Request)->Result<Vec<u8>>{
+                assert_eq!(r,Request::Status);self.0.store(true,Ordering::Relaxed);
+                Ok(br#"{"appName":"Sonarr","version":"4.0.0"}"#.to_vec())
+            }
+        }
+        let t=tempfile::tempdir().unwrap();let(p,r,c)=fixture(&t);
+        let first=begin(&p,&r,&c).unwrap();let saved=finish(&first,review(vec![file(&c,1,1,"old",3)])).unwrap();
+        let next=begin(&p,&r,&c).unwrap();let flag=Arc::new(AtomicBool::new(false));
+        let mut transport=CancelAfterStatus(flag.clone());
+        let err=progress::cancellable(flag,||refresh(&next,&mut transport)).err().unwrap();
+        assert!(err.to_string().contains("cancelled"));
+        let view=load(&p,&r,&c).unwrap();assert!(view.stale);assert!(view.snapshot.unwrap()==saved);
+        assert!(finish(&next,review(vec![])).is_err());
+        let final_attempt=begin(&p,&r,&c).unwrap();finish(&final_attempt,saved.review).unwrap();
+        assert!(!load(&p,&r,&c).unwrap().stale);
+    }
+    #[test]fn large_synthetic_delta_is_complete_and_paginated(){
+        let t=tempfile::tempdir().unwrap();let(_,_,c)=fixture(&t);
+        let old=review((1..=10000).map(|id|file(&c,id,id,&format!("old-{id}"),3)).collect());
+        let new=review((5001..=15000).map(|id|file(&c,id,id,&format!("old-{id}"),3)).collect());
+        let(changes,same)=compare(&old,&new);
+        assert_eq!(same,5000);assert_eq!(changes.len(),10000);
+        assert_eq!(changes.iter().filter(|x|x.kind==Kind::AddedCandidate).count(),5000);
+        assert_eq!(changes.iter().filter(|x|x.kind==Kind::MissingObservation).count(),5000);
+        assert_eq!(page_bounds(changes.len(),usize::MAX),(99,99,9900));
+    }
     #[test]fn persistent_snapshots_keep_previous_on_failure_and_reject_late_completion(){
         let t=tempfile::tempdir().unwrap();let (p,r,c)=fixture(&t);
         let before=std::fs::read(&p).unwrap();

@@ -1943,6 +1943,13 @@ impl Studio{
                             for pending in visible.iter().skip(self.media_change_page*100).take(100){
                                 let d=&pending.change;
                                 ui.label(format!("Observation {} | {:?}: {} -> {}",pending.observation_id,d.kind,d.before_path.as_deref().unwrap_or("-"),d.after_path.as_deref().unwrap_or("-")));
+                                if d.kind==disc_archive::media_inventory::Kind::MissingObservation{
+                                    if let (Some(file_id),Some(observation_id))=(d.before_id,self.media_observation_id){
+                                        if !review.files.iter().any(|f|f.file_id==file_id)&&ui.add_enabled(saved&&!self.media_result_stale,egui::Button::new("Review missing media (no deletion)")).clicked(){
+                                            version_request=Some((disc_archive::media_append::Selection{settings:settings.clone(),observation_id,file_id},false));
+                                        }
+                                    }
+                                }
                                 let ack=self.media_unresolved.contains(pending);
                                 if ui.add_enabled(saved&&!self.media_result_stale&&self.media_ack_confirm,egui::Button::new(if ack{"Acknowledge this event"}else{"Reverse acknowledgement"})).clicked(){ack_request=Some((settings.clone(),pending.clone(),ack));}
                             }

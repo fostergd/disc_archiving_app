@@ -8,6 +8,9 @@ pub struct Provenance{
     /// A recovered association attests current matching content, not the original historical observation.
     #[serde(default,skip_serializing_if="is_false")]
     pub recovered:bool,
+    /// Prior accepted archive identity, not a claim that its source is still present.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub supersedes:Option<String>,
 }
 fn is_false(v:&bool)->bool{!*v}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -81,7 +84,7 @@ fn candidate(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64,p:&
         if overlaps(&Entry{source:f.source.clone(),archive:f.archive.clone(),bytes:f.bytes,sha256:Some(f.sha256.clone())}){bail!("Historical manifest overlaps candidate");}
     }}}
     let provenance=Provenance{entry:entry.clone(),settings:c.clone(),observation_id:id,parent_id:file.parent_id,file_id,
-        remote_path:file.remote_path.clone(),modified,reviewed_utc_ms:evidence.reviewed_utc_ms,recovered:false};
+        remote_path:file.remote_path.clone(),modified,reviewed_utc_ms:evidence.reviewed_utc_ms,recovered:false,supersedes:None};
     Ok((evidence,refresh::Addition{entry,modified},provenance))
 }
 pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)->Result<Proposal>{
@@ -204,13 +207,32 @@ fn version_from_receipt(project:&Path,rev:&str,s:&Selection,receipt:&inv::SavedE
     let hash=&receipt.report.sha256;
     let same_content=|e:&Entry|e.bytes==f.bytes&&e.sha256.as_ref().is_some_and(|h|h.eq_ignore_ascii_case(hash));
     let same_path=|e:&Entry|media_match::path_key(&e.source)==media_match::path_key(&local);
-    let identity:Vec<_>=p.media_provenance.iter().chain(p.media_relocations.iter().map(|r|&r.observed)).filter(|pr|pr.settings.instance.eq_ignore_ascii_case(&s.settings.instance)&&pr.file_id==s.file_id).collect();
     let active=active_entries(&p.media_appended,&p.media_relocations)?;
-    let mut identity:Vec<_>=identity.into_iter().filter(|pr|active.contains(&pr.entry)).collect();
+    let all=p.media_provenance.iter().chain(p.media_relocations.iter().map(|r|&r.observed))
+        .filter(|pr|pr.settings.instance.eq_ignore_ascii_case(&s.settings.instance)&&active.contains(&pr.entry)).collect::<Vec<_>>();
+    let mut identity:Vec<_>=all.iter().copied().filter(|pr|pr.file_id==s.file_id).collect();
+    let mut ambiguous_replacement=false;
+    if identity.is_empty(){
+        let links=view.historical.iter().filter(|e|e.change.after_id==Some(s.file_id)&&e.change.before_id.is_some_and(|id|id!=s.file_id)).collect::<Vec<_>>();
+        if !links.is_empty(){
+            if links.len()!=1||links[0].change.kind!=inv::Kind::PossibleUpgrade{ambiguous_replacement=true;}
+            else{
+                let link=links[0];let old_id=link.change.before_id.unwrap();
+                let conflict=view.historical.iter().any(|e|e.observation_id>=link.observation_id&&
+                    e.observation_id!=link.observation_id&&e.change.kind==inv::Kind::IdentityConflict&&
+                    (e.change.before_id==Some(old_id)||e.change.after_id==Some(s.file_id)));
+                if conflict||snapshot.review.files.iter().any(|v|v.file_id==old_id){ambiguous_replacement=true;}
+                else{
+                    identity=all.iter().copied().filter(|pr|pr.file_id==old_id&&pr.settings==s.settings&&pr.parent_id==f.parent_id&&pr.observation_id<link.observation_id).collect();
+                    if identity.is_empty(){ambiguous_replacement=true;}
+                }
+            }
+        }
+    }
     identity.sort_by_key(|pr|pr.observation_id);
     let legacy:Vec<_>=p.media_appended.iter().filter(|e|!p.media_provenance.iter().any(|pr|&pr.entry==*e)&&same_path(e)&&same_content(e)).collect();
     let mut prior=Vec::new();
-    let state=if legacy.len()>1||(!identity.is_empty()&&!legacy.is_empty())||
+    let state=if ambiguous_replacement||legacy.len()>1||(!identity.is_empty()&&!legacy.is_empty())||
         (identity.len()>1&&identity[identity.len()-1].observation_id==identity[identity.len()-2].observation_id){VersionState::Ambiguous}
     else if let Some(pr)=identity.last(){
         prior.push(pr.entry.archive.clone());
@@ -235,7 +257,7 @@ pub fn bind_legacy(project:&Path,rev:&str,s:&Selection)->Result<String>{
     let snapshot=view.snapshot.context("Missing observation")?;
     let f=snapshot.review.files.iter().find(|f|f.file_id==s.file_id).context("File absent")?;
     let (_,modified)=media_match::checked_file(f)?;
-    p.media_provenance.push(Provenance{entry,settings:s.settings.clone(),observation_id:s.observation_id,parent_id:f.parent_id,file_id:s.file_id,remote_path:f.remote_path.clone(),modified,reviewed_utc_ms:receipt.reviewed_utc_ms,recovered:true});
+    p.media_provenance.push(Provenance{entry,settings:s.settings.clone(),observation_id:s.observation_id,parent_id:f.parent_id,file_id:s.file_id,remote_path:f.remote_path.clone(),modified,reviewed_utc_ms:receipt.reviewed_utc_ms,recovered:true,supersedes:None});
     crate::project::save_revision(project,rev,&p)
 }
 
@@ -257,6 +279,9 @@ pub fn propose_version(project:&Path,rev:&str,s:&Selection)->Result<VersionPropo
     let snapshot=view.snapshot.context("Missing observation")?;
     let f=snapshot.review.files.iter().find(|f|f.file_id==s.file_id).context("File absent")?;
     let (source,modified)=media_match::checked_file(f)?;
+    if media_match::path_key(&prior.source)==media_match::path_key(&source){
+        bail!("Same-path version replacement is held: preserve the original source or use separately reviewed historical recovery");
+    }
     if fresh.folder_overlap||fresh.other_mapping_overlap||fresh.planned_overlap||fresh.same_snapshot_alias||fresh.unresolved_roots!=0{
         bail!("Version source overlap requires separate reconciliation");
     }
@@ -295,7 +320,7 @@ pub fn propose_version(project:&Path,rev:&str,s:&Selection)->Result<VersionPropo
         (next,discs,unassigned)
     };
     let observed=Provenance{entry:next.clone(),settings:s.settings.clone(),observation_id:s.observation_id,parent_id:f.parent_id,file_id:f.file_id,
-        remote_path:f.remote_path.clone(),modified,reviewed_utc_ms:receipt.reviewed_utc_ms,recovered:false};
+        remote_path:f.remote_path.clone(),modified,reviewed_utc_ms:receipt.reviewed_utc_ms,recovered:false,supersedes:Some(prior.archive.clone())};
     Ok(VersionProposal{revision:rev.into(),selection:s.clone(),receipt,prior,next,observed,relocate,new_discs,unassigned})
 }
 pub fn apply_version(project:&Path,proposal:&VersionProposal)->Result<String>{
@@ -420,6 +445,55 @@ mod tests{
         let next=bind_legacy(&project,&rev,&selection).unwrap();let p=crate::project::load(&project).unwrap();
         assert_eq!(serde_json::to_value(&p.plan).unwrap(),old_plan);assert!(p.media_provenance[0].recovered);
         assert!(bind_legacy(&project,&next,&selection).is_err());
+    }
+    #[test]fn different_id_replacement_and_protected_assignments(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();let local=root.join("media");std::fs::create_dir(&local).unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local.clone()}]};
+        let project=root.join("replacement.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];crate::project::create_managed(&project,&p).unwrap();
+        let (_,mut rev)=crate::project::load_revision(&project).unwrap();
+        let observe=|rev:&str,id:u64,name:&str,body:&[u8]|{
+            let path=local.join(name);std::fs::write(&path,body).unwrap();
+            let f=MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:id,remote_path:format!("/tv/{name}"),bytes:body.len() as u64,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(path).unwrap().modified().unwrap())};
+            let attempt=inv::begin(&project,rev,&c).unwrap();inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files:vec![f]}).unwrap();
+            Selection{settings:c.clone(),observation_id:inv::load(&project,rev,&c).unwrap().snapshot_id.unwrap(),file_id:id}
+        };
+        let first=observe(&rev,1,"old.bin",b"abc");inv::review_and_store(&project,&rev,&c,first.observation_id,1,None).unwrap();
+        rev=apply(&project,&propose_selections(&project,&rev,&[first]).unwrap()).unwrap();
+        let p=crate::project::load(&project).unwrap();let plan=p.plan.as_ref().unwrap();let d=&plan.discs[0];
+        let prior=serde_json::to_value(d).unwrap();
+        let manifest=crate::image::prepare(plan,d.number).unwrap();
+        let dir=crate::image::project_image_directory(&project,&p.storage).unwrap();std::fs::create_dir_all(&dir).unwrap();
+        let iso=dir.join(format!("{}.iso",d.label));std::fs::write(&iso,b"synthetic occupied destination").unwrap();
+        let replacement=observe(&rev,2,"renamed.bin",b"abc");
+        assert_eq!(review_version(&project,&rev,&replacement,None).unwrap().state,VersionState::RelocatedContent);
+        assert!(propose_version(&project,&rev,&replacement).is_err());assert_eq!(std::fs::read(&iso).unwrap(),b"synthetic occupied destination");
+        std::fs::remove_file(&iso).unwrap();
+        let journal=p.recording_history.as_ref().unwrap().open().unwrap();
+        let job=journal.begin_bound("synthetic-recorder",&iso,&"a".repeat(64),&manifest).unwrap();
+        assert!(propose_version(&project,&rev,&replacement).is_err());
+        journal.finish(job,true,"synthetic write fixture; no hardware").unwrap();
+        assert!(propose_version(&project,&rev,&replacement).is_err());
+        journal.record_readback(job,"synthetic-recorder",true,"synthetic readback fixture").unwrap();
+        assert!(propose_version(&project,&rev,&replacement).is_err());
+        // Same replacement ID, new bytes at distinct path. Original recorded
+        // content stays intact, and no journal record may be changed by append.
+        let upgrade=observe(&rev,2,"new.bin",b"abcd");
+        assert_eq!(review_version(&project,&rev,&upgrade,None).unwrap().state,VersionState::ChangedContent);
+        let proposal=propose_version(&project,&rev,&upgrade).unwrap();assert!(!proposal.relocate);
+        rev=apply_version(&project,&proposal).unwrap();
+        let p=crate::project::load(&project).unwrap();
+        assert_eq!(serde_json::to_value(&p.plan.as_ref().unwrap().discs[0]).unwrap(),prior);
+        assert_eq!(p.media_provenance[1].supersedes.as_deref(),Some(p.media_provenance[0].entry.archive.as_str()));
+        assert_eq!(p.recording_history.as_ref().unwrap().snapshot().unwrap().records.len(),1);
+        assert_eq!(p.recording_history.as_ref().unwrap().snapshot().unwrap().records[0].job.verification_status.as_deref(),Some("content_verified"));
+        let overwrite=observe(&rev,2,"new.bin",b"abcde");
+        assert_eq!(review_version(&project,&rev,&overwrite,None).unwrap().state,VersionState::ChangedContent);
+        let before=std::fs::read(&project).unwrap();assert!(propose_version(&project,&rev,&overwrite).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
+        let attempt=inv::begin(&project,&rev,&c).unwrap();
+        inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files:vec![]}).unwrap();
+        let missing=Selection{settings:c.clone(),observation_id:inv::load(&project,&rev,&c).unwrap().snapshot_id.unwrap(),file_id:2};
+        assert_eq!(review_version(&project,&rev,&missing,None).unwrap().state,VersionState::MissingObservation);
+        assert!(propose_version(&project,&rev,&missing).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
     }
     #[test]fn relocation_and_upgrade_preserve_prior_assignments_and_reject_locked_relocation(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();let local=root.join("media");std::fs::create_dir(&local).unwrap();

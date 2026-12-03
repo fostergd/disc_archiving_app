@@ -67,6 +67,9 @@ impl Project {
             pr.settings.validate()?;
             if pr.observation_id<=0||pr.file_id==0||pr.parent_id==0||!provenance_names.insert(pr.entry.archive.to_lowercase())||
                 !self.media_appended.contains(&pr.entry)||pr.remote_path.is_empty(){bail!("Invalid saved media source provenance");}
+            if let Some(prior)=&pr.supersedes{
+                if prior==&pr.entry.archive||!self.media_appended.iter().any(|e|&e.archive==prior){bail!("Invalid previous version reference");}
+            }
         }
         let mut refresh=HashSet::new();
         for root in &self.refreshable_sources{

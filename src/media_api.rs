@@ -58,6 +58,7 @@ pub struct Review{pub version:Version,pub files:Vec<MediaFile>}
 fn get_json(t:&mut impl GetTransport,r:Request)->Result<Value>{
     progress::checkpoint()?;
     let b=t.get(r).map_err(|_|anyhow::anyhow!("Media API request failed; review connection, authorization and server availability"))?;
+    progress::checkpoint()?;
     if b.len()>MAX_BODY{bail!("Media API response exceeded size limit");}
     serde_json::from_slice(&b).map_err(|_|anyhow::anyhow!("Invalid media API JSON response"))
 }
