@@ -23,7 +23,7 @@ pub struct Snapshot{
 #[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct PendingChange{pub observation_id:i64,pub observed_utc_ms:u64,pub change:Change}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct AuditRow{pub sequence:i64,pub revision:String,pub utc_ms:u64,pub observation_id:i64,pub acknowledged:bool,pub kind:Kind,pub before_id:Option<u64>,pub after_id:Option<u64>}
+pub struct AuditRow{pub instance:String,pub settings_sha256:String,pub sequence:i64,pub revision:String,pub utc_ms:u64,pub observation_id:i64,pub acknowledged:bool,pub kind:Kind,pub before_id:Option<u64>,pub after_id:Option<u64>}
 pub struct View{pub snapshot:Option<Snapshot>,pub snapshot_id:Option<i64>,pub unresolved:Vec<PendingChange>,pub historical:Vec<PendingChange>,pub baseline_ids:HashSet<u64>,pub audit:Vec<AuditRow>,pub stale:bool,pub identity_changed:bool}
 pub struct Attempt{id:i64,project:PathBuf,revision:String,settings:ConnectionSettings}
 fn timestamp()->Result<u64>{
@@ -169,7 +169,7 @@ fn unresolved(db:&Connection,c:&ConnectionSettings,id:i64,snapshot:&Snapshot)->R
     };
     append(id,snapshot)?;
     while let Some(n)=prior{
-        depth+=1;
+        progress::checkpoint()?;depth+=1;
         if depth>MAX_CHAIN||n<=0||n>=cursor{bail!("Media observation chain exceeds limit or is invalid");}
         let raw:String=db.query_row("SELECT snapshot FROM attempts WHERE id=?1 AND instance=?2 AND settings=?3 AND state=1",
             params![n,instance(c),fingerprint(c)?],|r|r.get(0))?;
@@ -193,10 +193,36 @@ fn audit_rows(db:&Connection,c:&ConnectionSettings,events:&[PendingChange])->Res
             let raw:String=row.get(2)?;
             let (revision,utc_ms,stored,acknowledged):(String,u64,PendingChange,bool)=serde_json::from_str(&raw)?;
             if &stored!=*event{bail!("Invalid acknowledgement audit identity");}
-            result.push(AuditRow{sequence:row.get(0)?,revision,utc_ms,observation_id:stored.observation_id,acknowledged,kind:stored.change.kind,before_id:stored.change.before_id,after_id:stored.change.after_id});
+            result.push(AuditRow{instance:c.instance.clone(),settings_sha256:fingerprint(c)?,sequence:row.get(0)?,revision,utc_ms,observation_id:stored.observation_id,acknowledged,kind:stored.change.kind,before_id:stored.change.before_id,after_id:stored.change.after_id});
         }
     }
     Ok(result)
+}
+pub fn project_audit(project:&Path,rev:&str)->Result<Vec<AuditRow>>{
+    if crate::project::load_revision(project)?.1!=rev{bail!("Project changed");}
+    let Some(mut db)=open(project,false)?else{return Ok(vec![]);};
+    let tx=db.transaction()?;
+    let exists=tx.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='acknowledgement_log'",[],|r|r.get::<_,i64>(0)).optional()?.is_some();
+    if !exists{return Ok(vec![]);}
+    let mut result=vec![];
+    {
+        let mut q=tx.prepare("SELECT id,identity,payload FROM acknowledgement_log ORDER BY id DESC")?;
+        let mut rows=q.query([])?;
+        while let Some(row)=rows.next()?{
+            progress::checkpoint()?;
+            if result.len()>=1_000_000{bail!("Project audit exceeds safe review limit");}
+            let key:String=row.get(1)?;let raw:String=row.get(2)?;
+            let (revision,utc_ms,event,acknowledged):(String,u64,PendingChange,bool)=serde_json::from_str(&raw)?;
+            let snapshot_raw:String=tx.query_row("SELECT snapshot FROM attempts WHERE id=?1 AND state=1",params![event.observation_id],|r|r.get(0))?;
+            if snapshot_raw.len()>MAX_SNAPSHOT{bail!("Snapshot exceeds limit");}
+            let snapshot:Snapshot=serde_json::from_str(&snapshot_raw)?;
+            let c=&snapshot.settings;let fp=fingerprint(c)?;
+            if fp!=snapshot.settings_sha256||!snapshot.complete||snapshot.observed_utc_ms!=event.observed_utc_ms||!snapshot.changes.contains(&event.change)||event_key(c,&event)?!=key{bail!("Audit observation identity mismatch");}
+            result.push(AuditRow{instance:c.instance.clone(),settings_sha256:fp,sequence:row.get(0)?,revision,utc_ms,observation_id:event.observation_id,acknowledged,kind:event.change.kind,before_id:event.change.before_id,after_id:event.change.after_id});
+        }
+    }
+    tx.commit()?;
+    if crate::project::load_revision(project)?.1!=rev{bail!("Project changed");}Ok(result)
 }
 fn has_reviews(db:&Connection)->Result<bool>{
     Ok(db.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_reviews'",[],|r|r.get::<_,i64>(0)).optional()?.is_some())
@@ -242,6 +268,7 @@ fn evidence_key(c:&ConnectionSettings,id:i64,file:u64,rev:&str)->Result<String>{
 }
 pub fn review_and_store(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file:u64,shared:Option<&Path>)->Result<SavedEvidence>{
     let report=crate::media_match::inspect(project,rev,c,id,file,shared)?;
+    progress::checkpoint()?;
     let evidence=SavedEvidence{observation_id:id,project_revision:rev.into(),settings_sha256:fingerprint(c)?,
         reviewed_utc_ms:timestamp()?,shared:shared.map(Path::to_path_buf),report};
     let mut db=open(project,true)?.context("Missing inventory database")?;
@@ -301,6 +328,7 @@ fn compare(old:&Review,new:&Review)->(Vec<Change>,usize){
     (changes,same)
 }
 pub fn finish(attempt:&Attempt,review:Review)->Result<Snapshot>{
+    progress::checkpoint()?;
     let c=&attempt.settings;validate_review(c,&review)?;
     check_project(&attempt.project,&attempt.revision,c)?;
     let mut db=open(&attempt.project,true)?.context("Media inventory database missing")?;
@@ -317,6 +345,7 @@ pub fn finish(attempt:&Attempt,review:Review)->Result<Snapshot>{
     let raw=serde_json::to_string(&snapshot)?;
     if raw.len()>MAX_SNAPSHOT{bail!("Media snapshot exceeds size limit");}
     check_project(&attempt.project,&attempt.revision,c)?;
+    progress::checkpoint()?;
     if tx.execute("UPDATE attempts SET state=1,observed=?1,snapshot=?2 WHERE id=?3 AND state=0",params![snapshot.observed_utc_ms,raw,attempt.id])?!=1{bail!("Media inventory attempt was superseded");}
     tx.commit()?;Ok(snapshot)
 }

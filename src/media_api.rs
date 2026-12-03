@@ -56,6 +56,7 @@ pub struct MediaFile{
 pub struct Review{pub version:Version,pub files:Vec<MediaFile>}
 
 fn get_json(t:&mut impl GetTransport,r:Request)->Result<Value>{
+    progress::checkpoint()?;
     let b=t.get(r).map_err(|_|anyhow::anyhow!("Media API request failed; review connection, authorization and server availability"))?;
     if b.len()>MAX_BODY{bail!("Media API response exceeded size limit");}
     serde_json::from_slice(&b).map_err(|_|anyhow::anyhow!("Invalid media API JSON response"))
@@ -102,13 +103,13 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
     let mut seen_parents=HashSet::new();
     let mut seen_files=HashSet::new();
     let mut files=vec![];
-    for p in parents{
+    for p in parents{progress::checkpoint()?;
         let id=positive(p,"id")?;
         if !seen_parents.insert(id){bail!("Duplicate media library ID");}
         let rows=get_json(t,Request::Files(id))?;
         let rows=rows.as_array().context("Expected media file array")?;
         if rows.len()>MAX_FILES-files.len(){bail!("Media file inventory exceeds review limit");}
-        for f in rows{
+        for f in rows{progress::checkpoint()?;
             let file_id=positive(f,"id")?;
             if !seen_files.insert(file_id){bail!("Duplicate media file ID");}
             let owner=match c.service{Service::Sonarr=>"seriesId",Service::Radarr=>"movieId",Service::Lidarr=>"artistId"};

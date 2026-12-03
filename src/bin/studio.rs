@@ -19,7 +19,7 @@ fn planned_update(path:&std::path::Path,revision:&str)->PlannedUpdate{
 enum Work { Inventory(Inventory), MixedInventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf,String,PlannedUpdate), SaveFailed(String), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<HistoryUpdate>,String>,String,PlannedUpdate), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf,bool), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(HistoryUpdate,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,HistoryUpdate), RecordedResults(Vec<disc_archive::catalog::RecordedFile>,String,usize), PlannedResults(Vec<disc_archive::catalog::PlannedFile>,String,usize), Diagnostic(disc_archive::diagnostic::Report), ProjectAssignment(disc_archive::batch::Request), ReadyDiscs(Result<disc_archive::batch::Readiness,String>), SourceRefresh(disc_archive::refresh::Report), RefreshProposal(disc_archive::refresh::Proposal), MediaResult(disc_archive::media::ConnectionSettings,Result<MediaActionResult,String>), Error(String) }
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum MediaAction{Store,Delete,Test,Review,Load}
-enum MediaActionResult{Message(&'static str),Version(disc_archive::media_api::Version),Snapshot(disc_archive::media_inventory::View,Option<String>),Match(disc_archive::media_match::MatchReport),MediaProposal(disc_archive::media_append::Proposal),VersionReview(disc_archive::media_append::VersionReview),VersionProposal(disc_archive::media_append::VersionProposal)}
+enum MediaActionResult{Message(&'static str),Version(disc_archive::media_api::Version),Snapshot(disc_archive::media_inventory::View,Option<String>),Match(disc_archive::media_match::MatchReport),MediaProposal(disc_archive::media_append::Proposal),VersionReview(disc_archive::media_append::VersionReview),VersionProposal(disc_archive::media_append::VersionProposal),ProjectAudit(Vec<disc_archive::media_inventory::AuditRow>)}
 fn media_action_allowed(c:&disc_archive::media::ConnectionSettings,action:MediaAction,http:bool,delete:bool)->bool{
     match action{MediaAction::Store|MediaAction::Load=>true,MediaAction::Delete=>delete,
         MediaAction::Test|MediaAction::Review=>c.base_url.starts_with("https://")||http}
@@ -41,7 +41,7 @@ struct Studio {
     sources:Vec<PathBuf>, refreshable_sources:Vec<PathBuf>, refresh_report:Option<disc_archive::refresh::Report>, refresh_proposal:Option<disc_archive::refresh::Proposal>, manual_archive:Vec<disc_archive::manual_archive::Mark>, manual_filter:String, manual_note:String, manual_confirm:bool, shared_history_path:Option<PathBuf>, media_connections:Vec<disc_archive::media::ConnectionSettings>, media_appended:Vec<disc_archive::Entry>, media_provenance:Vec<disc_archive::media_append::Provenance>, media_relocations:Vec<disc_archive::media_append::Relocation>, media_version_proposal:Option<disc_archive::media_append::VersionProposal>, media_version_confirm:bool, media_instance:String, media_service:disc_archive::media::Service, media_url:String, media_mappings:String, media_preview:String, media_http:bool, media_delete:bool, media_result:Option<disc_archive::media_inventory::Snapshot>, media_result_stale:bool, media_result_status:String, media_result_filter:String, media_result_page:usize, media_observation_id:Option<i64>, media_unresolved:Vec<disc_archive::media_inventory::PendingChange>, media_history:Vec<disc_archive::media_inventory::PendingChange>, media_show_ack:bool, media_selected:std::collections::BTreeSet<u64>, media_queue:Vec<disc_archive::media_append::Selection>, media_audit:Vec<disc_archive::media_inventory::AuditRow>, media_audit_page:usize, media_version_review:Option<disc_archive::media_append::VersionReview>, media_change_page:usize, media_match:Option<disc_archive::media_match::MatchReport>, media_proposal:Option<disc_archive::media_append::Proposal>, media_apply_confirm:bool, media_ack_confirm:bool, source_text:String, extensions:String, exclusions:String, hash:bool,
     capacities:String, reserve:String, strategy:Strategy, inventory:Option<Inventory>, plan:Option<Plan>,
     comparison:Vec<editing::Summary>, worker:Option<Receiver<Work>>, status:String, selected:Option<usize>,
-    activity:Option<std::sync::Arc<std::sync::Mutex<disc_archive::progress::Snapshot>>>, activity_started:Option<std::time::Instant>,
+    activity:Option<std::sync::Arc<std::sync::Mutex<disc_archive::progress::Snapshot>>>, activity_started:Option<std::time::Instant>, media_cancel:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pass_samples:std::sync::Arc<std::sync::Mutex<Vec<disc_archive::progress::PassSample>>>,
     readiness:Option<Result<disc_archive::batch::Readiness,String>>,
     burn_passes:std::collections::BTreeMap<String,Vec<disc_archive::progress::PassSample>>,
@@ -57,7 +57,7 @@ struct Studio {
 impl Default for Studio {
     fn default()->Self{Self{copy_right_button_held:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:String::new(),media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
-        worker:None,activity:None,activity_started:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
+        worker:None,activity:None,activity_started:None,media_cancel:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
 fn caps(text:&str)->anyhow::Result<Vec<u64>> {let v=text.split(',').map(|s|s.trim().parse::<u64>()).collect::<Result<Vec<_>,_>>()?;Ok(v)}
 fn save_new<T:serde::Serialize>(path:PathBuf,value:&T)->anyhow::Result<()>{
@@ -288,6 +288,12 @@ impl Studio{
         });
         self.worker=Some(rx);self.status_error=false;self.status=name.into();
     }
+    fn spawn_media_review(&mut self,ctx:&egui::Context,name:&'static str,f:impl FnOnce()->anyhow::Result<Work>+Send+'static){
+        if self.worker.is_some()||self.exit_authorized||self.close_prompt{return;}
+        let flag=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.media_cancel=Some(flag.clone());
+        self.spawn_named(ctx,name,move||disc_archive::progress::cancellable(flag,f));
+    }
     fn poll(&mut self){
         if let Some(rx)=&self.burn_progress{for (id,stage) in rx.try_iter(){
             if let disc_archive::optical::BurnStage::Activity(event)=stage{
@@ -309,7 +315,7 @@ impl Studio{
         let event=match self.worker.as_ref().map(|r|r.try_recv()){
             Some(Ok(v))=>Some(v),Some(Err(mpsc::TryRecvError::Disconnected))=>Some(Work::Error("Worker stopped unexpectedly".into())),_=>None};
         if let Some(event)=event{
-            self.worker=None;self.activity=None;self.activity_started=None;self.burn_meters.clear();
+            self.worker=None;self.activity=None;self.activity_started=None;self.media_cancel=None;self.burn_meters.clear();
             match event{
                 Work::MixedInventory(i)=>{self.inventory=Some(i);self.inventory_stale=false;self.dirty=true;self.status="Mixed inventory reconstructed; existing plan and media entries retained".into();},
                 Work::Inventory(i)=>{if !self.media_appended.is_empty(){self.status="Folder-only inventory replacement is blocked while explicit media additions exist. Use refresh or reopen the saved project.".into();self.status_error=true;}else{self.status=format!("Scanned {} files; {} exclusions; {} errors",i.files.len(),i.excluded.len(),i.errors.len());self.inventory=Some(i);self.plan=None;self.comparison.clear();self.duplicate_groups.clear();self.inventory_stale=false;self.dirty=true;self.tab=0;}}
@@ -362,6 +368,7 @@ impl Studio{
                         }
                         Ok(MediaActionResult::Match(report))=>{self.media_match=Some(report);self.media_result_status="Selected checksum review stored; no archive decision applied".into();}
                         Ok(MediaActionResult::MediaProposal(proposal))=>{self.media_proposal=Some(proposal);self.media_apply_confirm=false;self.media_result_status="Review proposed new disc assignment; no plan change yet".into();}
+                        Ok(MediaActionResult::ProjectAudit(rows))=>{self.media_audit=rows;self.media_audit_page=0;self.media_result_status="Project-wide acknowledgement audit loaded".into();}
                         Ok(MediaActionResult::VersionProposal(proposal))=>{self.media_version_proposal=Some(proposal);self.media_version_confirm=false;self.media_result_status="Review version change before applying".into();}
                         Ok(MediaActionResult::VersionReview(report))=>{self.media_version_review=Some(report);self.media_result_status="Version evidence reviewed; prior archive remains unchanged".into();}
                         Err(message)=>{self.media_result_status=message;self.status_error=true;self.media_result_stale=true;self.media_match=None;self.media_version_review=None;self.media_version_proposal=None;self.media_version_confirm=false;}
@@ -1766,7 +1773,7 @@ impl Studio{
         let (Some(path),Some(revision),Some(id))=(self.project_path.clone(),self.project_revision.clone(),self.media_observation_id) else{return;};
         let shared=self.shared_history_path.clone();
         self.media_match=None;self.media_proposal=None;self.media_apply_confirm=false;
-        self.spawn_named(ctx,"Review selected media checksum",move||{
+        self.spawn_media_review(ctx,"Review selected media checksum",move||{
             let result=disc_archive::media_inventory::review_and_store(&path,&revision,&c,id,file_id,shared.as_deref()).map(|e|MediaActionResult::Match(e.report)).map_err(|e|e.to_string());
             Ok(Work::MediaResult(c,result))
         });
@@ -1788,7 +1795,7 @@ impl Studio{
         let (Some(path),Some(rev),Some(id))=(self.project_path.clone(),self.project_revision.clone(),self.media_observation_id) else{return;};
         self.media_proposal=None;self.media_apply_confirm=false;
         let shared=self.shared_history_path.clone();
-        self.spawn_named(ctx,"Review media append proposal",move||{
+        self.spawn_media_review(ctx,"Review media append proposal",move||{
             let result=(||->anyhow::Result<MediaActionResult>{
                 if review_keys{
                     if files.is_empty()||files.len()>256{anyhow::bail!("Select 1 to 256 files");}
@@ -1804,7 +1811,7 @@ impl Studio{
         let (Some(path),Some(rev))=(self.project_path.clone(),self.project_revision.clone())else{return;};
         let queue=self.media_queue.clone();let shared=self.shared_history_path.clone();let c=queue[0].settings.clone();
         self.media_proposal=None;self.media_apply_confirm=false;
-        self.spawn_named(ctx,"Review cross-instance media proposal",move||{
+        self.spawn_media_review(ctx,"Review cross-instance media proposal",move||{
             let result=(||->anyhow::Result<MediaActionResult>{
                 for s in &queue{disc_archive::media_inventory::review_and_store(&path,&rev,&s.settings,s.observation_id,s.file_id,shared.as_deref())?;}
                 Ok(MediaActionResult::MediaProposal(disc_archive::media_append::propose_selections(&path,&rev,&queue)?))
@@ -1816,7 +1823,7 @@ impl Studio{
         if self.dirty||self.worker.is_some()||self.media_result_stale||!self.burn_requests.is_empty(){return;}
         let (Some(path),Some(rev))=(self.project_path.clone(),self.project_revision.clone())else{return;};
         self.media_version_instance_reset();
-        self.spawn_named(ctx,"Review version change",move||{
+        self.spawn_media_review(ctx,"Review version change",move||{
             let result=disc_archive::media_append::propose_version(&path,&rev,&s).map(MediaActionResult::VersionProposal).map_err(|e|e.to_string());
             Ok(Work::MediaResult(s.settings,result))
         });
@@ -1835,6 +1842,19 @@ impl Studio{
         ui.collapsing("Media managers (connection settings)",|ui|{
             use disc_archive::media::{Service,ConnectionSettings,Mapping};
             ui.label("Configure and save the project connection before using it. API keys are stored separately in Windows Credential Manager. Requests never modify the media manager.");
+            let mut audit_request=false;
+            if ui.add_enabled(!self.dirty&&self.worker.is_none()&&self.project_path.is_some(),egui::Button::new("Load project-wide acknowledgement audit")).clicked(){audit_request=true;}
+            ui.collapsing(format!("Audit actions ({} rows)",self.media_audit.len()),|ui|{
+                let(page,last,_)=disc_archive::media_inventory::page_bounds(self.media_audit.len(),self.media_audit_page);self.media_audit_page=page;
+                ui.horizontal(|ui|{
+                    if ui.add_enabled(page>0,egui::Button::new("Previous audit page")).clicked(){self.media_audit_page-=1;}
+                    ui.label(format!("Page {} of {}",self.media_audit_page+1,last+1));
+                    if ui.add_enabled(page<last,egui::Button::new("Next audit page")).clicked(){self.media_audit_page+=1;}
+                });
+                for a in self.media_audit.iter().skip(self.media_audit_page*100).take(100){
+                    ui.label(format!("{} | settings {} | #{} | observation {} | UTC ms {} | {:?} {:?} -> {:?} | {}",a.instance,a.settings_sha256,a.sequence,a.observation_id,a.utc_ms,a.kind,a.before_id,a.after_id,if a.acknowledged{"Acknowledged"}else{"Reversed"}));
+                }
+            });
             let mut checksum_request=None;let mut ack_request=None;let mut propose_request=None;let mut apply_request=None;let mut queue_request=false;let mut version_request=None;let mut version_propose=None;let mut version_apply=None;
             ui.collapsing(format!("Cross-instance selection ({} of 256)",self.media_queue.len()),|ui|{
                 for s in &self.media_queue{ui.label(format!("{} | observation {} | file {}",s.settings.instance,s.observation_id,s.file_id));}
@@ -2013,7 +2033,15 @@ impl Studio{
                     }
                 }
             }else if !self.media_instance.is_empty(){ui.label("Enter a valid instance ID, URL and absolute path mappings.");}
-            if let Some(proposal)=version_apply{
+            if audit_request{
+                if let (Some(path),Some(rev))=(self.project_path.clone(),self.project_revision.clone()){
+                    self.spawn_media_review(ui.ctx(),"Read project acknowledgement audit",move||{
+                        let rows=disc_archive::media_inventory::project_audit(&path,&rev)?;
+                        // Audit does not need a connection; use a harmless placeholder solely for the UI result envelope.
+                        Ok(Work::MediaResult(disc_archive::media::ConnectionSettings{instance:String::new(),service:Service::Sonarr,base_url:String::new(),mappings:vec![]},Ok(MediaActionResult::ProjectAudit(rows))))
+                    });
+                }
+            }else if let Some(proposal)=version_apply{
                 if !self.dirty&&self.worker.is_none()&&self.media_version_confirm&&self.burn_requests.is_empty(){
                     if let Some(path)=self.project_path.clone(){self.media_version_instance_reset();self.invalidate_burn_preview();
                         self.spawn_named(ui.ctx(),"Apply reviewed version change",move||{disc_archive::media_append::apply_version(&path,&proposal)?;open_project_work(path)});
@@ -2183,6 +2211,9 @@ impl Studio{
                     if let Some(start)=self.activity_started{ui.label(format!("Elapsed {}",elapsed_text(start.elapsed())));}
                 });
                 if let Some(meter)=snapshot{render_activity(ui,meter,now);}
+                if let Some(flag)=&self.media_cancel{
+                    if ui.add_enabled(!flag.load(std::sync::atomic::Ordering::Relaxed),egui::Button::new("Cancel media review")).clicked(){flag.store(true,std::sync::atomic::Ordering::Relaxed);}
+                }
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }else{
                 ui.horizontal_wrapped(|ui|{

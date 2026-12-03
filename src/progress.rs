@@ -20,6 +20,15 @@ pub fn scoped<T>(sink:impl FnMut(Event)+'static,work:impl FnOnce()->T)->T{
     let _restore=Restore(SINK.with(|s|s.replace(Some(Box::new(sink)))));
     work()
 }
+thread_local!{static CANCEL:RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = RefCell::new(None);}
+pub fn cancellable<T>(flag:std::sync::Arc<std::sync::atomic::AtomicBool>,work:impl FnOnce()->T)->T{
+    struct Restore(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for Restore{fn drop(&mut self){CANCEL.with(|s|*s.borrow_mut()=self.0.take());}}
+    let _restore=Restore(CANCEL.with(|s|s.replace(Some(flag))));work()
+}
+pub fn checkpoint()->anyhow::Result<()>{
+    if CANCEL.with(|s|s.borrow().as_ref().is_some_and(|f|f.load(std::sync::atomic::Ordering::Relaxed))){anyhow::bail!("Media review cancelled");}Ok(())
+}
 pub fn report(stage:&'static str,done:u64,total:Option<u64>,unit:Unit){
     if total.is_some_and(|n|done>n){return;}
     SINK.with(|s|{if let Some(sink)=s.borrow_mut().as_mut(){sink(Event{stage,done,total,unit});}});

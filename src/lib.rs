@@ -62,7 +62,7 @@ pub(crate) fn digest_counted(path:&Path,mut on_bytes:impl FnMut(u64))->Result<St
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
-    loop { let n = f.read(&mut buf)?; if n == 0 { break; } h.update(&buf[..n]);on_bytes(n as u64); }
+    loop { progress::checkpoint()?;let n = f.read(&mut buf)?; if n == 0 { break; } h.update(&buf[..n]);on_bytes(n as u64); }
     Ok(format!("{:x}", h.finalize()))
 }
 pub(crate) fn digest_stage(path:&Path,name:&'static str,total:u64)->Result<String>{

@@ -106,7 +106,8 @@ pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Resul
     let mut evidence=vec![];let mut additions=vec![];let mut provenance=vec![];
     let mut paths=HashSet::new();let mut hashes=HashSet::new();let mut names=HashSet::new();
     let mut physical=HashSet::new();
-    for s in &ordered{
+    for (i,s) in ordered.iter().enumerate(){
+        progress::checkpoint()?;progress::report("Reviewing selected candidates",i as u64,Some(ordered.len() as u64),progress::Unit::Files);
         let (e,a,pr)=candidate(project,rev,&s.settings,s.observation_id,s.file_id,&p,&history)?;
         if let Some(identity)=media_match::file_identity(&a.entry.source)?{if !physical.insert(identity){bail!("Selected batch aliases the same physical file");}}
         if !paths.insert(media_match::path_key(&a.entry.source))||!hashes.insert((a.entry.bytes,e.report.sha256.clone()))||!names.insert(a.entry.archive.to_lowercase()){
@@ -114,6 +115,7 @@ pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Resul
         }
         evidence.push(e);additions.push(a);provenance.push(pr);
     }
+    progress::checkpoint()?;
     let (new_discs,unassigned)=refresh::append_plan(project,&p,&history,&additions)?;
     if crate::project::load_revision(project)?.1!=rev{bail!("Project changed during proposal");}
     check_selections(project,rev,&ordered)?;
@@ -416,6 +418,37 @@ mod tests{
         let next=bind_legacy(&project,&rev,&selection).unwrap();let p=crate::project::load(&project).unwrap();
         assert_eq!(serde_json::to_value(&p.plan).unwrap(),old_plan);assert!(p.media_provenance[0].recovered);
         assert!(bind_legacy(&project,&next,&selection).is_err());
+    }
+    #[test]fn relocation_and_upgrade_preserve_prior_assignments_and_reject_locked_relocation(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();let local=root.join("media");std::fs::create_dir(&local).unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local.clone()}]};
+        let project=root.join("versions.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];crate::project::create_managed(&project,&p).unwrap();
+        let (_,mut rev)=crate::project::load_revision(&project).unwrap();
+        let observe=|rev:&str,name:&str,body:&[u8]|{
+            let path=local.join(name);std::fs::write(&path,body).unwrap();
+            let f=MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:1,remote_path:format!("/tv/{name}"),bytes:body.len() as u64,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(path).unwrap().modified().unwrap())};
+            let attempt=inv::begin(&project,rev,&c).unwrap();inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files:vec![f]}).unwrap();
+            let id=inv::load(&project,rev,&c).unwrap().snapshot_id.unwrap();Selection{settings:c.clone(),observation_id:id,file_id:1}
+        };
+        let first=observe(&rev,"old.bin",b"abc");inv::review_and_store(&project,&rev,&c,first.observation_id,1,None).unwrap();
+        rev=apply(&project,&propose_selections(&project,&rev,&[first]).unwrap()).unwrap();
+        let (mut p,_)=crate::project::load_revision(&project).unwrap();let original=p.media_appended[0].clone();p.plan.as_mut().unwrap().discs[0].locked=true;
+        rev=crate::project::save_revision(&project,&rev,&p).unwrap();
+        let second=observe(&rev,"moved.bin",b"abc");
+        assert_eq!(review_version(&project,&rev,&second,None).unwrap().state,VersionState::RelocatedContent);
+        assert!(propose_version(&project,&rev,&second).is_err());
+        let (mut p,_)=crate::project::load_revision(&project).unwrap();p.plan.as_mut().unwrap().discs[0].locked=false;rev=crate::project::save_revision(&project,&rev,&p).unwrap();
+        review_version(&project,&rev,&second,None).unwrap();let proposal=propose_version(&project,&rev,&second).unwrap();assert!(proposal.relocate);
+        rev=apply_version(&project,&proposal).unwrap();let p=crate::project::load(&project).unwrap();
+        assert_eq!(p.media_appended[0],original);assert_eq!(p.media_relocations.len(),1);
+        let prior=serde_json::to_value(&p.plan.as_ref().unwrap().discs[0]).unwrap();
+        let third=observe(&rev,"upgrade.bin",b"abcd");assert_eq!(review_version(&project,&rev,&third,None).unwrap().state,VersionState::ChangedContent);
+        let proposal=propose_version(&project,&rev,&third).unwrap();assert!(!proposal.relocate);
+        rev=apply_version(&project,&proposal).unwrap();let p=crate::project::load(&project).unwrap();
+        assert_eq!(p.media_appended.len(),2);assert_eq!(serde_json::to_value(&p.plan.as_ref().unwrap().discs[0]).unwrap(),prior);
+        assert!(apply_version(&project,&proposal).is_err());
+        let cancelled=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(progress::cancellable(cancelled,||propose_selections(&project,&rev,&[third])).is_err());
     }
     #[test]fn initial_media_batch_and_duplicate_hold_are_atomic(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
