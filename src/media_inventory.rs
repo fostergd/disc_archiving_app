@@ -110,6 +110,7 @@ fn validate_review(c:&ConnectionSettings,r:&Review)->Result<()>{
     let mut ids=HashSet::new();
     for f in &r.files{
         if f.instance!=c.instance||f.service!=c.service||f.file_id==0||f.parent_id==0||f.remote_path.is_empty()||!ids.insert(f.file_id){bail!("Invalid or duplicate media review file identity");}
+        if !c.allows_file(f.parent_id,&f.remote_path)?{bail!("Media observation file outside saved scope");}
         let expected=c.map_path(&f.remote_path).ok();
         if f.local_path!=expected||((f.state==FileState::Unmapped)!=expected.is_none()){bail!("Media review mapping identity changed");}
     }
@@ -348,8 +349,9 @@ pub fn finish(attempt:&Attempt,review:Review)->Result<Snapshot>{
     let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let fp=fingerprint(c)?;
     if latest(&tx,c)?!=Some((attempt.id,fp.clone(),0)){bail!("Media inventory attempt is stale or superseded");}
+    let previous_settings:Option<String>=tx.query_row("SELECT settings FROM attempts WHERE instance=?1 AND id<?2 ORDER BY id DESC LIMIT 1",params![instance(c),attempt.id],|r|r.get(0)).optional()?;
     let prior=match success(&tx,c)?{
-        Some((id,settings,raw)) if settings==fp=>Some((id,decode(raw,c)?)),
+        Some((id,settings,raw)) if settings==fp&&previous_settings.as_ref()==Some(&fp)=>Some((id,decode(raw,c)?)),
         _=>None,
     };
     let (changes,unchanged_metadata)=prior.as_ref().map(|(_,s)|compare(&s.review,&review)).unwrap_or_default();
@@ -381,7 +383,7 @@ mod tests{
     use crate::media_api::{Version,GetTransport,Request};
     fn fixture(t:&tempfile::TempDir)->(PathBuf,String,ConnectionSettings){
         let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),
-            mappings:vec![Mapping{remote_root:"/tv".into(),local_root:t.path().to_owned()}]};
+            scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:t.path().to_owned()}]};
         let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
         let path=t.path().join("project.json.das");let rev=crate::project::save_new_revision(&path,&p).unwrap();(path,rev,c)
     }
@@ -393,6 +395,19 @@ mod tests{
     fn review(files:Vec<MediaFile>)->Review{Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}}
     struct Failed;
     impl GetTransport for Failed{fn get(&mut self,_:Request)->Result<Vec<u8>>{bail!("Synthetic unavailable")}}
+    #[test]fn scope_change_starts_new_baseline_and_preserves_old_observation(){
+        let t=tempfile::tempdir().unwrap();let(p,r,c)=fixture(&t);
+        let old=begin(&p,&r,&c).unwrap();finish(&old,review(vec![file(&c,1,1,"one",3),file(&c,2,2,"two",3)])).unwrap();
+        let mut scoped=c.clone();scoped.scope=crate::media::Scope::Selected{roots:vec!["/tv".into()],parent_ids:vec![1]};
+        let mut project=crate::project::load(&p).unwrap();project.media_connections=vec![scoped.clone()];
+        let next=crate::project::save_revision(&p,&r,&project).unwrap();
+        assert!(load(&p,&next,&scoped).unwrap().identity_changed);
+        let bad=begin(&p,&next,&scoped).unwrap();assert!(finish(&bad,review(vec![file(&scoped,2,2,"two",3)])).is_err());fail(&bad).unwrap();
+        let a=begin(&p,&next,&scoped).unwrap();let s=finish(&a,review(vec![file(&scoped,1,1,"one",3)])).unwrap();
+        assert!(s.previous_id.is_none()&&s.changes.is_empty());
+        let db=open(&p,false).unwrap().unwrap();let count:i64=db.query_row("SELECT count(*) FROM attempts WHERE state=1",[],|r|r.get(0)).unwrap();assert_eq!(count,2);
+        let raw=serde_json::to_value(&c).unwrap();assert!(raw.get("scope").is_none());assert!(serde_json::from_value::<ConnectionSettings>(raw).unwrap()==c);
+    }
     #[test]fn cancelled_refresh_retains_previous_complete_observation(){
         use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
         struct CancelAfterStatus(Arc<AtomicBool>);

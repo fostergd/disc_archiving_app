@@ -143,7 +143,7 @@ mod tests{
         let media=root.join("media");std::fs::create_dir(&media).unwrap();
         let old=media.join("old.bin");let copy=media.join("copy.bin");std::fs::write(&old,b"abc").unwrap();std::fs::write(&copy,b"abc").unwrap();
         let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),
-            mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
+            scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
         let mut p=crate::project::Project::default();p.sources=vec![media.clone()];p.media_connections=vec![c.clone()];
         p.inventory=Some(scan(&p.sources,&ScanOptions::default()).unwrap());
         let project=root.join("p.json.das");let rev=crate::project::save_new_revision(&project,&p).unwrap();

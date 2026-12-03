@@ -379,7 +379,7 @@ mod tests{
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
         let old=root.join("old");let new=root.join("new");std::fs::create_dir(&old).unwrap();std::fs::create_dir(&new).unwrap();
         std::fs::write(old.join("old.bin"),b"old").unwrap();let path=new.join("new.bin");std::fs::write(&path,b"new").unwrap();
-        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![Mapping{remote_root:"/tv".into(),local_root:new}]};
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:new}]};
         let project=root.join("p.json.das");crate::project::create_managed(&project,&crate::project::Project::default()).unwrap();
         let (mut p,rev)=crate::project::load_revision(&project).unwrap();p.sources=vec![old];p.media_connections=vec![c.clone()];
         p.inventory=Some(scan(&p.sources,&ScanOptions::default()).unwrap());let mut plan=plan_mixed(&p.inventory.as_ref().unwrap().files,&p.capacities,p.reserve,p.strategy).unwrap();
@@ -405,7 +405,7 @@ mod tests{
         for instance in ["a","b"]{
             let local=root.join(instance);std::fs::create_dir(&local).unwrap();
             connections.push(ConnectionSettings{instance:instance.into(),service:Service::Sonarr,base_url:format!("https://{instance}.invalid"),
-                mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local}]});
+                scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local}]});
         }
         let project=root.join("batch.json.das");let mut p=crate::project::Project::default();p.media_connections=connections.clone();
         crate::project::create_managed(&project,&p).unwrap();let(_,rev)=crate::project::load_revision(&project).unwrap();
@@ -432,7 +432,7 @@ mod tests{
     #[test]fn legacy_binding_requires_unique_checksum_and_preserves_old_assignment(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
         let local=root.join("media");std::fs::create_dir(&local).unwrap();let path=local.join("old.bin");std::fs::write(&path,b"abc").unwrap();
-        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local}]};
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local}]};
         let entry=Entry{source:path.clone(),archive:"Media/tv/1/1/old.bin".into(),bytes:3,sha256:Some(format!("{:x}",Sha256::digest(b"abc")))};
         let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];p.media_appended=vec![entry.clone()];
         p.inventory=Some(Inventory{files:vec![entry.clone()],..Default::default()});p.plan=Some(plan_mixed(&[entry],&p.capacities,p.reserve,p.strategy).unwrap());
@@ -448,7 +448,7 @@ mod tests{
     }
     #[test]fn different_id_replacement_and_protected_assignments(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();let local=root.join("media");std::fs::create_dir(&local).unwrap();
-        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local.clone()}]};
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local.clone()}]};
         let project=root.join("replacement.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];crate::project::create_managed(&project,&p).unwrap();
         let (_,mut rev)=crate::project::load_revision(&project).unwrap();
         let observe=|rev:&str,id:u64,name:&str,body:&[u8]|{
@@ -497,7 +497,7 @@ mod tests{
     }
     #[test]fn relocation_and_upgrade_preserve_prior_assignments_and_reject_locked_relocation(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();let local=root.join("media");std::fs::create_dir(&local).unwrap();
-        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local.clone()}]};
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:local.clone()}]};
         let project=root.join("versions.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];crate::project::create_managed(&project,&p).unwrap();
         let (_,mut rev)=crate::project::load_revision(&project).unwrap();
         let observe=|rev:&str,name:&str,body:&[u8]|{
@@ -530,7 +530,7 @@ mod tests{
     #[test]fn initial_media_batch_and_duplicate_hold_are_atomic(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
         let media=root.join("media");std::fs::create_dir(&media).unwrap();
-        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
         let project=root.join("initial.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
         crate::project::create_managed(&project,&p).unwrap();
         let (_,rev)=crate::project::load_revision(&project).unwrap();

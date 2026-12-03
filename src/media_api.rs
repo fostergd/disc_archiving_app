@@ -1,6 +1,6 @@
 //! Explicit GET-only media-manager inventory review. No plan or journal writes.
 use super::*;
-use crate::media::{ConnectionSettings,Service};
+use crate::media::{ConnectionSettings,Service,Scope};
 use serde_json::Value;
 
 const MAX_BODY:usize=32*1024*1024;
@@ -22,13 +22,14 @@ impl Drop for ApiKey{fn drop(&mut self){for b in &mut self.0{unsafe{std::ptr::wr
 
 /// A fixed allowlist of API requests: no arbitrary path or write method.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Request{Status,Parents,Files(u64)}
+pub enum Request{Status,Roots,Parents,Files(u64)}
 fn version_path(s:Service)->&'static str{match s{Service::Sonarr|Service::Radarr=>"v3",Service::Lidarr=>"v1"}}
 impl Request{
     pub fn path(self,s:Service)->String{
         let prefix=format!("/api/{}",version_path(s));
         match (self,s){
             (Self::Status,_)=>format!("{prefix}/system/status"),
+            (Self::Roots,_)=>format!("{prefix}/rootfolder"),
             (Self::Parents,Service::Sonarr)=>format!("{prefix}/series"),
             (Self::Parents,Service::Radarr)=>format!("{prefix}/movie"),
             (Self::Parents,Service::Lidarr)=>format!("{prefix}/artist"),
@@ -75,6 +76,35 @@ pub fn detect(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Version>{
     if !supported{bail!("Application major version not yet supported");}
     Ok(Version{application:c.service.label().into(),version:ver.into(),api:version_path(c.service).into()})
 }
+#[derive(Clone,Debug)]
+pub struct LibraryItem{pub id:u64,pub path:Option<String>,pub title:String}
+#[derive(Clone,Debug)]
+pub struct LibraryDiscovery{pub version:Version,pub roots:Vec<String>,pub parents:Vec<LibraryItem>}
+fn roots(t:&mut impl GetTransport)->Result<Vec<String>>{
+    let raw=get_json(t,Request::Roots)?;let rows=raw.as_array().context("Expected root-folder array")?;
+    if rows.len()>4096{bail!("Root list exceeds limit");}
+    let mut result:Vec<String>=vec![];
+    for row in rows{
+        progress::checkpoint()?;let path=text(row,"path")?;
+        crate::media::path_within(path,path)?;
+        if result.iter().any(|p|crate::media::same_root(p,path).unwrap_or(false)){bail!("Duplicate root path");}
+        result.push(path.into());
+    }
+    Ok(result)
+}
+pub fn discover_library(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<LibraryDiscovery>{
+    let version=detect(c,t)?;let roots=roots(t)?;let raw=get_json(t,Request::Parents)?;
+    let rows=raw.as_array().context("Expected media library array")?;
+    if rows.len()>MAX_PARENTS{bail!("Media library exceeds review limit");}
+    let mut ids=HashSet::new();let mut parents=vec![];
+    for p in rows{
+        progress::checkpoint()?;let id=positive(p,"id")?;if !ids.insert(id){bail!("Duplicate media library ID");}
+        let title=p.get("title").or_else(||p.get("artistName")).and_then(Value::as_str).unwrap_or("").chars().take(256).collect();
+        let path=p.get("path").and_then(Value::as_str).map(str::to_owned);
+        parents.push(LibraryItem{id,path,title});
+    }
+    Ok(LibraryDiscovery{version,roots,parents})
+}
 fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->(Option<PathBuf>,FileState,Option<std::time::SystemTime>){
     let Ok(local)=c.map_path(path) else{return (None,FileState::Unmapped,None);};
     let mut modified=None;
@@ -98,15 +128,36 @@ fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->(Option<PathBuf>,FileState
 /// Partial failures return no snapshot: callers must retain previous inventory.
 pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>{
     let version=detect(c,t)?;
+    let selected_roots=match &c.scope{Scope::All=>&[][..],Scope::Selected{roots,..}=>roots.as_slice()};
+    if !selected_roots.is_empty(){
+        let advertised=roots(t)?;
+        for root in selected_roots{
+            if !advertised.iter().any(|p|crate::media::same_root(p,root).unwrap_or(false)){bail!("Selected root no longer advertised; retain previous observation");}
+        }
+    }
     let parents=get_json(t,Request::Parents)?;
     let parents=parents.as_array().context("Expected media library array")?;
     if parents.len()>MAX_PARENTS{bail!("Media library exceeds review limit");}
-    let mut seen_parents=HashSet::new();
-    let mut seen_files=HashSet::new();
-    let mut files=vec![];
+    let mut seen_parents=HashSet::new();let mut selected=vec![];
+    let requested:HashSet<u64>=match &c.scope{Scope::All=>HashSet::new(),Scope::Selected{parent_ids,..}=>parent_ids.iter().copied().collect()};
     for p in parents{progress::checkpoint()?;
         let id=positive(p,"id")?;
         if !seen_parents.insert(id){bail!("Duplicate media library ID");}
+        if !requested.is_empty()&&!requested.contains(&id){continue;}
+        if !selected_roots.is_empty(){
+            let path=text(p,"path")?;let mut included=false;
+            for root in selected_roots{if crate::media::path_within(path,root)?{included=true;break;}}
+            if !included{
+                if requested.contains(&id){bail!("Selected library moved outside selected roots; retain previous observation");}
+                continue;
+            }
+        }
+        selected.push((id,p));
+    }
+    if !requested.is_subset(&seen_parents){bail!("Selected library ID no longer present; retain previous observation");}
+    let mut seen_files=HashSet::new();let mut files=vec![];let total=selected.len() as u64;
+    for (index,(id,p)) in selected.into_iter().enumerate(){progress::checkpoint()?;
+        progress::report("Reviewing selected media libraries",index as u64,Some(total),progress::Unit::Files);
         let rows=get_json(t,Request::Files(id))?;
         let rows=rows.as_array().context("Expected media file array")?;
         if rows.len()>MAX_FILES-files.len(){bail!("Media file inventory exceeds review limit");}
@@ -122,10 +173,12 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
                 Some(path)=>path.to_owned(),
                 None=>crate::media::relative_file_path(text(p,"path")?,text(f,"relativePath")?)?,
             };
+            if !c.allows_file(id,&path)?{bail!("Media file outside selected scope; retain previous observation");}
             let (local_path,state,modified)=mapped(c,&path,bytes);
             files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:id,file_id,remote_path:path,bytes,local_path,state,modified});
         }
     }
+    progress::report("Reviewing selected media libraries",total,Some(total),progress::Unit::Files);
     Ok(Review{version,files})
 }
 
@@ -149,7 +202,27 @@ mod tests{
     }
     fn config(s:Service,root:&Path)->ConnectionSettings{
         ConnectionSettings{instance:"synthetic".into(),service:s,base_url:"https://example.invalid/arr".into(),
-            mappings:vec![Mapping{remote_root:"/library".into(),local_root:root.into()}]}
+            scope:Scope::All,mappings:vec![Mapping{remote_root:"/library".into(),local_root:root.into()}]}
+    }
+    #[test]fn scoped_inventory_requests_only_selected_parents_and_refuses_drift(){
+        let t=tempfile::tempdir().unwrap();let local=t.path().canonicalize().unwrap();
+        std::fs::write(local.join("ready.bin"),b"abc").unwrap();
+        for (s,v) in [(Service::Sonarr,"4.0.0"),(Service::Radarr,"6.0.0"),(Service::Lidarr,"3.0.0")]{
+            let mut c=config(s,&local);c.scope=Scope::Selected{roots:vec!["/library".into()],parent_ids:vec![7]};
+            let status=(Request::Status,json!({"appName":s.label(),"version":v}));
+            let advertised=(Request::Roots,json!([{"path":"/library"},{"path":"/library2"}]));
+            let parents=(Request::Parents,json!([{"id":7,"path":"/library/show"},{"id":8,"path":"/library2/show"},{"id":9,"path":"/library/other"}]));
+            let mut mock=Mock{items:vec![status.clone(),advertised.clone(),parents.clone(),(Request::Files(7),json!([{"id":1,"path":"/library/ready.bin","size":3}]))].into()};
+            assert_eq!(inventory(&c,&mut mock).unwrap().files.len(),1);assert!(mock.items.is_empty());
+            let mut mock=Mock{items:vec![status.clone(),advertised.clone(),parents.clone(),(Request::Files(7),json!([{"id":1,"path":"/library2/ready.bin","size":3}]))].into()};
+            assert!(inventory(&c,&mut mock).is_err());
+            let mut mock=Mock{items:vec![status.clone(),advertised.clone(),(Request::Parents,json!([{"id":8,"path":"/library2/show"}]))].into()};
+            assert!(inventory(&c,&mut mock).is_err());assert!(mock.items.is_empty());
+            let mut mock=Mock{items:vec![status.clone(),(Request::Roots,json!([{"path":"/library2"}]))].into()};
+            assert!(inventory(&c,&mut mock).is_err());
+            let mut mock=Mock{items:vec![status,advertised,parents].into()};
+            let discovery=discover_library(&c,&mut mock).unwrap();assert_eq!(discovery.roots.len(),2);assert_eq!(discovery.parents.len(),3);
+        }
     }
     #[test]fn all_services_use_expected_get_endpoints_and_classify_local_files(){
         let t=tempfile::tempdir().unwrap();

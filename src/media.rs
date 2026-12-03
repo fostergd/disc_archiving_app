@@ -6,9 +6,14 @@ pub enum Service{Sonarr,Radarr,Lidarr}
 impl Service{pub fn label(self)->&'static str{match self{Self::Sonarr=>"Sonarr",Self::Radarr=>"Radarr",Self::Lidarr=>"Lidarr"}}}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Mapping{pub remote_root:String,pub local_root:PathBuf}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize,Default)]
+pub enum Scope{#[default] All,Selected{roots:Vec<String>,parent_ids:Vec<u64>}}
+impl Scope{pub fn is_all(&self)->bool{matches!(self,Self::All)}}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct ConnectionSettings{
     pub instance:String,pub service:Service,pub base_url:String,pub mappings:Vec<Mapping>,
+    #[serde(default,skip_serializing_if="Scope::is_all")]
+    pub scope:Scope,
 }
 fn valid_component(c:&str)->bool{
     if c.is_empty()||c=="."||c==".."||c.ends_with('.')||c.ends_with(' ')||
@@ -32,6 +37,11 @@ fn remote(path:&str)->Result<(String,Vec<String>,bool)>{
     Ok((prefix,parts,fold))
 }
 fn equal(a:&str,b:&str,fold:bool)->bool{if fold{a.to_lowercase()==b.to_lowercase()}else{a==b}}
+pub(crate) fn path_within(path:&str,root:&str)->Result<bool>{
+    let(p,a,fold)=remote(path)?;let(q,b,other)=remote(root)?;
+    Ok(p==q&&fold==other&&b.len()<=a.len()&&b.iter().zip(&a).all(|(x,y)|equal(x,y,fold)))
+}
+pub(crate) fn same_root(a:&str,b:&str)->Result<bool>{Ok(path_within(a,b)?&&path_within(b,a)?)}
 pub(crate) fn relative_file_path(parent:&str,relative:&str)->Result<String>{
     remote(parent)?;
     let rel=relative.replace('\\',"/");
@@ -53,6 +63,16 @@ impl ConnectionSettings{
     pub fn validate(&self)->Result<()>{
         if self.instance.is_empty()||self.instance.len()>64||!self.instance.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){bail!("Use a unique instance ID containing letters, numbers, dash or underscore");}
         base_url(&self.base_url)?;
+        if let Scope::Selected{roots,parent_ids}=&self.scope{
+            if roots.len()>256||parent_ids.len()>20_000||(roots.is_empty()&&parent_ids.is_empty()){bail!("Choose at least one root or library ID within scope limits");}
+            let mut seen=HashSet::new();
+            for root in roots{
+                let(prefix,parts,fold)=remote(root)?;
+                let key=if fold{format!("{prefix}/{}",parts.join("/").to_lowercase())}else{format!("{prefix}/{}",parts.join("/"))};
+                if !seen.insert(key){bail!("Repeated selected root");}
+            }
+            let mut ids=HashSet::new();if parent_ids.iter().any(|&id|id==0||!ids.insert(id)){bail!("Invalid or repeated selected library ID");}
+        }
         let mut roots=HashSet::new();
         for m in &self.mappings{
             let (prefix,parts,fold)=remote(&m.remote_root)?;
@@ -60,6 +80,18 @@ impl ConnectionSettings{
             if !roots.insert(key)||!m.local_root.is_absolute()||m.local_root.components().any(|c|matches!(c,std::path::Component::ParentDir)){bail!("Mapping root repeated or local root not absolute");}
         }
         Ok(())
+    }
+    pub fn allows_file(&self,parent_id:u64,path:&str)->Result<bool>{
+        match &self.scope{
+            Scope::All=>Ok(true),
+            Scope::Selected{roots,parent_ids}=>{
+                if !parent_ids.is_empty()&&!parent_ids.contains(&parent_id){return Ok(false);}
+                remote(path)?;
+                if roots.is_empty(){return Ok(true);}
+                for root in roots{if path_within(path,root)?{return Ok(true);}}
+                Ok(false)
+            }
+        }
     }
     pub fn map_path(&self,path:&str)->Result<PathBuf>{
         self.validate()?;
@@ -86,7 +118,7 @@ mod tests{
     use super::*;
     #[test]fn longest_component_mapping_and_secret_free_settings(){
         let t=tempfile::tempdir().unwrap();
-        let c=ConnectionSettings{instance:"tv-main".into(),service:Service::Sonarr,base_url:"https://host:8989/sonarr".into(),mappings:vec![
+        let c=ConnectionSettings{instance:"tv-main".into(),service:Service::Sonarr,base_url:"https://host:8989/sonarr".into(),scope:Scope::All,mappings:vec![
             Mapping{remote_root:"/tv".into(),local_root:t.path().join("all")},
             Mapping{remote_root:"/tv/special".into(),local_root:t.path().join("special")},
             Mapping{remote_root:"C:/Media".into(),local_root:t.path().join("win")}]};

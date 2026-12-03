@@ -175,7 +175,7 @@ impl GetTransport for WindowsGet{
 mod tests{
     use super::*;
     #[test]fn endpoint_and_credential_identity_are_bound_without_real_keys(){
-        let mut c=ConnectionSettings{instance:"synthetic".into(),service:Service::Sonarr,base_url:"https://example.invalid:8443/sonarr".into(),mappings:vec![]};
+        let mut c=ConnectionSettings{instance:"synthetic".into(),service:Service::Sonarr,base_url:"https://example.invalid:8443/sonarr".into(),scope:crate::media::Scope::All,mappings:vec![]};
         let ep=endpoint(&c,false).unwrap();assert_eq!(ep.host,"example.invalid");assert_eq!(ep.port,8443);assert_eq!(ep.base,"/sonarr");assert!(ep.https);
         let original=target(&c).unwrap();
         c.base_url="http://example.invalid:8989".into();
@@ -203,7 +203,7 @@ mod tests{
                 let response=format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nLocation: /unexpected\r\nConnection: close\r\n\r\n{payload}",payload.len());
                 stream.write_all(response.as_bytes()).unwrap();
             });
-            let c=ConnectionSettings{instance:"synthetic".into(),service:Service::Sonarr,base_url:format!("http://127.0.0.1:{port}/arr"),mappings:vec![]};
+            let c=ConnectionSettings{instance:"synthetic".into(),service:Service::Sonarr,base_url:format!("http://127.0.0.1:{port}/arr"),scope:crate::media::Scope::All,mappings:vec![]};
             let mut get=WindowsGet::new(&c,ApiKey::new("synthetic-fixture").unwrap(),true).unwrap();
             let result=get.get(Request::Status);
             worker.join().unwrap();
