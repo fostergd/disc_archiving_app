@@ -1,21 +1,37 @@
-//! Explicit single-candidate media append review; no mutation before approved apply.
+//! Explicit reviewed media batch append; no mutation before approved apply.
 use super::*;
 use crate::{media::ConnectionSettings,media_inventory as inv,media_match,refresh};
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Provenance{
+    pub entry:Entry,pub settings:ConnectionSettings,pub observation_id:i64,pub parent_id:u64,pub file_id:u64,
+    pub remote_path:String,pub modified:std::time::SystemTime,pub reviewed_utc_ms:u64,
+}
 #[derive(Clone)]
 pub struct Proposal{
-    pub revision:String,pub settings:ConnectionSettings,pub observation_id:i64,pub file_id:u64,
-    pub evidence:inv::SavedEvidence,pub addition:refresh::Addition,pub new_discs:Vec<Disc>,pub unassigned:Vec<Entry>,
+    pub revision:String,pub settings:ConnectionSettings,pub observation_id:i64,pub file_ids:Vec<u64>,
+    pub evidence:Vec<inv::SavedEvidence>,pub additions:Vec<refresh::Addition>,pub provenance:Vec<Provenance>,
+    pub new_discs:Vec<Disc>,pub unassigned:Vec<Entry>,pub initial:bool,
+}
+fn planning_base(p:&crate::project::Project,history:&crate::jobs::Snapshot)->Result<crate::project::Project>{
+    let mut base=p.clone();
+    if base.plan.is_none(){
+        if !base.sources.is_empty()||base.inventory.as_ref().is_some_and(|i|!i.files.is_empty()||!i.errors.is_empty())||
+            !base.media_appended.is_empty()||!base.manual_archive.is_empty()||!base.prepared_images.is_empty()||!history.records.is_empty(){
+            bail!("Initial media-only planning requires an empty managed project with no existing archive evidence");
+        }
+        base.inventory=Some(Inventory::default());
+        base.plan=Some(Plan{strategy:p.strategy,reserve:p.reserve,discs:vec![],oversized:vec![]});
+    }
+    Ok(base)
 }
 fn eligible(r:&media_match::MatchReport)->bool{
     r.confirmed_readbacks==0&&r.owner_declarations==0&&r.imported_declarations==0&&!r.folder_overlap&&!r.other_mapping_overlap&&!r.planned_overlap&&!r.same_snapshot_alias&&r.unresolved_roots==0
 }
-pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)->Result<Proposal>{
+fn candidate(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64,p:&crate::project::Project,history:&crate::jobs::Snapshot)->Result<(inv::SavedEvidence,refresh::Addition,Provenance)>{
     let evidence=inv::saved_evidence(project,rev,c,id,file_id)?;
     let fresh=media_match::inspect(project,rev,c,id,file_id,evidence.shared.as_deref())?;
     if fresh!=evidence.report{bail!("Checksum or archive evidence changed; repeat review");}
     if !eligible(&fresh){bail!("Matching archive evidence or source overlap requires separate reconciliation");}
-    let (p,actual)=crate::project::load_revision(project)?;
-    if actual!=rev{bail!("Project changed; reopen and review");}
     let inventory=p.inventory.as_ref().context("Create initial inventory and plan first")?;
     if !inventory.errors.is_empty(){bail!("Resolve inventory errors before adding media");}
     let view=inv::load(project,rev,c)?;
@@ -40,35 +56,105 @@ pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)-
     }
     if !p.extensions.is_empty()&&!source.extension().and_then(|s|s.to_str()).is_some_and(|ext|p.extensions.iter().any(|e|e.trim_start_matches('.').eq_ignore_ascii_case(ext))){bail!("Selected file does not match project extensions");}
     let entry=Entry{source,archive,bytes:file.bytes,sha256:Some(sha.clone())};
-    let history=refresh::bound_history(&p)?;
-    if refresh::known_hashes(&p,&history).get(&entry.bytes).is_some_and(|h|h.contains(&sha)){bail!("Matching known content; review before adding");}
+    if refresh::known_hashes(p,history).get(&entry.bytes).is_some_and(|h|h.contains(&sha)){bail!("Matching known content; review before adding");}
+    // Unknown same-size content must be compared, not silently assumed distinct.
+    for e in &inventory.files{
+        if e.bytes==entry.bytes&&e.sha256.is_none(){
+            let before=refresh::file_stamp(e)?;
+            let h=digest_stage(&e.source,"Checking same-size existing inventory content",e.bytes)?;
+            if refresh::file_stamp(e)?!=before{bail!("Existing file changed during duplicate review");}
+            if h.eq_ignore_ascii_case(&sha){bail!("Matching existing inventory content");}
+        }
+    }
     let overlaps=|e:&Entry|e.archive.eq_ignore_ascii_case(&entry.archive)||media_match::path_key(&e.source)==media_match::path_key(&entry.source)||e.source.canonicalize().is_ok_and(|v|media_match::path_key(&v)==media_match::path_key(&entry.source));
     if inventory.files.iter().any(&overlaps)||p.manual_archive.iter().any(|m|overlaps(&m.entry)){bail!("Existing inventory or declaration overlaps candidate");}
     for record in &history.records{if let Some(m)=&record.manifest{for f in &m.files{
         if overlaps(&Entry{source:f.source.clone(),archive:f.archive.clone(),bytes:f.bytes,sha256:Some(f.sha256.clone())}){bail!("Historical manifest overlaps candidate");}
     }}}
-    let addition=refresh::Addition{entry,modified};
-    let (new_discs,unassigned)=refresh::append_plan(project,&p,&history,std::slice::from_ref(&addition))?;
+    let provenance=Provenance{entry:entry.clone(),settings:c.clone(),observation_id:id,parent_id:file.parent_id,file_id,
+        remote_path:file.remote_path.clone(),modified,reviewed_utc_ms:evidence.reviewed_utc_ms};
+    Ok((evidence,refresh::Addition{entry,modified},provenance))
+}
+pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)->Result<Proposal>{
+    propose_batch(project,rev,c,id,&[file_id])
+}
+pub fn propose_batch(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,files:&[u64])->Result<Proposal>{
+    if files.is_empty()||files.len()>256{bail!("Select 1 to 256 media candidates");}
+    let mut ids=files.to_vec();ids.sort_unstable();ids.dedup();
+    if ids.len()!=files.len(){bail!("Repeated candidate ID");}
+    let (saved,actual)=crate::project::load_revision(project)?;
+    if actual!=rev{bail!("Project changed; reopen and review");}
+    let initial=saved.plan.is_none();
+    let history=refresh::bound_history(&saved)?;
+    let p=planning_base(&saved,&history)?;
+    let mut evidence=vec![];let mut additions=vec![];let mut provenance=vec![];
+    let mut paths=HashSet::new();let mut hashes=HashSet::new();let mut names=HashSet::new();
+    for file in &ids{
+        let (e,a,pr)=candidate(project,rev,c,id,*file,&p,&history)?;
+        if !paths.insert(media_match::path_key(&a.entry.source))||!hashes.insert((a.entry.bytes,e.report.sha256.clone()))||!names.insert(a.entry.archive.to_lowercase()){
+            bail!("Selected batch contains overlapping paths or duplicate content");
+        }
+        evidence.push(e);additions.push(a);provenance.push(pr);
+    }
+    let (new_discs,unassigned)=refresh::append_plan(project,&p,&history,&additions)?;
     if crate::project::load_revision(project)?.1!=rev{bail!("Project changed during proposal");}
-    Ok(Proposal{revision:rev.into(),settings:c.clone(),observation_id:id,file_id,evidence,addition,new_discs,unassigned})
+    let view=inv::load(project,rev,c)?;
+    if view.stale||view.snapshot_id!=Some(id){bail!("Media observation changed during proposal");}
+    Ok(Proposal{revision:rev.into(),settings:c.clone(),observation_id:id,file_ids:ids,evidence,additions,provenance,new_discs,unassigned,initial})
 }
 pub fn apply(project:&Path,proposal:&Proposal)->Result<String>{
-    let current=propose(project,&proposal.revision,&proposal.settings,proposal.observation_id,proposal.file_id)?;
-    if current.evidence!=proposal.evidence||current.addition!=proposal.addition||
+    let current=propose_batch(project,&proposal.revision,&proposal.settings,proposal.observation_id,&proposal.file_ids)?;
+    if current.evidence!=proposal.evidence||current.additions!=proposal.additions||current.provenance!=proposal.provenance||current.initial!=proposal.initial||
         serde_json::to_value((&current.new_discs,&current.unassigned))?!=serde_json::to_value((&proposal.new_discs,&proposal.unassigned))?{bail!("Reviewed proposal changed; repeat review");}
-    let (mut p,rev)=crate::project::load_revision(project)?;
+    let (saved,rev)=crate::project::load_revision(project)?;
     if rev!=proposal.revision{bail!("Project changed");}
-    let history=refresh::bound_history(&p)?;
-    let (discs,unassigned)=refresh::append_plan(project,&p,&history,std::slice::from_ref(&current.addition))?;
+    let history=refresh::bound_history(&saved)?;
+    let mut p=planning_base(&saved,&history)?;
+    let (discs,unassigned)=refresh::append_plan(project,&p,&history,&current.additions)?;
     if serde_json::to_value((&discs,&unassigned))?!=serde_json::to_value((&proposal.new_discs,&proposal.unassigned))?{bail!("Plan delta changed");}
-    if refresh::file_stamp(&current.addition.entry)?!=current.addition.modified{bail!("Candidate changed");}
-    if refresh::known_hashes(&p,&history).get(&current.addition.entry.bytes).is_some_and(|h|h.contains(&current.evidence.report.sha256)){bail!("New matching known content; repeat review");}
+    let known=refresh::known_hashes(&p,&history);
+    for a in &current.additions{
+        if refresh::file_stamp(&a.entry)?!=a.modified{bail!("Candidate changed");}
+        if known.get(&a.entry.bytes).is_some_and(|h|h.contains(a.entry.sha256.as_ref().unwrap())){bail!("New matching known content; repeat review");}
+    }
+    let view=inv::load(project,&rev,&proposal.settings)?;
+    if view.stale||view.snapshot_id!=Some(proposal.observation_id){bail!("Media observation changed before apply");}
     let inventory=p.inventory.as_mut().context("Missing inventory")?;
-    p.media_appended.push(current.addition.entry.clone());
-    inventory.files.push(current.addition.entry);sort_entries(&mut inventory.files);
+    for a in current.additions{p.media_appended.push(a.entry.clone());inventory.files.push(a.entry);}
+    p.media_provenance.extend(current.provenance);
+    sort_entries(&mut inventory.files);
     let plan=p.plan.as_mut().context("Missing plan")?;
     plan.discs.extend(discs);plan.oversized.extend(unassigned);
     p.validate()?;crate::project::save_revision(project,&rev,&p)
+}
+
+/// Reconstruct a folder scan without dropping, rehashing or replacing accepted
+/// media entries. When a plan exists, keep the exact previous inventory rows
+/// and assignments; additions/changes require the separate refresh workflow.
+pub fn reconstruct(saved:&Inventory,folder:Inventory,media:&[Entry])->Result<Inventory>{
+    if !folder.errors.is_empty(){bail!("Folder scan incomplete; retain previous mixed inventory");}
+    let mut source=HashSet::new();let mut names=HashSet::new();
+    for f in &folder.files{
+        if !source.insert(media_match::path_key(&f.source))||!names.insert(f.archive.to_lowercase()){bail!("Duplicate folder source identity");}
+    }
+    let mut combined=folder;
+    for f in media{
+        if !saved.files.contains(f){bail!("Saved media provenance absent from inventory");}
+        if !source.insert(media_match::path_key(&f.source))||!names.insert(f.archive.to_lowercase()){bail!("Folder and accepted media sources overlap; retain original inventory");}
+        combined.files.push(f.clone());
+    }
+    sort_entries(&mut combined.files);Ok(combined)
+}
+pub fn preserve_planned_inventory(saved:&Inventory,mixed:Inventory)->Result<Inventory>{
+    // Scan is diagnostic only for a planned project. No changed/deleted row
+    // may replace a protected assignment; only exact metadata-compatible rows
+    // can clear the stale scan status. Preserve existing digest metadata.
+    let index:HashMap<_,_>=saved.files.iter().map(|f|(&f.archive,f)).collect();
+    if mixed.files.len()!=saved.files.len()||mixed.files.iter().any(|f|!index.get(&f.archive).is_some_and(|e|
+        e.source==f.source&&e.bytes==f.bytes&&match (&e.sha256,&f.sha256){(Some(a),Some(b))=>a==b,_=>true})){
+        bail!("Mixed scan differs from saved plan; retain original inventory and use reviewed refresh");
+    }
+    Ok(saved.clone())
 }
 #[cfg(test)]
 mod tests{
@@ -97,5 +183,32 @@ mod tests{
         assert!(crate::project::save_revision(&project,&latest,&p).is_err());
         assert_eq!(serde_json::to_value(&plan.discs[0]).unwrap(),original);assert_eq!(plan.discs.len(),2);assert_eq!(plan.discs[1].files.len(),1);
         assert!(apply(&project,&proposal).is_err());
+    }
+    #[test]fn initial_media_batch_and_duplicate_hold_are_atomic(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        let media=root.join("media");std::fs::create_dir(&media).unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
+        let project=root.join("initial.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
+        crate::project::create_managed(&project,&p).unwrap();
+        let (_,rev)=crate::project::load_revision(&project).unwrap();
+        let mut files=vec![];
+        for (id,body) in [(1,b"abc"),(2,b"def"),(3,b"abc")]{
+            let name=format!("{id}.bin");let path=media.join(&name);std::fs::write(&path,body).unwrap();
+            files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:id,remote_path:format!("/tv/{name}"),
+                bytes:3,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(path).unwrap().modified().unwrap())});
+        }
+        let attempt=inv::begin(&project,&rev,&c).unwrap();
+        inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
+        let id=inv::load(&project,&rev,&c).unwrap().snapshot_id.unwrap();
+        for file in 1..=3{inv::review_and_store(&project,&rev,&c,id,file,None).unwrap();}
+        let before=std::fs::read(&project).unwrap();
+        assert!(propose_batch(&project,&rev,&c,id,&[1,3]).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
+        let proposal=propose_batch(&project,&rev,&c,id,&[2,1]).unwrap();assert!(proposal.initial);
+        assert_eq!(proposal.file_ids,vec![1,2]);apply(&project,&proposal).unwrap();
+        let p=crate::project::load(&project).unwrap();assert_eq!(p.media_appended.len(),2);assert_eq!(p.media_provenance.len(),2);
+        let saved=p.inventory.unwrap();
+        assert_eq!(reconstruct(&saved,Inventory::default(),&p.media_appended).unwrap().files,saved.files);
+        assert!(reconstruct(&saved,saved.clone(),&p.media_appended).is_err());
+        let empty=Inventory::default();assert!(preserve_planned_inventory(&saved,empty).is_err());
     }
 }

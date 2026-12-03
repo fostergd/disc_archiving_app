@@ -216,16 +216,16 @@ pub(crate) fn append_plan(path:&Path,p:&Project,history:&crate::jobs::Snapshot,a
     }
     // Reserve identities and content from all registered prepared images.
     // Unknown/missing metadata prevents a safe update, rather than guessing.
-    let mut prepared_sources=HashSet::new();let mut prepared_names=HashSet::new();
+    let mut prepared_sources=HashSet::new();let mut prepared_names=HashSet::new();let mut prepared_hashes=HashSet::new();
     for image in &p.prepared_images{
         let (receipt,manifest)=crate::image::load_managed_image(image)?.context("Prepared image metadata unavailable; recover it before updating plan")?;
         let m:crate::image::PreparedDisc=serde_json::from_reader(std::io::BufReader::new(File::open(manifest)?))?;
         crate::image::validate_manifest(&m)?;
         number=number.max(receipt.number);labels.insert(receipt.label.to_ascii_lowercase());
-        for f in m.files{prepared_sources.insert(key(&f.source));prepared_names.insert(f.archive.to_lowercase());}
+        for f in m.files{prepared_sources.insert(key(&f.source));prepared_names.insert(f.archive.to_lowercase());prepared_hashes.insert((f.bytes,f.sha256.to_ascii_lowercase()));}
     }
     for a in additions{
-        if prepared_sources.contains(&key(&a.entry.source))||prepared_names.contains(&a.entry.archive.to_lowercase()){
+        if prepared_sources.contains(&key(&a.entry.source))||prepared_names.contains(&a.entry.archive.to_lowercase())||a.entry.sha256.as_ref().is_some_and(|h|prepared_hashes.contains(&(a.entry.bytes,h.to_ascii_lowercase()))){
             bail!("Candidate overlaps prepared image evidence: {}",a.entry.archive);
         }
     }

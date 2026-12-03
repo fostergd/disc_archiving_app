@@ -18,6 +18,8 @@ pub struct Project {
     /// Explicitly appended media entries must survive a folder-only rescan.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub media_appended:Vec<Entry>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub media_provenance:Vec<crate::media_append::Provenance>,
     pub extensions:Vec<String>,
     pub exclusions:Vec<String>,
     pub hash:bool,
@@ -37,7 +39,7 @@ pub struct Project {
     pub prepared_images:Vec<PathBuf>,
 }
 impl Default for Project {
-    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],manual_archive:vec![],media_connections:vec![],media_appended:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
+    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],manual_archive:vec![],media_connections:vec![],media_appended:vec![],media_provenance:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
 }
 impl Project {
     pub fn validate(&self)->Result<()>{
@@ -51,6 +53,12 @@ impl Project {
                 !self.inventory.as_ref().is_some_and(|i|i.files.contains(entry)){
                 bail!("Explicit media additions must remain in saved inventory; use the media workflow to reconcile");
             }
+        }
+        let mut provenance_names=HashSet::new();
+        for pr in &self.media_provenance{
+            pr.settings.validate()?;
+            if pr.observation_id<=0||pr.file_id==0||pr.parent_id==0||!provenance_names.insert(pr.entry.archive.to_lowercase())||
+                !self.media_appended.contains(&pr.entry)||pr.remote_path.is_empty(){bail!("Invalid saved media source provenance");}
         }
         let mut refresh=HashSet::new();
         for root in &self.refreshable_sources{
@@ -174,6 +182,7 @@ fn present(path:&Path)->Result<bool>{
     match std::fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}
 }
 fn protect_plan(path:&Path,old:&Project,next:&Project)->Result<()>{
+    if old.media_provenance.iter().any(|pr|!next.media_provenance.contains(pr)){bail!("Cannot discard saved media source provenance");}
     if old.media_appended.iter().any(|e|!next.media_appended.contains(e)){bail!("Cannot discard explicit media additions from this saved project");}
     if old.prepared_images.iter().any(|img|!next.prepared_images.contains(img)){bail!("Cannot discard prepared image references from this saved project");}
     let Some(prior)=&old.plan else{return Ok(());};

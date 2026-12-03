@@ -188,13 +188,24 @@ fn require_latest(db:&Connection,c:&ConnectionSettings,id:i64)->Result<()>{
 }
 /// Owner acknowledgement is not a declaration of archived content.
 pub fn acknowledge(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,event:&PendingChange)->Result<()>{
+    set_acknowledged(project,rev,c,id,event,true)
+}
+pub fn reverse_acknowledgement(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,event:&PendingChange)->Result<()>{
+    set_acknowledged(project,rev,c,id,event,false)
+}
+fn set_acknowledged(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,event:&PendingChange,ack:bool)->Result<()>{
     let view=load(project,rev,c)?;
-    if view.stale||view.snapshot_id!=Some(id)||!view.unresolved.contains(event){bail!("Change is no longer in current unresolved review");}
+    if view.stale||view.snapshot_id!=Some(id)||!view.historical.contains(event)||view.unresolved.contains(event)!=ack{bail!("Change is not eligible for this acknowledgement action");}
     let mut db=open(project,true)?.context("Missing inventory database")?;
     let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     require_latest(&tx,c,id)?;check_project(project,rev,c)?;
-    tx.execute("INSERT INTO owner_reviews(kind,identity,payload) VALUES('ack',?1,?2)",
-        params![event_key(c,event)?,serde_json::to_string(&(rev,timestamp()?,event))?])?;
+    let key=event_key(c,event)?;
+    if has_review(&tx,"ack",&key)?==ack{bail!("Acknowledgement state changed");}
+    let payload=serde_json::to_string(&(rev,timestamp()?,event,ack))?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS acknowledgement_log(id INTEGER PRIMARY KEY,identity TEXT NOT NULL,payload TEXT NOT NULL);")?;
+    tx.execute("INSERT INTO acknowledgement_log(identity,payload) VALUES(?1,?2)",params![key,payload])?;
+    if ack{tx.execute("INSERT INTO owner_reviews(kind,identity,payload) VALUES('ack',?1,?2)",params![key,payload])?;}
+    else{tx.execute("DELETE FROM owner_reviews WHERE kind='ack' AND identity=?1",params![key])?;}
     tx.commit()?;Ok(())
 }
 #[derive(Clone,Serialize,Deserialize,PartialEq,Eq)]
@@ -376,6 +387,9 @@ mod tests{
         assert!(acknowledge(&p,&r,&c,third.id,&event).is_err());
         let fourth=begin(&p,&r,&c).unwrap();finish(&fourth,review(view.snapshot.unwrap().review.files)).unwrap();
         assert_eq!(load(&p,&r,&c).unwrap().unresolved.len(),204);
+        reverse_acknowledgement(&p,&r,&c,fourth.id,&event).unwrap();
+        assert_eq!(load(&p,&r,&c).unwrap().unresolved.len(),205);
+        assert!(reverse_acknowledgement(&p,&r,&c,fourth.id,&event).is_err());
     }
     #[test]fn timestamp_change_is_not_content_proof(){
         let t=tempfile::tempdir().unwrap();let(_,_,c)=fixture(&t);
