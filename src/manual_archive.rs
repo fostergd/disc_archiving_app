@@ -65,7 +65,7 @@ fn occupied(path:&Path)->Result<bool>{
 }
 /// Return the current, safely removable pending assignments. Unknown image
 /// metadata conservatively blocks editing rather than guessing.
-fn editable_pending(path:&Path,p:&Project)->Result<Vec<Entry>>{
+pub(crate) fn editable_pending(path:&Path,p:&Project)->Result<Vec<Entry>>{
     let Some(plan)=&p.plan else{return Ok(vec![]);};
     let history=p.recording_history.as_ref().context("Link original recording journal first")?.snapshot()?;
     if history.records.iter().any(|r|r.job.state!="written_unverified"&&r.job.reconciliation.is_none()){

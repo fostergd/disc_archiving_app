@@ -20,6 +20,8 @@ pub struct Project {
     pub media_appended:Vec<Entry>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub media_provenance:Vec<crate::media_append::Provenance>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub media_relocations:Vec<crate::media_append::Relocation>,
     pub extensions:Vec<String>,
     pub exclusions:Vec<String>,
     pub hash:bool,
@@ -39,7 +41,7 @@ pub struct Project {
     pub prepared_images:Vec<PathBuf>,
 }
 impl Default for Project {
-    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],manual_archive:vec![],media_connections:vec![],media_appended:vec![],media_provenance:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
+    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],manual_archive:vec![],media_connections:vec![],media_appended:vec![],media_provenance:vec![],media_relocations:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
 }
 impl Project {
     pub fn validate(&self)->Result<()>{
@@ -49,11 +51,14 @@ impl Project {
         let mut media_names=HashSet::new();
         for entry in &self.media_appended{
             if !media_names.insert(entry.archive.to_lowercase())||!entry.source.is_absolute()||
-                !entry.sha256.as_ref().is_some_and(|h|h.len()==64&&h.bytes().all(|b|b.is_ascii_hexdigit()))||
-                !self.inventory.as_ref().is_some_and(|i|i.files.contains(entry)){
+                !entry.sha256.as_ref().is_some_and(|h|h.len()==64&&h.bytes().all(|b|b.is_ascii_hexdigit())){
                 bail!("Explicit media additions must remain in saved inventory; use the media workflow to reconcile");
             }
         }
+        for entry in crate::media_append::active_entries(&self.media_appended,&self.media_relocations)?{
+            if !self.inventory.as_ref().is_some_and(|i|i.files.contains(&entry)){bail!("Active media entry absent from inventory");}
+        }
+        for relocation in &self.media_relocations{relocation.observed.settings.validate()?;}
         let mut provenance_names=HashSet::new();
         for pr in &self.media_provenance{
             pr.settings.validate()?;
@@ -182,6 +187,7 @@ fn present(path:&Path)->Result<bool>{
     match std::fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}
 }
 fn protect_plan(path:&Path,old:&Project,next:&Project)->Result<()>{
+    if !next.media_relocations.starts_with(&old.media_relocations){bail!("Cannot discard media relocation history");}
     if old.media_provenance.iter().any(|pr|!next.media_provenance.contains(pr)){bail!("Cannot discard saved media source provenance");}
     if old.media_appended.iter().any(|e|!next.media_appended.contains(e)){bail!("Cannot discard explicit media additions from this saved project");}
     if old.prepared_images.iter().any(|img|!next.prepared_images.contains(img)){bail!("Cannot discard prepared image references from this saved project");}

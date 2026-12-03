@@ -155,13 +155,40 @@ pub fn apply(project:&Path,proposal:&Proposal)->Result<String>{
     p.validate()?;crate::project::save_revision(project,&rev,&p)
 }
 
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Relocation{pub original:Entry,pub replacement:Entry,pub observed:Provenance}
+pub fn active_entries(entries:&[Entry],relocations:&[Relocation])->Result<Vec<Entry>>{
+    let mut active=entries.to_vec();
+    for r in relocations{
+        if r.original.archive!=r.replacement.archive||r.original.bytes!=r.replacement.bytes||
+            r.original.sha256!=r.replacement.sha256||r.original.source==r.replacement.source||
+            r.observed.entry!=r.replacement||r.original.sha256.is_none(){bail!("Invalid media relocation evidence");}
+        let index=active.iter().position(|e|e==&r.original).context("Relocation source is not active")?;
+        if active.iter().enumerate().any(|(i,e)|i!=index&&media_match::path_key(&e.source)==media_match::path_key(&r.replacement.source)){bail!("Relocation aliases another accepted source");}
+        active[index]=r.replacement.clone();
+    }
+    Ok(active)
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub enum VersionState{Untracked,LegacyAssociation,ExactContent,RelocatedContent,ChangedContent,DifferentIdentity,Ambiguous}
+pub enum VersionState{Untracked,LegacyAssociation,ExactContent,RelocatedContent,ChangedContent,DifferentIdentity,Ambiguous,Unavailable,MissingObservation}
 #[derive(Clone,Debug)]
 pub struct VersionReview{pub state:VersionState,pub file_id:u64,pub prior_archives:Vec<String>,pub sha256:String}
 /// Reconciliation is review only. The legacy association can be bound
 /// explicitly when exactly one saved legacy entry has matching path/content.
 pub fn review_version(project:&Path,rev:&str,s:&Selection,shared:Option<&Path>)->Result<VersionReview>{
+    let (p,actual)=crate::project::load_revision(project)?;if actual!=rev{bail!("Project changed");}
+    let view=inv::load(project,rev,&s.settings)?;
+    if view.stale||view.snapshot_id!=Some(s.observation_id){bail!("Observation changed");}
+    let snapshot=view.snapshot.context("Missing observation")?;
+    let state=match snapshot.review.files.iter().find(|f|f.file_id==s.file_id){
+        None=>Some(VersionState::MissingObservation),
+        Some(f) if f.state!=crate::media_api::FileState::Ready||f.modified.is_none()=>Some(VersionState::Unavailable),
+        _=>None,
+    };
+    if let Some(state)=state{
+        let prior_archives=p.media_provenance.iter().filter(|pr|pr.settings.instance.eq_ignore_ascii_case(&s.settings.instance)&&pr.file_id==s.file_id).map(|pr|pr.entry.archive.clone()).collect();
+        return Ok(VersionReview{state,file_id:s.file_id,prior_archives,sha256:String::new()});
+    }
     let receipt=inv::review_and_store(project,rev,&s.settings,s.observation_id,s.file_id,shared)?;
     version_from_receipt(project,rev,s,&receipt)
 }
@@ -175,11 +202,13 @@ fn version_from_receipt(project:&Path,rev:&str,s:&Selection,receipt:&inv::SavedE
     let hash=&receipt.report.sha256;
     let same_content=|e:&Entry|e.bytes==f.bytes&&e.sha256.as_ref().is_some_and(|h|h.eq_ignore_ascii_case(hash));
     let same_path=|e:&Entry|media_match::path_key(&e.source)==media_match::path_key(&local);
-    let identity:Vec<_>=p.media_provenance.iter().filter(|pr|pr.settings.instance.eq_ignore_ascii_case(&s.settings.instance)&&pr.file_id==s.file_id).collect();
+    let identity:Vec<_>=p.media_provenance.iter().chain(p.media_relocations.iter().map(|r|&r.observed)).filter(|pr|pr.settings.instance.eq_ignore_ascii_case(&s.settings.instance)&&pr.file_id==s.file_id).collect();
+    let active=active_entries(&p.media_appended,&p.media_relocations)?;
+    let identity:Vec<_>=identity.into_iter().filter(|pr|active.contains(&pr.entry)).collect();
     let legacy:Vec<_>=p.media_appended.iter().filter(|e|!p.media_provenance.iter().any(|pr|&pr.entry==*e)&&same_path(e)&&same_content(e)).collect();
     let mut prior=Vec::new();
-    let state=if identity.len()>1||legacy.len()>1||(!identity.is_empty()&&!legacy.is_empty()){VersionState::Ambiguous}
-    else if let Some(pr)=identity.first(){
+    let state=if legacy.len()>1||(!identity.is_empty()&&!legacy.is_empty()){VersionState::Ambiguous}
+    else if let Some(pr)=identity.last(){
         prior.push(pr.entry.archive.clone());
         if pr.settings!=s.settings||pr.parent_id!=f.parent_id{VersionState::DifferentIdentity}
         else if !same_content(&pr.entry){VersionState::ChangedContent}
@@ -204,6 +233,85 @@ pub fn bind_legacy(project:&Path,rev:&str,s:&Selection)->Result<String>{
     let (_,modified)=media_match::checked_file(f)?;
     p.media_provenance.push(Provenance{entry,settings:s.settings.clone(),observation_id:s.observation_id,parent_id:f.parent_id,file_id:s.file_id,remote_path:f.remote_path.clone(),modified,reviewed_utc_ms:receipt.reviewed_utc_ms,recovered:true});
     crate::project::save_revision(project,rev,&p)
+}
+
+#[derive(Clone)]
+pub struct VersionProposal{pub revision:String,pub selection:Selection,pub receipt:inv::SavedEvidence,pub prior:Entry,pub next:Entry,pub observed:Provenance,pub relocate:bool,pub new_discs:Vec<Disc>,pub unassigned:Vec<Entry>}
+pub fn propose_version(project:&Path,rev:&str,s:&Selection)->Result<VersionProposal>{
+    let receipt=inv::saved_evidence(project,rev,&s.settings,s.observation_id,s.file_id)?;
+    let fresh=media_match::inspect(project,rev,&s.settings,s.observation_id,s.file_id,receipt.shared.as_deref())?;
+    if fresh!=receipt.report{bail!("Version evidence changed; repeat review");}
+    let reviewed=version_from_receipt(project,rev,s,&receipt)?;
+    let relocate=reviewed.state==VersionState::RelocatedContent;
+    if !relocate&&reviewed.state!=VersionState::ChangedContent{bail!("Only reviewed relocation or changed content may be proposed");}
+    let (p,actual)=crate::project::load_revision(project)?;if actual!=rev{bail!("Project changed");}
+    let history=refresh::bound_history(&p)?;
+    let active=active_entries(&p.media_appended,&p.media_relocations)?;
+    let prior=active.iter().find(|e|reviewed.prior_archives.contains(&e.archive)).context("Prior version missing")?.clone();
+    let view=inv::load(project,rev,&s.settings)?;
+    if view.stale||view.snapshot_id!=Some(s.observation_id){bail!("Observation changed");}
+    let snapshot=view.snapshot.context("Missing observation")?;
+    let f=snapshot.review.files.iter().find(|f|f.file_id==s.file_id).context("File absent")?;
+    let (source,modified)=media_match::checked_file(f)?;
+    if fresh.folder_overlap||fresh.other_mapping_overlap||fresh.planned_overlap||fresh.same_snapshot_alias||fresh.unresolved_roots!=0{
+        bail!("Version source overlap requires separate reconciliation");
+    }
+    let inv=p.inventory.as_ref().context("Missing inventory")?;
+    if inv.files.iter().any(|e|media_match::path_key(&e.source)==media_match::path_key(&source)){bail!("Version source overlaps existing inventory");}
+    let (next,new_discs,unassigned)=if relocate{
+        if !crate::manual_archive::editable_pending(project,&p)?.contains(&prior)||p.manual_archive.iter().any(|m|m.entry.archive.eq_ignore_ascii_case(&prior.archive)){
+            bail!("Only an unlocked, unprepared, unrecorded pending assignment can relocate");
+        }
+        // Historical or prepared overlap is not editable, even when another
+        // disc identity has a matching path or checksum.
+        if history.records.iter().filter_map(|r|r.manifest.as_ref()).flat_map(|m|&m.files).any(|e|e.archive.eq_ignore_ascii_case(&prior.archive)||e.source==prior.source){bail!("Historical manifest protects prior source");}
+        let mut next=prior.clone();next.source=source;
+        (next,vec![],vec![])
+    }else{
+        if !eligible(&fresh){bail!("New version matches existing archive evidence or overlaps sources");}
+        // Preserve the original version at its original source. If it cannot
+        // still be read, only verified full readback evidence permits append.
+        let archived=history.records.iter().filter(|r|r.job.state=="written_unverified"&&r.job.verification_status.as_deref()==Some("content_verified"))
+            .filter_map(|r|r.manifest.as_ref()).flat_map(|m|&m.files).any(|e|e.archive==prior.archive&&e.bytes==prior.bytes&&prior.sha256.as_ref()==Some(&e.sha256));
+        if !archived{
+            let stamp=refresh::file_stamp(&prior)?;
+            if digest_stage(&prior.source,"Checking prior version",prior.bytes)?!=*prior.sha256.as_ref().context("Prior checksum missing")?||refresh::file_stamp(&prior)?!=stamp{bail!("Prior version is not preserved; resolve before appending upgrade");}
+        }
+        if refresh::known_hashes(&p,&history).get(&f.bytes).is_some_and(|h|h.contains(&fresh.sha256)){bail!("Matching known content");}
+        for e in &inv.files{if e.bytes==f.bytes&&e.sha256.is_none(){let before=refresh::file_stamp(e)?;let hash=digest_stage(&e.source,"Checking existing content",e.bytes)?;if refresh::file_stamp(e)?!=before||hash==fresh.sha256{bail!("Existing content conflict");}}}
+        let name=source.file_name().and_then(|v|v.to_str()).context("Invalid file name")?;
+        let archive=format!("Media/{}/{}/{}/Versions/{}/{}",s.settings.instance,f.parent_id,f.file_id,fresh.sha256,name);
+        if !p.extensions.is_empty()&&!source.extension().and_then(|x|x.to_str()).is_some_and(|ext|p.extensions.iter().any(|x|x.trim_start_matches('.').eq_ignore_ascii_case(ext))){bail!("Version excluded by extension");}
+        let mut glob=GlobSetBuilder::new();for pat in &p.exclusions{glob.add(globset::GlobBuilder::new(&pat.replace('\\',"/")).case_insensitive(true).literal_separator(true).build()?);}
+        let glob=glob.build()?;
+        if archive.split('/').scan(String::new(),|prefix,part|{if !prefix.is_empty(){prefix.push('/');}prefix.push_str(part);Some(prefix.clone())}).any(|part|glob.is_match(part)){bail!("Version excluded by project rules");}
+        if inv.files.iter().any(|e|e.archive.eq_ignore_ascii_case(&archive)){bail!("Version archive path already exists");}
+        let next=Entry{source,archive,bytes:f.bytes,sha256:Some(fresh.sha256.clone())};
+        let (discs,unassigned)=refresh::append_plan(project,&p,&history,&[refresh::Addition{entry:next.clone(),modified}])?;
+        (next,discs,unassigned)
+    };
+    let observed=Provenance{entry:next.clone(),settings:s.settings.clone(),observation_id:s.observation_id,parent_id:f.parent_id,file_id:f.file_id,
+        remote_path:f.remote_path.clone(),modified,reviewed_utc_ms:receipt.reviewed_utc_ms,recovered:false};
+    Ok(VersionProposal{revision:rev.into(),selection:s.clone(),receipt,prior,next,observed,relocate,new_discs,unassigned})
+}
+pub fn apply_version(project:&Path,proposal:&VersionProposal)->Result<String>{
+    let current=propose_version(project,&proposal.revision,&proposal.selection)?;
+    if current.receipt!=proposal.receipt||current.prior!=proposal.prior||current.next!=proposal.next||current.observed!=proposal.observed||current.relocate!=proposal.relocate||
+        serde_json::to_value((&current.new_discs,&current.unassigned))?!=serde_json::to_value((&proposal.new_discs,&proposal.unassigned))?{bail!("Version proposal changed; repeat review");}
+    let (mut p,rev)=crate::project::load_revision(project)?;if rev!=proposal.revision{bail!("Project changed");}
+    check_selections(project,&rev,std::slice::from_ref(&proposal.selection))?;
+    if refresh::file_stamp(&current.next)?!=current.observed.modified{bail!("Version source changed");}
+    let inventory=p.inventory.as_mut().context("Missing inventory")?;let plan=p.plan.as_mut().context("Missing plan")?;
+    if current.relocate{
+        let entry=inventory.files.iter_mut().find(|e|**e==current.prior).context("Original entry absent")?;*entry=current.next.clone();
+        let entry=plan.discs.iter_mut().flat_map(|d|&mut d.files).chain(&mut plan.oversized).find(|e|**e==current.prior).context("Original assignment absent")?;*entry=current.next.clone();
+        p.media_relocations.push(Relocation{original:current.prior,replacement:current.next,observed:current.observed});
+    }else{
+        inventory.files.push(current.next.clone());sort_entries(&mut inventory.files);
+        p.media_appended.push(current.next);p.media_provenance.push(current.observed);
+        plan.discs.extend(current.new_discs);plan.oversized.extend(current.unassigned);
+    }
+    crate::project::save_revision(project,&rev,&p)
 }
 
 /// Reconstruct a folder scan without dropping, rehashing or replacing accepted
