@@ -85,7 +85,7 @@ fn open(project:&Path,write:bool)->Result<Option<Connection>>{
     if app!=APP||ver!=1{bail!("Not a supported media inventory database");}
     let stored:String=db.query_row("SELECT path FROM owner",[],|r|r.get(0))?;
     if stored!=owner{bail!("Media inventory belongs to a different saved project");}
-    if write{db.execute_batch("PRAGMA synchronous=FULL;")?;}
+    if write{db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS owner_reviews(kind TEXT NOT NULL, identity TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(kind,identity));")?;}
     Ok(Some(db))
 }
 pub fn begin(project:&Path,revision:&str,c:&ConnectionSettings)->Result<Attempt>{
@@ -135,6 +135,13 @@ pub fn load(project:&Path,revision:&str,c:&ConnectionSettings)->Result<View>{
         if settings==fp{
             let snapshot=decode(raw,c)?;
             view.unresolved=unresolved(&tx,c,id,&snapshot)?;
+            if has_reviews(&tx)?{
+                let mut keep=Vec::new();
+                for event in view.unresolved.drain(..){
+                    if !has_review(&tx,"ack",&event_key(c,&event)?)?{keep.push(event);}
+                }
+                view.unresolved=keep;
+            }
             view.snapshot_id=Some(id);view.snapshot=Some(snapshot);
             view.stale=!last.as_ref().is_some_and(|(n,f,state)|*n==id&&f==&fp&&*state==1);
         }else{view.identity_changed=true;}
@@ -165,6 +172,59 @@ fn unresolved(db:&Connection,c:&ConnectionSettings,id:i64,snapshot:&Snapshot)->R
     }
     // Newest observations first, order within each observation remains stable.
     Ok(events)
+}
+fn has_reviews(db:&Connection)->Result<bool>{
+    Ok(db.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_reviews'",[],|r|r.get::<_,i64>(0)).optional()?.is_some())
+}
+fn has_review(db:&Connection,kind:&str,key:&str)->Result<bool>{
+    Ok(db.query_row("SELECT 1 FROM owner_reviews WHERE kind=?1 AND identity=?2",params![kind,key],|r|r.get::<_,i64>(0)).optional()?.is_some())
+}
+fn event_key(c:&ConnectionSettings,event:&PendingChange)->Result<String>{
+    Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(&(fingerprint(c)?,event))?)))
+}
+fn require_latest(db:&Connection,c:&ConnectionSettings,id:i64)->Result<()>{
+    if latest(db,c)?!=Some((id,fingerprint(c)?,1)){bail!("Observation stale or superseded");}Ok(())
+}
+/// Owner acknowledgement is not a declaration of archived content.
+pub fn acknowledge(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,event:&PendingChange)->Result<()>{
+    let view=load(project,rev,c)?;
+    if view.stale||view.snapshot_id!=Some(id)||!view.unresolved.contains(event){bail!("Change is no longer in current unresolved review");}
+    let mut db=open(project,true)?.context("Missing inventory database")?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    require_latest(&tx,c,id)?;check_project(project,rev,c)?;
+    tx.execute("INSERT INTO owner_reviews(kind,identity,payload) VALUES('ack',?1,?2)",
+        params![event_key(c,event)?,serde_json::to_string(&(rev,timestamp()?,event))?])?;
+    tx.commit()?;Ok(())
+}
+#[derive(Clone,Serialize,Deserialize,PartialEq,Eq)]
+pub struct SavedEvidence{
+    pub observation_id:i64,pub project_revision:String,pub settings_sha256:String,
+    pub reviewed_utc_ms:u64,pub shared:Option<PathBuf>,pub report:crate::media_match::MatchReport,
+}
+fn evidence_key(c:&ConnectionSettings,id:i64,file:u64,rev:&str)->Result<String>{
+    Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(&(fingerprint(c)?,id,file,rev))?)))
+}
+pub fn review_and_store(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file:u64,shared:Option<&Path>)->Result<SavedEvidence>{
+    let report=crate::media_match::inspect(project,rev,c,id,file,shared)?;
+    let evidence=SavedEvidence{observation_id:id,project_revision:rev.into(),settings_sha256:fingerprint(c)?,
+        reviewed_utc_ms:timestamp()?,shared:shared.map(Path::to_path_buf),report};
+    let mut db=open(project,true)?.context("Missing inventory database")?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    require_latest(&tx,c,id)?;check_project(project,rev,c)?;
+    tx.execute("INSERT INTO owner_reviews(kind,identity,payload) VALUES('checksum',?1,?2) ON CONFLICT(kind,identity) DO UPDATE SET payload=excluded.payload",
+        params![evidence_key(c,id,file,rev)?,serde_json::to_string(&evidence)?])?;
+    tx.commit()?;Ok(evidence)
+}
+pub fn saved_evidence(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file:u64)->Result<SavedEvidence>{
+    check_project(project,rev,c)?;
+    let db=open(project,false)?.context("Missing inventory database")?;
+    require_latest(&db,c,id)?;
+    if !has_reviews(&db)?{bail!("Review selected checksum first");}
+    let raw:String=db.query_row("SELECT payload FROM owner_reviews WHERE kind='checksum' AND identity=?1",
+        params![evidence_key(c,id,file,rev)?],|r|r.get(0)).optional()?.context("Review selected checksum first")?;
+    let e:SavedEvidence=serde_json::from_str(&raw)?;
+    if e.observation_id!=id||e.project_revision!=rev||e.settings_sha256!=fingerprint(c)?||e.report.file_id!=file{bail!("Stored review identity mismatch");}
+    Ok(e)
 }
 pub fn page_bounds(total:usize,page:usize)->(usize,usize,usize){
     let last=total.saturating_sub(1)/100;let page=page.min(last);(page,last,page*100)
@@ -309,6 +369,12 @@ mod tests{
         assert_eq!(view.snapshot_id,Some(third.id));assert_eq!(view.unresolved.len(),205);
         assert!(view.unresolved.iter().all(|e|e.observation_id==second.id&&e.change.kind==Kind::AddedCandidate));
         assert_eq!(page_bounds(205,99),(2,2,200));assert_eq!(page_bounds(0,99),(0,0,0));
+        let event=view.unresolved[0].clone();
+        acknowledge(&p,&r,&c,third.id,&event).unwrap();
+        assert_eq!(load(&p,&r,&c).unwrap().unresolved.len(),204);
+        assert!(acknowledge(&p,&r,&c,third.id,&event).is_err());
+        let fourth=begin(&p,&r,&c).unwrap();finish(&fourth,review(view.snapshot.unwrap().review.files)).unwrap();
+        assert_eq!(load(&p,&r,&c).unwrap().unresolved.len(),204);
     }
     #[test]fn timestamp_change_is_not_content_proof(){
         let t=tempfile::tempdir().unwrap();let(_,_,c)=fixture(&t);

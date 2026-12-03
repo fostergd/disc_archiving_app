@@ -1,13 +1,13 @@
 //! Explicit selected-file evidence review. Never assigns, skips, or archives a file.
 use super::*;
 use crate::{media::ConnectionSettings,media_api::{MediaFile,FileState},manual_archive::EvidenceSnapshot};
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct MatchReport{
     pub file_id:u64,pub sha256:String,pub confirmed_readbacks:usize,pub owner_declarations:usize,
     pub imported_declarations:usize,pub folder_overlap:bool,pub other_mapping_overlap:bool,
     pub planned_overlap:bool,pub same_snapshot_alias:bool,pub unresolved_roots:usize,
 }
-fn path_key(p:&Path)->String{
+pub(crate) fn path_key(p:&Path)->String{
     let s=p.to_string_lossy();
     #[cfg(windows)]{s.to_lowercase()}
     #[cfg(not(windows))]{s.into_owned()}
@@ -19,7 +19,7 @@ fn within(path:&Path,root:&Path)->bool{
     }
     true
 }
-fn checked_file(f:&MediaFile)->Result<(PathBuf,std::time::SystemTime)>{
+pub(crate) fn checked_file(f:&MediaFile)->Result<(PathBuf,std::time::SystemTime)>{
     if f.state!=FileState::Ready{bail!("Selected file was not locally ready in the saved observation");}
     let path=f.local_path.as_ref().context("No mapped local file")?;
     let expected=f.modified.context("No observed local modification timestamp; refresh before checksum review")?;

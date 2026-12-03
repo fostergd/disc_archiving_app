@@ -168,7 +168,7 @@ fn clean_candidates(report:&Report)->Result<Vec<Entry>>{
     if !report.history_complete||!report.warnings.is_empty(){bail!("Resolve refresh or history warnings before updating the plan");}
     Ok(report.rows.iter().filter(|r|r.kind==Kind::New).map(|r|r.entry.clone()).collect())
 }
-fn file_stamp(e:&Entry)->Result<std::time::SystemTime>{
+pub(crate) fn file_stamp(e:&Entry)->Result<std::time::SystemTime>{
     let m=std::fs::symlink_metadata(&e.source)?;
     if redirected(&m)||!m.is_file()||m.len()!=e.bytes||e.source.canonicalize()?!=e.source{
         bail!("Candidate identity changed: {}",e.archive);
@@ -181,7 +181,7 @@ fn hash_candidate(e:&Entry)->Result<String>{
     if file_stamp(e)?!=before{bail!("Candidate changed during checksum: {}",e.archive);}
     Ok(h)
 }
-fn bound_history(p:&Project)->Result<crate::jobs::Snapshot>{
+pub(crate) fn bound_history(p:&Project)->Result<crate::jobs::Snapshot>{
     let snapshot=p.recording_history.as_ref().context("Link the original recording journal before adding files")?.snapshot()?;
     for r in &snapshot.records{
         if r.job.state!="written_unverified"&&r.job.reconciliation.is_none(){bail!("Unresolved recording attempt; inspect journal before updating plan");}
@@ -189,7 +189,7 @@ fn bound_history(p:&Project)->Result<crate::jobs::Snapshot>{
     }
     Ok(snapshot)
 }
-fn known_hashes(p:&Project,history:&crate::jobs::Snapshot)->HashMap<u64,HashSet<String>>{
+pub(crate) fn known_hashes(p:&Project,history:&crate::jobs::Snapshot)->HashMap<u64,HashSet<String>>{
     let mut result:HashMap<u64,HashSet<String>>=HashMap::new();
     for e in p.inventory.iter().flat_map(|i|&i.files){
         if let Some(h)=&e.sha256{result.entry(e.bytes).or_default().insert(h.to_ascii_lowercase());}
@@ -205,7 +205,7 @@ fn known_hashes(p:&Project,history:&crate::jobs::Snapshot)->HashMap<u64,HashSet<
 fn occupied(path:&Path)->Result<bool>{
     match std::fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}
 }
-fn append_plan(path:&Path,p:&Project,history:&crate::jobs::Snapshot,additions:&[Addition])->Result<(Vec<Disc>,Vec<Entry>)>{
+pub(crate) fn append_plan(path:&Path,p:&Project,history:&crate::jobs::Snapshot,additions:&[Addition])->Result<(Vec<Disc>,Vec<Entry>)>{
     let prior=p.plan.as_ref().context("Create an initial disc plan before adding files")?;
     let mut number=prior.discs.iter().map(|d|d.number).max().unwrap_or(0);
     let mut labels:HashSet<String>=prior.discs.iter().map(|d|d.label.to_ascii_lowercase()).collect();
