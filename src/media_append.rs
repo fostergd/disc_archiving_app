@@ -25,7 +25,7 @@ pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)-
     if snapshot.previous_id.is_some()&&!view.unresolved.iter().any(|e|e.change.kind==inv::Kind::AddedCandidate&&e.change.after_id==Some(file_id)&&e.change.after_path.as_deref()==Some(file.remote_path.as_str())){
         bail!("Only initial baseline files or unresolved new-file candidates may be appended");
     }
-    if view.unresolved.iter().any(|e|e.change.kind!=inv::Kind::AddedCandidate&&(e.change.before_id==Some(file_id)||e.change.after_id==Some(file_id))){
+    if view.historical.iter().any(|e|e.change.kind!=inv::Kind::AddedCandidate&&(e.change.before_id==Some(file_id)||e.change.after_id==Some(file_id))){
         bail!("Selected identity has unresolved version or availability changes");
     }
     let (source,modified)=media_match::checked_file(file)?;
@@ -62,7 +62,9 @@ pub fn apply(project:&Path,proposal:&Proposal)->Result<String>{
     let (discs,unassigned)=refresh::append_plan(project,&p,&history,std::slice::from_ref(&current.addition))?;
     if serde_json::to_value((&discs,&unassigned))?!=serde_json::to_value((&proposal.new_discs,&proposal.unassigned))?{bail!("Plan delta changed");}
     if refresh::file_stamp(&current.addition.entry)?!=current.addition.modified{bail!("Candidate changed");}
+    if refresh::known_hashes(&p,&history).get(&current.addition.entry.bytes).is_some_and(|h|h.contains(&current.evidence.report.sha256)){bail!("New matching known content; repeat review");}
     let inventory=p.inventory.as_mut().context("Missing inventory")?;
+    p.media_appended.push(current.addition.entry.clone());
     inventory.files.push(current.addition.entry);sort_entries(&mut inventory.files);
     let plan=p.plan.as_mut().context("Missing plan")?;
     plan.discs.extend(discs);plan.oversized.extend(unassigned);
@@ -89,7 +91,10 @@ mod tests{
         let before=std::fs::read(&project).unwrap();inv::review_and_store(&project,&rev,&c,id,1,None).unwrap();
         let proposal=propose(&project,&rev,&c,id,1).unwrap();assert_eq!(std::fs::read(&project).unwrap(),before);
         assert_eq!(proposal.new_discs.len(),1);apply(&project,&proposal).unwrap();
-        let p=crate::project::load(&project).unwrap();let plan=p.plan.unwrap();
+        let (mut p,latest)=crate::project::load_revision(&project).unwrap();assert_eq!(p.media_appended.len(),1);
+        let plan=p.plan.clone().unwrap();
+        p.media_appended.clear();
+        assert!(crate::project::save_revision(&project,&latest,&p).is_err());
         assert_eq!(serde_json::to_value(&plan.discs[0]).unwrap(),original);assert_eq!(plan.discs.len(),2);assert_eq!(plan.discs[1].files.len(),1);
         assert!(apply(&project,&proposal).is_err());
     }

@@ -22,7 +22,7 @@ pub struct Snapshot{
 }
 #[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct PendingChange{pub observation_id:i64,pub observed_utc_ms:u64,pub change:Change}
-pub struct View{pub snapshot:Option<Snapshot>,pub snapshot_id:Option<i64>,pub unresolved:Vec<PendingChange>,pub stale:bool,pub identity_changed:bool}
+pub struct View{pub snapshot:Option<Snapshot>,pub snapshot_id:Option<i64>,pub unresolved:Vec<PendingChange>,pub historical:Vec<PendingChange>,pub stale:bool,pub identity_changed:bool}
 pub struct Attempt{id:i64,project:PathBuf,revision:String,settings:ConnectionSettings}
 fn timestamp()->Result<u64>{
     Ok(u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis())?)
@@ -124,8 +124,8 @@ fn success(db:&Connection,c:&ConnectionSettings)->Result<Option<(i64,String,Stri
 }
 pub fn load(project:&Path,revision:&str,c:&ConnectionSettings)->Result<View>{
     check_project(project,revision,c)?;
-    let Some(mut db)=open(project,false)? else{return Ok(View{snapshot:None,snapshot_id:None,unresolved:vec![],stale:true,identity_changed:false});};
-    let mut view=View{snapshot:None,snapshot_id:None,unresolved:vec![],stale:true,identity_changed:false};
+    let Some(mut db)=open(project,false)? else{return Ok(View{snapshot:None,snapshot_id:None,unresolved:vec![],historical:vec![],stale:true,identity_changed:false});};
+    let mut view=View{snapshot:None,snapshot_id:None,unresolved:vec![],historical:vec![],stale:true,identity_changed:false};
     // Read one consistent database generation, including the linked historical
     // changes. A later refresh cannot mix its rows into this review.
     let tx=db.transaction()?;
@@ -134,7 +134,8 @@ pub fn load(project:&Path,revision:&str,c:&ConnectionSettings)->Result<View>{
     if let Some((id,settings,raw))=success(&tx,c)?{
         if settings==fp{
             let snapshot=decode(raw,c)?;
-            view.unresolved=unresolved(&tx,c,id,&snapshot)?;
+            view.historical=unresolved(&tx,c,id,&snapshot)?;
+            view.unresolved=view.historical.clone();
             if has_reviews(&tx)?{
                 let mut keep=Vec::new();
                 for event in view.unresolved.drain(..){
