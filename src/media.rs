@@ -1,5 +1,5 @@
 //! Shared non-secret configuration and path mapping for read-only media APIs.
-//! Transport and credential storage are separate, not yet enabled.
+//! Read-only transport and credential storage are provided by media_api.
 use super::*;
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 pub enum Service{Sonarr,Radarr,Lidarr}

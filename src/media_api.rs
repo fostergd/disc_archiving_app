@@ -1,0 +1,182 @@
+//! Explicit GET-only media-manager inventory review. No plan or journal writes.
+use super::*;
+use crate::media::{ConnectionSettings,Service};
+use serde_json::Value;
+
+const MAX_BODY:usize=32*1024*1024;
+const MAX_PARENTS:usize=20_000;
+const MAX_FILES:usize=500_000;
+
+/// Secrets are never serializable or printable. Best-effort clearing of the owned buffer.
+pub struct ApiKey(Vec<u8>);
+impl ApiKey{
+    pub fn new(s:&str)->Result<Self>{
+        if s.is_empty()||s.len()>256||!s.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'||c==b'_'){
+            bail!("Invalid API key format");
+        }
+        Ok(Self(s.as_bytes().to_vec()))
+    }
+    fn as_str(&self)->&str{std::str::from_utf8(&self.0).expect("validated ASCII key")}
+}
+impl Drop for ApiKey{fn drop(&mut self){for b in &mut self.0{unsafe{std::ptr::write_volatile(b,0)}}}}
+
+/// A fixed allowlist of API requests: no arbitrary path or write method.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Request{Status,Parents,Files(u64)}
+fn version_path(s:Service)->&'static str{match s{Service::Sonarr|Service::Radarr=>"v3",Service::Lidarr=>"v1"}}
+impl Request{
+    pub fn path(self,s:Service)->String{
+        let prefix=format!("/api/{}",version_path(s));
+        match (self,s){
+            (Self::Status,_)=>format!("{prefix}/system/status"),
+            (Self::Parents,Service::Sonarr)=>format!("{prefix}/series"),
+            (Self::Parents,Service::Radarr)=>format!("{prefix}/movie"),
+            (Self::Parents,Service::Lidarr)=>format!("{prefix}/artist"),
+            (Self::Files(id),Service::Sonarr)=>format!("{prefix}/episodefile?seriesId={id}"),
+            (Self::Files(id),Service::Radarr)=>format!("{prefix}/moviefile?movieId={id}"),
+            (Self::Files(id),Service::Lidarr)=>format!("{prefix}/trackfile?artistId={id}"),
+        }
+    }
+}
+pub trait GetTransport{
+    fn get(&mut self,request:Request)->Result<Vec<u8>>;
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Version{pub application:String,pub version:String,pub api:&'static str}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum FileState{Ready,Unmapped,Unavailable,SizeMismatch,Unsafe}
+#[derive(Clone,PartialEq,Eq)]
+pub struct MediaFile{
+    pub instance:String,pub service:Service,pub parent_id:u64,pub file_id:u64,
+    pub remote_path:String,pub bytes:u64,pub local_path:Option<PathBuf>,pub state:FileState,
+}
+pub struct Review{pub version:Version,pub files:Vec<MediaFile>}
+
+fn get_json(t:&mut impl GetTransport,r:Request)->Result<Value>{
+    let b=t.get(r).map_err(|_|anyhow::anyhow!("Media API request failed; review connection, authorization and server availability"))?;
+    if b.len()>MAX_BODY{bail!("Media API response exceeded size limit");}
+    serde_json::from_slice(&b).map_err(|_|anyhow::anyhow!("Invalid media API JSON response"))
+}
+fn positive(v:&Value,key:&str)->Result<u64>{v.get(key).and_then(Value::as_u64).filter(|n|*n>0).context("Missing or invalid media API ID")}
+fn text<'a>(v:&'a Value,key:&str)->Result<&'a str>{v.get(key).and_then(Value::as_str).filter(|s|!s.is_empty()).context("Missing media API field")}
+pub fn detect(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Version>{
+    c.validate()?;
+    let v=get_json(t,Request::Status)?;
+    if !text(&v,"appName")?.eq_ignore_ascii_case(c.service.label()){bail!("Connected service does not match configured service");}
+    let ver=text(&v,"version")?;
+    if ver.len()>64||!ver.bytes().all(|b|b.is_ascii_alphanumeric()||b".-+".contains(&b)){bail!("Invalid application version");}
+    let major=ver.split('.').next().and_then(|s|s.parse::<u32>().ok()).context("Invalid application version")?;
+    let supported=match c.service{Service::Sonarr=>matches!(major,3|4),Service::Radarr=>matches!(major,3..=6),Service::Lidarr=>matches!(major,1..=3)};
+    if !supported{bail!("Application major version not yet supported");}
+    Ok(Version{application:c.service.label().into(),version:ver.into(),api:version_path(c.service)})
+}
+fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->(Option<PathBuf>,FileState){
+    let Ok(local)=c.map_path(path) else{return (None,FileState::Unmapped);};
+    // Check every existing ancestor for redirects; never follow a junction/symlink
+    // into another tree. No payload reads or hashes in inventory discovery.
+    for p in local.ancestors().filter(|p|!p.as_os_str().is_empty()){
+        let m=match std::fs::symlink_metadata(p){
+            Ok(m)=>m,Err(_)=>return (Some(local.clone()),FileState::Unavailable),
+        };
+        if redirected(&m){return (Some(local.clone()),FileState::Unsafe);}
+        if p==local{
+            if !m.is_file(){return (Some(local.clone()),FileState::Unsafe);}
+            if m.len()!=bytes{return (Some(local.clone()),FileState::SizeMismatch);}
+        }else if !m.is_dir(){return (Some(local.clone()),FileState::Unsafe);}
+    }
+    (Some(local),FileState::Ready)
+}
+/// Only existing file resources, not wanted episodes, queue or download records.
+/// Partial failures return no snapshot: callers must retain previous inventory.
+pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>{
+    let version=detect(c,t)?;
+    let parents=get_json(t,Request::Parents)?;
+    let parents=parents.as_array().context("Expected media library array")?;
+    if parents.len()>MAX_PARENTS{bail!("Media library exceeds review limit");}
+    let mut seen_parents=HashSet::new();
+    let mut seen_files=HashSet::new();
+    let mut files=vec![];
+    for p in parents{
+        let id=positive(p,"id")?;
+        if !seen_parents.insert(id){bail!("Duplicate media library ID");}
+        let rows=get_json(t,Request::Files(id))?;
+        let rows=rows.as_array().context("Expected media file array")?;
+        if rows.len()>MAX_FILES-files.len(){bail!("Media file inventory exceeds review limit");}
+        for f in rows{
+            let file_id=positive(f,"id")?;
+            if !seen_files.insert(file_id){bail!("Duplicate media file ID");}
+            let owner=match c.service{Service::Sonarr=>"seriesId",Service::Radarr=>"movieId",Service::Lidarr=>"artistId"};
+            if f.get(owner).is_some_and(|v|!v.is_null()&&v.as_u64()!=Some(id)){bail!("Media file parent ID mismatch");}
+            let bytes=f.get("size").and_then(Value::as_u64).context("Missing media file size")?;
+            let path=text(f,"path")?;
+            let (local_path,state)=mapped(c,path,bytes);
+            files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:id,file_id,remote_path:path.into(),bytes,local_path,state});
+        }
+    }
+    Ok(Review{version,files})
+}
+
+#[cfg(windows)]
+#[path="media_windows.rs"]
+mod native;
+#[cfg(windows)]
+pub use native::{store_key,load_key,delete_key,WindowsGet};
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::media::Mapping;
+    use serde_json::json;
+    struct Mock{items:std::collections::VecDeque<(Request,Value)>}
+    impl GetTransport for Mock{
+        fn get(&mut self,r:Request)->Result<Vec<u8>>{
+            let (expected,v)=self.items.pop_front().context("Unexpected request")?;
+            assert_eq!(r,expected);Ok(serde_json::to_vec(&v)?)
+        }
+    }
+    fn config(s:Service,root:&Path)->ConnectionSettings{
+        ConnectionSettings{instance:"synthetic".into(),service:s,base_url:"https://example.invalid/arr".into(),
+            mappings:vec![Mapping{remote_root:"/library".into(),local_root:root.into()}]}
+    }
+    #[test]fn all_services_use_expected_get_endpoints_and_classify_local_files(){
+        let t=tempfile::tempdir().unwrap();
+        // On Windows the volume root is not a reparse point in the CI fixture.
+        let root=t.path().canonicalize().unwrap();
+        std::fs::write(root.join("ready.bin"),b"abc").unwrap();
+        for (s,v,endpoint) in [(Service::Sonarr,"4.0.0","/api/v3/episodefile?seriesId=7"),
+            (Service::Radarr,"6.0.0","/api/v3/moviefile?movieId=7"),(Service::Lidarr,"3.0.0","/api/v1/trackfile?artistId=7")]{
+            let c=config(s,&root);
+            assert_eq!(Request::Files(7).path(s),endpoint);
+            let mut mock=Mock{items:vec![
+                (Request::Status,json!({"appName":s.label(),"version":v})),
+                (Request::Parents,json!([{"id":7}])),
+                (Request::Files(7),json!([
+                    {"id":1,"path":"/library/ready.bin","size":3},
+                    {"id":2,"path":"/library/ready.bin","size":4},
+                    {"id":3,"path":"/library/missing.bin","size":3},
+                    {"id":4,"path":"/elsewhere/other.bin","size":3},
+                    {"id":5,"path":"/library/../escape.bin","size":3}
+                ]))
+            ].into()};
+            let result=inventory(&c,&mut mock).unwrap();
+            assert_eq!(result.files.iter().map(|f|f.state).collect::<Vec<_>>(),
+                [FileState::Ready,FileState::SizeMismatch,FileState::Unavailable,FileState::Unmapped,FileState::Unmapped]);
+            assert_eq!(result.files[0].parent_id,7);assert_eq!(result.files[0].file_id,1);
+            assert!(mock.items.is_empty());
+        }
+    }
+    #[test]fn wrong_service_unknown_version_duplicate_and_partial_inventory_fail_closed(){
+        let t=tempfile::tempdir().unwrap();let c=config(Service::Sonarr,t.path());
+        for (app,ver) in [("Radarr","4.0"),("Sonarr","99.0")]{
+            let mut m=Mock{items:vec![(Request::Status,json!({"appName":app,"version":ver}))].into()};
+            assert!(detect(&c,&mut m).is_err());
+        }
+        for rows in [json!([{"id":1,"path":"/library/a","size":1},{"id":1,"path":"/library/b","size":1}]),json!([{"id":1,"seriesId":8,"path":"/library/a","size":1}]),json!({"error":"secret response"}),json!([{"id":1,"size":1}])]{
+            let mut m=Mock{items:vec![(Request::Status,json!({"appName":"Sonarr","version":"4.0"})),(Request::Parents,json!([{"id":7}])),(Request::Files(7),rows)].into()};
+            assert!(inventory(&c,&mut m).is_err());
+        }
+        let mut m=Mock{items:vec![(Request::Status,json!({"appName":"Sonarr","version":"4.0"})),(Request::Parents,json!([{"id":7}]))].into()};
+        assert!(inventory(&c,&mut m).is_err());
+        assert!(ApiKey::new("bad\r\nheader").is_err());
+    }
+}
