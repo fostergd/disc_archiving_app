@@ -22,7 +22,9 @@ pub struct Snapshot{
 }
 #[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct PendingChange{pub observation_id:i64,pub observed_utc_ms:u64,pub change:Change}
-pub struct View{pub snapshot:Option<Snapshot>,pub snapshot_id:Option<i64>,pub unresolved:Vec<PendingChange>,pub historical:Vec<PendingChange>,pub stale:bool,pub identity_changed:bool}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct AuditRow{pub sequence:i64,pub revision:String,pub utc_ms:u64,pub observation_id:i64,pub acknowledged:bool}
+pub struct View{pub snapshot:Option<Snapshot>,pub snapshot_id:Option<i64>,pub unresolved:Vec<PendingChange>,pub historical:Vec<PendingChange>,pub baseline_ids:HashSet<u64>,pub audit:Vec<AuditRow>,pub stale:bool,pub identity_changed:bool}
 pub struct Attempt{id:i64,project:PathBuf,revision:String,settings:ConnectionSettings}
 fn timestamp()->Result<u64>{
     Ok(u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis())?)
@@ -124,8 +126,8 @@ fn success(db:&Connection,c:&ConnectionSettings)->Result<Option<(i64,String,Stri
 }
 pub fn load(project:&Path,revision:&str,c:&ConnectionSettings)->Result<View>{
     check_project(project,revision,c)?;
-    let Some(mut db)=open(project,false)? else{return Ok(View{snapshot:None,snapshot_id:None,unresolved:vec![],historical:vec![],stale:true,identity_changed:false});};
-    let mut view=View{snapshot:None,snapshot_id:None,unresolved:vec![],historical:vec![],stale:true,identity_changed:false};
+    let Some(mut db)=open(project,false)? else{return Ok(View{snapshot:None,snapshot_id:None,unresolved:vec![],historical:vec![],baseline_ids:HashSet::new(),audit:vec![],stale:true,identity_changed:false});};
+    let mut view=View{snapshot:None,snapshot_id:None,unresolved:vec![],historical:vec![],baseline_ids:HashSet::new(),audit:vec![],stale:true,identity_changed:false};
     // Read one consistent database generation, including the linked historical
     // changes. A later refresh cannot mix its rows into this review.
     let tx=db.transaction()?;
@@ -134,7 +136,9 @@ pub fn load(project:&Path,revision:&str,c:&ConnectionSettings)->Result<View>{
     if let Some((id,settings,raw))=success(&tx,c)?{
         if settings==fp{
             let snapshot=decode(raw,c)?;
-            view.historical=unresolved(&tx,c,id,&snapshot)?;
+            let (events,baseline)=unresolved(&tx,c,id,&snapshot)?;
+            view.historical=events;view.baseline_ids=baseline;
+            view.audit=audit_rows(&tx,c,&view.historical)?;
             view.unresolved=view.historical.clone();
             if has_reviews(&tx)?{
                 let mut keep=Vec::new();
@@ -153,11 +157,12 @@ pub fn load(project:&Path,revision:&str,c:&ConnectionSettings)->Result<View>{
 // No automatic acknowledgement: preserve each historical event until a
 // separate explicit resolution workflow exists. Follow only the current
 // identity chain, so a changed URL/mapping cannot inherit older claims.
-fn unresolved(db:&Connection,c:&ConnectionSettings,id:i64,snapshot:&Snapshot)->Result<Vec<PendingChange>>{
+fn unresolved(db:&Connection,c:&ConnectionSettings,id:i64,snapshot:&Snapshot)->Result<(Vec<PendingChange>,HashSet<u64>)>{
     const MAX_EVENTS:usize=1_000_000;
     const MAX_CHAIN:usize=10_000;
     let mut events=Vec::new();let mut cursor=id;let mut prior=snapshot.previous_id;
-    let mut depth=0;
+    let mut depth=0;let mut baseline=HashSet::new();
+    if prior.is_none(){baseline.extend(snapshot.review.files.iter().map(|f|f.file_id));}
     let mut append=|id:i64,s:&Snapshot|->Result<()>{
         if s.changes.len()>MAX_EVENTS-events.len(){bail!("Unresolved media review exceeds safe event limit; history retained");}
         events.extend(s.changes.iter().cloned().map(|change|PendingChange{observation_id:id,observed_utc_ms:s.observed_utc_ms,change}));Ok(())
@@ -170,9 +175,28 @@ fn unresolved(db:&Connection,c:&ConnectionSettings,id:i64,snapshot:&Snapshot)->R
             params![n,instance(c),fingerprint(c)?],|r|r.get(0))?;
         let s=decode(raw,c)?;
         append(n,&s)?;cursor=n;prior=s.previous_id;
+        if prior.is_none(){baseline.extend(s.review.files.iter().map(|f|f.file_id));}
     }
     // Newest observations first, order within each observation remains stable.
-    Ok(events)
+    Ok((events,baseline))
+}
+fn audit_rows(db:&Connection,c:&ConnectionSettings,events:&[PendingChange])->Result<Vec<AuditRow>>{
+    let exists=db.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='acknowledgement_log'",[],|r|r.get::<_,i64>(0)).optional()?.is_some();
+    if !exists{return Ok(vec![]);}
+    let keys=events.iter().map(|e|Ok((event_key(c,e)?,e))).collect::<Result<HashMap<_,_>>>()?;
+    let mut q=db.prepare("SELECT id,identity,payload FROM acknowledgement_log ORDER BY id DESC")?;
+    let mut rows=q.query([])?;let mut result=Vec::new();
+    while let Some(row)=rows.next()?{
+        let key:String=row.get(1)?;
+        if let Some(event)=keys.get(&key){
+            if result.len()>=1_000_000{bail!("Acknowledgement audit exceeds review limit; history retained");}
+            let raw:String=row.get(2)?;
+            let (revision,utc_ms,stored,acknowledged):(String,u64,PendingChange,bool)=serde_json::from_str(&raw)?;
+            if &stored!=*event{bail!("Invalid acknowledgement audit identity");}
+            result.push(AuditRow{sequence:row.get(0)?,revision,utc_ms,observation_id:stored.observation_id,acknowledged});
+        }
+    }
+    Ok(result)
 }
 fn has_reviews(db:&Connection)->Result<bool>{
     Ok(db.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_reviews'",[],|r|r.get::<_,i64>(0)).optional()?.is_some())
@@ -390,6 +414,8 @@ mod tests{
         reverse_acknowledgement(&p,&r,&c,fourth.id,&event).unwrap();
         assert_eq!(load(&p,&r,&c).unwrap().unresolved.len(),205);
         assert!(reverse_acknowledgement(&p,&r,&c,fourth.id,&event).is_err());
+        let audit=load(&p,&r,&c).unwrap().audit;
+        assert_eq!(audit.len(),2);assert!(!audit[0].acknowledged&&audit[1].acknowledged);
     }
     #[test]fn timestamp_change_is_not_content_proof(){
         let t=tempfile::tempdir().unwrap();let(_,_,c)=fixture(&t);

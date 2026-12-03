@@ -12,6 +12,27 @@ pub(crate) fn path_key(p:&Path)->String{
     #[cfg(windows)]{s.to_lowercase()}
     #[cfg(not(windows))]{s.into_owned()}
 }
+/// Identity from an opened regular file, not a path string. Network servers
+/// may not supply stable IDs; do not treat a missing ID as proof of distinction.
+#[cfg(windows)]
+pub(crate) fn file_identity(path:&Path)->Result<Option<(u64,u128)>>{
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]struct Info{volume:u64,id:[u8;16]}
+    #[link(name="kernel32")]
+    extern "system"{fn GetFileInformationByHandleEx(handle:*mut std::ffi::c_void,class:i32,info:*mut std::ffi::c_void,size:u32)->i32;}
+    let file=File::open(path)?;
+    let mut info=Info{volume:0,id:[0;16]};
+    let ok=unsafe{GetFileInformationByHandleEx(file.as_raw_handle(),18,(&mut info as *mut Info).cast(),std::mem::size_of::<Info>() as u32)};
+    if ok==0||info.id==[0;16]{return Ok(None);}
+    Ok(Some((info.volume,u128::from_le_bytes(info.id))))
+}
+#[cfg(unix)]
+pub(crate) fn file_identity(path:&Path)->Result<Option<(u64,u128)>>{
+    use std::os::unix::fs::MetadataExt;
+    let m=std::fs::metadata(path)?;Ok(Some((m.dev(),u128::from(m.ino()))))
+}
+#[cfg(not(any(windows,unix)))]
+pub(crate) fn file_identity(_path:&Path)->Result<Option<(u64,u128)>>{Ok(None)}
 fn within(path:&Path,root:&Path)->bool{
     let mut parts=path.components();
     for component in root.components(){
@@ -78,7 +99,21 @@ pub fn inspect(project:&Path,revision:&str,c:&ConnectionSettings,observation_id:
             report.same_snapshot_alias=true;
         }
     }
+    let identity=file_identity(&local)?;
+    if let Some(id)=identity{
+        for other in &snapshot.review.files{
+            if other.file_id!=file_id&&other.bytes==f.bytes&&other.state==FileState::Ready{
+                if let Ok((path,_))=checked_file(other){if file_identity(&path).ok().flatten()==Some(id){report.same_snapshot_alias=true;}}
+            }
+        }
+        if let Some(plan)=&p.plan{
+            for entry in plan.discs.iter().flat_map(|d|d.files.iter()).chain(plan.oversized.iter()){
+                if entry.bytes==f.bytes&&file_identity(&entry.source).ok().flatten()==Some(id){report.planned_overlap=true;}
+            }
+        }
+    }
     let hash=digest_stage(&local,"Review selected media checksum",f.bytes)?;
+    if file_identity(&local)?!=identity{bail!("Mapped file identity changed during checksum review");}
     if checked_file(f)?!=(local.clone(),stamp){bail!("Mapped source changed during checksum review");}
     if crate::manual_archive::collect_evidence(project)?!=evidence||collect_shared(shared,&evidence.project)?!=shared_before{bail!("Archive evidence changed during checksum review");}
     for row in evidence.rows.iter().chain(shared_before.iter().flat_map(|v|v.rows.iter())){

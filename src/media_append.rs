@@ -5,10 +5,16 @@ use crate::{media::ConnectionSettings,media_inventory as inv,media_match,refresh
 pub struct Provenance{
     pub entry:Entry,pub settings:ConnectionSettings,pub observation_id:i64,pub parent_id:u64,pub file_id:u64,
     pub remote_path:String,pub modified:std::time::SystemTime,pub reviewed_utc_ms:u64,
+    /// A recovered association attests current matching content, not the original historical observation.
+    #[serde(default,skip_serializing_if="is_false")]
+    pub recovered:bool,
 }
+fn is_false(v:&bool)->bool{!*v}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Selection{pub settings:ConnectionSettings,pub observation_id:i64,pub file_id:u64}
 #[derive(Clone)]
 pub struct Proposal{
-    pub revision:String,pub settings:ConnectionSettings,pub observation_id:i64,pub file_ids:Vec<u64>,
+    pub revision:String,pub settings:ConnectionSettings,pub observation_id:i64,pub file_ids:Vec<u64>,pub selections:Vec<Selection>,
     pub evidence:Vec<inv::SavedEvidence>,pub additions:Vec<refresh::Addition>,pub provenance:Vec<Provenance>,
     pub new_discs:Vec<Disc>,pub unassigned:Vec<Entry>,pub initial:bool,
 }
@@ -38,11 +44,14 @@ fn candidate(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64,p:&
     if view.stale||view.snapshot_id!=Some(id){bail!("Refresh media inventory first");}
     let snapshot=view.snapshot.context("No saved observation")?;
     let file=snapshot.review.files.iter().find(|f|f.file_id==file_id).context("Selected file absent")?;
-    if snapshot.previous_id.is_some()&&!view.unresolved.iter().any(|e|e.change.kind==inv::Kind::AddedCandidate&&e.change.after_id==Some(file_id)&&e.change.after_path.as_deref()==Some(file.remote_path.as_str())){
+    if !view.baseline_ids.contains(&file_id)&&!view.unresolved.iter().any(|e|e.change.kind==inv::Kind::AddedCandidate&&e.change.after_id==Some(file_id)&&e.change.after_path.as_deref()==Some(file.remote_path.as_str())){
         bail!("Only initial baseline files or unresolved new-file candidates may be appended");
     }
     if view.historical.iter().any(|e|e.change.kind!=inv::Kind::AddedCandidate&&(e.change.before_id==Some(file_id)||e.change.after_id==Some(file_id))){
         bail!("Selected identity has unresolved version or availability changes");
+    }
+    if p.media_provenance.iter().any(|pr|pr.settings.instance.eq_ignore_ascii_case(&c.instance)&&pr.settings.service==c.service&&pr.file_id==file_id){
+        bail!("Media identity already accepted; inspect version provenance instead of appending it again");
     }
     let (source,modified)=media_match::checked_file(file)?;
     let sha=evidence.report.sha256.clone();
@@ -72,7 +81,7 @@ fn candidate(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64,p:&
         if overlaps(&Entry{source:f.source.clone(),archive:f.archive.clone(),bytes:f.bytes,sha256:Some(f.sha256.clone())}){bail!("Historical manifest overlaps candidate");}
     }}}
     let provenance=Provenance{entry:entry.clone(),settings:c.clone(),observation_id:id,parent_id:file.parent_id,file_id,
-        remote_path:file.remote_path.clone(),modified,reviewed_utc_ms:evidence.reviewed_utc_ms};
+        remote_path:file.remote_path.clone(),modified,reviewed_utc_ms:evidence.reviewed_utc_ms,recovered:false};
     Ok((evidence,refresh::Addition{entry,modified},provenance))
 }
 pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)->Result<Proposal>{
@@ -80,8 +89,15 @@ pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)-
 }
 pub fn propose_batch(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,files:&[u64])->Result<Proposal>{
     if files.is_empty()||files.len()>256{bail!("Select 1 to 256 media candidates");}
-    let mut ids=files.to_vec();ids.sort_unstable();ids.dedup();
-    if ids.len()!=files.len(){bail!("Repeated candidate ID");}
+    let selections=files.iter().map(|&file_id|Selection{settings:c.clone(),observation_id:id,file_id}).collect::<Vec<_>>();
+    propose_selections(project,rev,&selections)
+}
+pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Result<Proposal>{
+    if selections.is_empty()||selections.len()>256{bail!("Select 1 to 256 media candidates");}
+    let mut ordered=selections.to_vec();
+    ordered.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
+    let mut identities=HashSet::new();
+    for s in &ordered{if !identities.insert((s.settings.instance.to_ascii_lowercase(),s.file_id)){bail!("Repeated candidate ID");}}
     let (saved,actual)=crate::project::load_revision(project)?;
     if actual!=rev{bail!("Project changed; reopen and review");}
     let initial=saved.plan.is_none();
@@ -89,8 +105,10 @@ pub fn propose_batch(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,files:&
     let p=planning_base(&saved,&history)?;
     let mut evidence=vec![];let mut additions=vec![];let mut provenance=vec![];
     let mut paths=HashSet::new();let mut hashes=HashSet::new();let mut names=HashSet::new();
-    for file in &ids{
-        let (e,a,pr)=candidate(project,rev,c,id,*file,&p,&history)?;
+    let mut physical=HashSet::new();
+    for s in &ordered{
+        let (e,a,pr)=candidate(project,rev,&s.settings,s.observation_id,s.file_id,&p,&history)?;
+        if let Some(identity)=media_match::file_identity(&a.entry.source)?{if !physical.insert(identity){bail!("Selected batch aliases the same physical file");}}
         if !paths.insert(media_match::path_key(&a.entry.source))||!hashes.insert((a.entry.bytes,e.report.sha256.clone()))||!names.insert(a.entry.archive.to_lowercase()){
             bail!("Selected batch contains overlapping paths or duplicate content");
         }
@@ -98,12 +116,22 @@ pub fn propose_batch(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,files:&
     }
     let (new_discs,unassigned)=refresh::append_plan(project,&p,&history,&additions)?;
     if crate::project::load_revision(project)?.1!=rev{bail!("Project changed during proposal");}
-    let view=inv::load(project,rev,c)?;
-    if view.stale||view.snapshot_id!=Some(id){bail!("Media observation changed during proposal");}
-    Ok(Proposal{revision:rev.into(),settings:c.clone(),observation_id:id,file_ids:ids,evidence,additions,provenance,new_discs,unassigned,initial})
+    check_selections(project,rev,&ordered)?;
+    let first=&ordered[0];
+    Ok(Proposal{revision:rev.into(),settings:first.settings.clone(),observation_id:first.observation_id,file_ids:ordered.iter().map(|s|s.file_id).collect(),selections:ordered,evidence,additions,provenance,new_discs,unassigned,initial})
+}
+fn check_selections(project:&Path,rev:&str,selections:&[Selection])->Result<()>{
+    let mut checked=HashSet::new();
+    for s in selections{
+        if checked.insert((s.settings.instance.to_ascii_lowercase(),s.observation_id)){
+            let view=inv::load(project,rev,&s.settings)?;
+            if view.stale||view.snapshot_id!=Some(s.observation_id){bail!("Media observation changed before apply");}
+        }
+    }
+    Ok(())
 }
 pub fn apply(project:&Path,proposal:&Proposal)->Result<String>{
-    let current=propose_batch(project,&proposal.revision,&proposal.settings,proposal.observation_id,&proposal.file_ids)?;
+    let current=propose_selections(project,&proposal.revision,&proposal.selections)?;
     if current.evidence!=proposal.evidence||current.additions!=proposal.additions||current.provenance!=proposal.provenance||current.initial!=proposal.initial||
         serde_json::to_value((&current.new_discs,&current.unassigned))?!=serde_json::to_value((&proposal.new_discs,&proposal.unassigned))?{bail!("Reviewed proposal changed; repeat review");}
     let (saved,rev)=crate::project::load_revision(project)?;
@@ -117,8 +145,7 @@ pub fn apply(project:&Path,proposal:&Proposal)->Result<String>{
         if refresh::file_stamp(&a.entry)?!=a.modified{bail!("Candidate changed");}
         if known.get(&a.entry.bytes).is_some_and(|h|h.contains(a.entry.sha256.as_ref().unwrap())){bail!("New matching known content; repeat review");}
     }
-    let view=inv::load(project,&rev,&proposal.settings)?;
-    if view.stale||view.snapshot_id!=Some(proposal.observation_id){bail!("Media observation changed before apply");}
+    check_selections(project,&rev,&proposal.selections)?;
     let inventory=p.inventory.as_mut().context("Missing inventory")?;
     for a in current.additions{p.media_appended.push(a.entry.clone());inventory.files.push(a.entry);}
     p.media_provenance.extend(current.provenance);
@@ -126,6 +153,57 @@ pub fn apply(project:&Path,proposal:&Proposal)->Result<String>{
     let plan=p.plan.as_mut().context("Missing plan")?;
     plan.discs.extend(discs);plan.oversized.extend(unassigned);
     p.validate()?;crate::project::save_revision(project,&rev,&p)
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum VersionState{Untracked,LegacyAssociation,ExactContent,RelocatedContent,ChangedContent,DifferentIdentity,Ambiguous}
+#[derive(Clone,Debug)]
+pub struct VersionReview{pub state:VersionState,pub file_id:u64,pub prior_archives:Vec<String>,pub sha256:String}
+/// Reconciliation is review only. The legacy association can be bound
+/// explicitly when exactly one saved legacy entry has matching path/content.
+pub fn review_version(project:&Path,rev:&str,s:&Selection,shared:Option<&Path>)->Result<VersionReview>{
+    let receipt=inv::review_and_store(project,rev,&s.settings,s.observation_id,s.file_id,shared)?;
+    version_from_receipt(project,rev,s,&receipt)
+}
+fn version_from_receipt(project:&Path,rev:&str,s:&Selection,receipt:&inv::SavedEvidence)->Result<VersionReview>{
+    let (p,actual)=crate::project::load_revision(project)?;if actual!=rev{bail!("Project changed");}
+    let view=inv::load(project,rev,&s.settings)?;
+    if view.stale||view.snapshot_id!=Some(s.observation_id){bail!("Observation changed");}
+    let snapshot=view.snapshot.context("Missing observation")?;
+    let f=snapshot.review.files.iter().find(|f|f.file_id==s.file_id).context("File absent")?;
+    let (local,_)=media_match::checked_file(f)?;
+    let hash=&receipt.report.sha256;
+    let same_content=|e:&Entry|e.bytes==f.bytes&&e.sha256.as_ref().is_some_and(|h|h.eq_ignore_ascii_case(hash));
+    let same_path=|e:&Entry|media_match::path_key(&e.source)==media_match::path_key(&local);
+    let identity:Vec<_>=p.media_provenance.iter().filter(|pr|pr.settings.instance.eq_ignore_ascii_case(&s.settings.instance)&&pr.file_id==s.file_id).collect();
+    let legacy:Vec<_>=p.media_appended.iter().filter(|e|!p.media_provenance.iter().any(|pr|&pr.entry==*e)&&same_path(e)&&same_content(e)).collect();
+    let mut prior=Vec::new();
+    let state=if identity.len()>1||legacy.len()>1||(!identity.is_empty()&&!legacy.is_empty()){VersionState::Ambiguous}
+    else if let Some(pr)=identity.first(){
+        prior.push(pr.entry.archive.clone());
+        if pr.settings!=s.settings||pr.parent_id!=f.parent_id{VersionState::DifferentIdentity}
+        else if !same_content(&pr.entry){VersionState::ChangedContent}
+        else if !same_path(&pr.entry)||pr.remote_path!=f.remote_path{VersionState::RelocatedContent}
+        else{VersionState::ExactContent}
+    }else if let Some(e)=legacy.first(){prior.push(e.archive.clone());VersionState::LegacyAssociation}
+    else{VersionState::Untracked};
+    Ok(VersionReview{state,file_id:s.file_id,prior_archives:prior,sha256:hash.clone()})
+}
+pub fn bind_legacy(project:&Path,rev:&str,s:&Selection)->Result<String>{
+    let receipt=inv::saved_evidence(project,rev,&s.settings,s.observation_id,s.file_id)?;
+    let fresh=media_match::inspect(project,rev,&s.settings,s.observation_id,s.file_id,receipt.shared.as_deref())?;
+    if fresh!=receipt.report{bail!("Legacy review changed; repeat review");}
+    let reviewed=version_from_receipt(project,rev,s,&receipt)?;
+    if reviewed.state!=VersionState::LegacyAssociation||reviewed.prior_archives.len()!=1{bail!("No unique legacy association");}
+    let (mut p,actual)=crate::project::load_revision(project)?;if actual!=rev{bail!("Project changed");}
+    let entry=p.media_appended.iter().find(|e|e.archive==reviewed.prior_archives[0]).context("Legacy entry absent")?.clone();
+    let view=inv::load(project,rev,&s.settings)?;
+    if view.stale||view.snapshot_id!=Some(s.observation_id){bail!("Observation changed");}
+    let snapshot=view.snapshot.context("Missing observation")?;
+    let f=snapshot.review.files.iter().find(|f|f.file_id==s.file_id).context("File absent")?;
+    let (_,modified)=media_match::checked_file(f)?;
+    p.media_provenance.push(Provenance{entry,settings:s.settings.clone(),observation_id:s.observation_id,parent_id:f.parent_id,file_id:s.file_id,remote_path:f.remote_path.clone(),modified,reviewed_utc_ms:receipt.reviewed_utc_ms,recovered:true});
+    crate::project::save_revision(project,rev,&p)
 }
 
 /// Reconstruct a folder scan without dropping, rehashing or replacing accepted
@@ -199,13 +277,19 @@ mod tests{
         }
         let attempt=inv::begin(&project,&rev,&c).unwrap();
         inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
-        let id=inv::load(&project,&rev,&c).unwrap().snapshot_id.unwrap();
+        let first=inv::load(&project,&rev,&c).unwrap();
+        let again=inv::begin(&project,&rev,&c).unwrap();
+        inv::finish(&again,first.snapshot.unwrap().review).unwrap();
+        let view=inv::load(&project,&rev,&c).unwrap();assert_eq!(view.baseline_ids.len(),3);
+        let id=view.snapshot_id.unwrap();
         for file in 1..=3{inv::review_and_store(&project,&rev,&c,id,file,None).unwrap();}
         let before=std::fs::read(&project).unwrap();
         assert!(propose_batch(&project,&rev,&c,id,&[1,3]).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
         let proposal=propose_batch(&project,&rev,&c,id,&[2,1]).unwrap();assert!(proposal.initial);
         assert_eq!(proposal.file_ids,vec![1,2]);apply(&project,&proposal).unwrap();
-        let p=crate::project::load(&project).unwrap();assert_eq!(p.media_appended.len(),2);assert_eq!(p.media_provenance.len(),2);
+        let (p,next_rev)=crate::project::load_revision(&project).unwrap();assert_eq!(p.media_appended.len(),2);assert_eq!(p.media_provenance.len(),2);
+        let selection=Selection{settings:c.clone(),observation_id:id,file_id:1};
+        assert_eq!(review_version(&project,&next_rev,&selection,None).unwrap().state,VersionState::ExactContent);
         let saved=p.inventory.unwrap();
         assert_eq!(reconstruct(&saved,Inventory::default(),&p.media_appended).unwrap().files,saved.files);
         assert!(reconstruct(&saved,saved.clone(),&p.media_appended).is_err());
