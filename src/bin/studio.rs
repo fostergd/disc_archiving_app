@@ -18,10 +18,10 @@ fn planned_update(path:&std::path::Path,revision:&str)->PlannedUpdate{
 }
 enum Work { Inventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf,String,PlannedUpdate), SaveFailed(String), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<HistoryUpdate>,String>,String,PlannedUpdate), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf,bool), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(HistoryUpdate,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,HistoryUpdate), RecordedResults(Vec<disc_archive::catalog::RecordedFile>,String,usize), PlannedResults(Vec<disc_archive::catalog::PlannedFile>,String,usize), Diagnostic(disc_archive::diagnostic::Report), ProjectAssignment(disc_archive::batch::Request), ReadyDiscs(Result<disc_archive::batch::Readiness,String>), SourceRefresh(disc_archive::refresh::Report), RefreshProposal(disc_archive::refresh::Proposal), MediaResult(disc_archive::media::ConnectionSettings,Result<MediaActionResult,String>), Error(String) }
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum MediaAction{Store,Delete,Test,Review}
-enum MediaActionResult{Message(&'static str),Version(disc_archive::media_api::Version),Review(disc_archive::media_api::Review)}
+enum MediaAction{Store,Delete,Test,Review,Load}
+enum MediaActionResult{Message(&'static str),Version(disc_archive::media_api::Version),Snapshot(disc_archive::media_inventory::View,Option<String>)}
 fn media_action_allowed(c:&disc_archive::media::ConnectionSettings,action:MediaAction,http:bool,delete:bool)->bool{
-    match action{MediaAction::Store=>true,MediaAction::Delete=>delete,
+    match action{MediaAction::Store|MediaAction::Load=>true,MediaAction::Delete=>delete,
         MediaAction::Test|MediaAction::Review=>c.base_url.starts_with("https://")||http}
 }
 fn check_saved_media(path:&std::path::Path,revision:&str,c:&disc_archive::media::ConnectionSettings)->anyhow::Result<()>{
@@ -38,7 +38,7 @@ struct Studio {
     journal_path:Option<PathBuf>, jobs:Vec<disc_archive::jobs::Job>,
     history_link:Option<disc_archive::jobs::Link>, history_records:Vec<disc_archive::jobs::ArchiveRecord>, history_error:Option<String>, job_selection:Option<i64>, job_recorder:String, reconcile_note:String, reconcile_confirm:bool, verify_confirm:bool,
     diagnostic_file:String,diagnostic_report:Option<disc_archive::diagnostic::Report>,
-    sources:Vec<PathBuf>, refreshable_sources:Vec<PathBuf>, refresh_report:Option<disc_archive::refresh::Report>, refresh_proposal:Option<disc_archive::refresh::Proposal>, manual_archive:Vec<disc_archive::manual_archive::Mark>, manual_filter:String, manual_note:String, manual_confirm:bool, shared_history_path:Option<PathBuf>, media_connections:Vec<disc_archive::media::ConnectionSettings>, media_instance:String, media_service:disc_archive::media::Service, media_url:String, media_mappings:String, media_preview:String, media_http:bool, media_delete:bool, media_result:Option<(disc_archive::media::ConnectionSettings,disc_archive::media_api::Review)>, media_result_stale:bool, media_result_status:String, media_result_filter:String, media_result_page:usize, source_text:String, extensions:String, exclusions:String, hash:bool,
+    sources:Vec<PathBuf>, refreshable_sources:Vec<PathBuf>, refresh_report:Option<disc_archive::refresh::Report>, refresh_proposal:Option<disc_archive::refresh::Proposal>, manual_archive:Vec<disc_archive::manual_archive::Mark>, manual_filter:String, manual_note:String, manual_confirm:bool, shared_history_path:Option<PathBuf>, media_connections:Vec<disc_archive::media::ConnectionSettings>, media_instance:String, media_service:disc_archive::media::Service, media_url:String, media_mappings:String, media_preview:String, media_http:bool, media_delete:bool, media_result:Option<disc_archive::media_inventory::Snapshot>, media_result_stale:bool, media_result_status:String, media_result_filter:String, media_result_page:usize, source_text:String, extensions:String, exclusions:String, hash:bool,
     capacities:String, reserve:String, strategy:Strategy, inventory:Option<Inventory>, plan:Option<Plan>,
     comparison:Vec<editing::Summary>, worker:Option<Receiver<Work>>, status:String, selected:Option<usize>,
     activity:Option<std::sync::Arc<std::sync::Mutex<disc_archive::progress::Snapshot>>>, activity_started:Option<std::time::Instant>,
@@ -347,11 +347,18 @@ impl Studio{
                 Work::Jobs(snapshot,message)=>{self.apply_history(snapshot);self.status_error=message.starts_with("Verification failed:")||message.starts_with("Quick structure check failed:");self.status=message;self.reconcile_confirm=false;self.verify_confirm=false;}
                 Work::BatchPreview(v)=>{self.burn_previews=v;self.burn_confirm=false;self.status="Batch preview complete; inspect each target before authorizing".into();}
                 Work::BatchDone(outcomes,snapshot)=>{self.burn_progress=None;self.burn_requests.clear();self.apply_history(snapshot);self.status=format!("Batch finished: {} written, {} errors; physical verification separate",outcomes.iter().filter(|o|o.receipt.is_some()).count(),outcomes.iter().filter(|o|o.error.is_some()).count());self.burn_outcomes=outcomes;}
-                Work::MediaResult(c,result)=>{
+                Work::MediaResult(_c,result)=>{
                     match result{
                         Ok(MediaActionResult::Message(message))=>{self.media_result_status=message.into();}
                         Ok(MediaActionResult::Version(v))=>{self.media_result_status=format!("Connected: {} {} (API {})",v.application,v.version,v.api);}
-                        Ok(MediaActionResult::Review(review))=>{self.media_result_status=format!("Read-only review: {} {} (API {}), {} file records",review.version.application,review.version.version,review.version.api,review.files.len());self.media_result=Some((c,review));self.media_result_stale=false;self.media_result_page=0;}
+                        Ok(MediaActionResult::Snapshot(view,error))=>{
+                            self.media_result_stale=view.stale;
+                            self.media_result_status=if let Some(message)=error{self.status_error=true;message}
+                                else if view.identity_changed{"Connection or mappings changed; previous inventory is not a matching baseline.".into()}
+                                else if let Some(s)=&view.snapshot{format!("Saved review: {} {} (API {}), {} file records",s.review.version.application,s.review.version.version,s.review.version.api,s.review.files.len())}
+                                else{"No saved inventory for this connection.".into()};
+                            self.media_result=view.snapshot;self.media_result_page=0;
+                        }
                         Err(message)=>{self.media_result_status=message;self.status_error=true;self.media_result_stale=true;}
                     }
                     self.status=self.media_result_status.clone();
@@ -1709,15 +1716,28 @@ impl Studio{
         self.spawn_named(ctx,"Media manager request",move||{
             let result=(||->anyhow::Result<MediaActionResult>{
                 check_saved_media(&path,&revision,&c)?;
+                if action==MediaAction::Load{return Ok(MediaActionResult::Snapshot(disc_archive::media_inventory::load(&path,&revision,&c)?,None));}
                 #[cfg(windows)]{
                     use disc_archive::media_api as api;
                     let result=match action{
                         MediaAction::Store=>MediaActionResult::Message(if api::prompt_and_store_key(&c)?{"API key stored for this Windows user and connection"}else{"Credential entry cancelled; previous key unchanged"}),
                         MediaAction::Delete=>{api::delete_key(&c)?;MediaActionResult::Message("API key removed from Windows Credential Manager")},
-                        MediaAction::Test|MediaAction::Review=>{
+                        MediaAction::Test=>{
                             let key=api::load_key(&c)?;let mut get=api::WindowsGet::new(&c,key,allow_http)?;
-                            if action==MediaAction::Test{MediaActionResult::Version(api::detect(&c,&mut get)?)}else{MediaActionResult::Review(api::inventory(&c,&mut get)?)}
+                            MediaActionResult::Version(api::detect(&c,&mut get)?)
                         }
+                        MediaAction::Review=>{
+                            use disc_archive::media_inventory as inv;
+                            let attempt=inv::begin(&path,&revision,&c)?;
+                            let fetched=(||->anyhow::Result<_>{
+                                let key=api::load_key(&c)?;let mut get=api::WindowsGet::new(&c,key,allow_http)?;
+                                inv::refresh(&attempt,&mut get)
+                            })();
+                            if fetched.is_err(){inv::fail(&attempt)?;}
+                            let view=inv::load(&path,&revision,&c)?;
+                            MediaActionResult::Snapshot(view,fetched.err().map(|e|format!("Inventory refresh failed; prior complete snapshot retained: {e}")))
+                        }
+                        MediaAction::Load=>unreachable!(),
                     };
                     check_saved_media(&path,&revision,&c)?;
                     Ok(result)
@@ -1767,16 +1787,30 @@ impl Studio{
                         if ui.add_enabled(media_action_allowed(settings,MediaAction::Test,self.media_http,false),egui::Button::new("Test connection")).clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Test);}
                         if ui.add_enabled(media_action_allowed(settings,MediaAction::Review,self.media_http,false),egui::Button::new("Review media inventory")).clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Review);}
                     });
+                    if ui.button("Open last saved inventory (offline)").clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Load);}
                     ui.horizontal_wrapped(|ui|{
                         ui.checkbox(&mut self.media_delete,"Confirm removal of stored key");
                         if ui.add_enabled(self.media_delete,egui::Button::new("Remove API key")).clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Delete);}
                     });
                 });
                 if !self.media_result_status.is_empty(){ui.label(&self.media_result_status);}
-                if let Some((connection,review))=&self.media_result{
-                    if connection==settings{
+                if let Some(snapshot)=&self.media_result{
+                    if &snapshot.settings==settings{
+                        let review=&snapshot.review;
                         use disc_archive::media_api::FileState;
-                        ui.label(if self.media_result_stale{"Previous review (not current); no saved inventory or plan has been changed."}else{"In-memory review only. Size checks do not verify content. No archive assignment changed."});
+                        ui.label(if self.media_result_stale{"Previous complete observation (stale). Archive plan unchanged."}else{"Saved complete API observation, not a live or verified archive assertion. Archive plan unchanged."});
+                        ui.label(format!("Observed UTC epoch milliseconds: {}",snapshot.observed_utc_ms));
+                        if snapshot.previous_id.is_none(){ui.label("Initial baseline for these settings; no additions inferred.");}
+                        else{
+                            use disc_archive::media_inventory::Kind;
+                            let counts=[Kind::AddedCandidate,Kind::PossibleUpgrade,Kind::PossibleRename,Kind::MissingObservation,Kind::IdentityConflict,Kind::AvailabilityChanged].map(|kind|snapshot.changes.iter().filter(|v|v.kind==kind).count());
+                            ui.label(format!("Candidates {} | Possible upgrades {} | Possible renames {} | Missing observations {} | Conflicts {} | Availability changes {} | Same metadata {}",counts[0],counts[1],counts[2],counts[3],counts[4],counts[5],snapshot.unchanged_metadata));
+                            ui.collapsing("Change review (first 100; no automatic action)",|ui|{
+                                for delta in snapshot.changes.iter().take(100){
+                                    ui.label(format!("{:?}: {} -> {}",delta.kind,delta.before_path.as_deref().unwrap_or("-"),delta.after_path.as_deref().unwrap_or("-")));
+                                }
+                            });
+                        }
                         let states=[FileState::Ready,FileState::Unmapped,FileState::Unavailable,FileState::SizeMismatch,FileState::Unsafe];
                         let counts=states.map(|state|review.files.iter().filter(|f|f.state==state).count());
                         ui.label(format!("Ready {} | Unmapped {} | Unavailable {} | Size mismatch {} | Unsafe {}",counts[0],counts[1],counts[2],counts[3],counts[4]));

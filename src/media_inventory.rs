@@ -1,0 +1,273 @@
+//! Project-local media inventory observations. Never modifies archive assignments,
+//! recording evidence, source files or media managers.
+use super::*;
+use crate::{media::ConnectionSettings,media_api::{Review,MediaFile,FileState}};
+use rusqlite::{Connection,OpenFlags,OptionalExtension,params};
+const APP:i64=0x4441534d;
+const MAX_SNAPSHOT:usize=256*1024*1024;
+const MAX_FILES:usize=500_000;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub enum Kind{AddedCandidate,MissingObservation,PossibleRename,PossibleUpgrade,IdentityConflict,AvailabilityChanged}
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Change{
+    pub kind:Kind,pub before_id:Option<u64>,pub after_id:Option<u64>,
+    pub before_path:Option<String>,pub after_path:Option<String>,
+}
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Snapshot{
+    pub settings:ConnectionSettings,pub settings_sha256:String,pub project_revision:String,
+    pub observed_utc_ms:u64,pub complete:bool,pub review:Review,
+    pub previous_id:Option<i64>,pub changes:Vec<Change>,pub unchanged_metadata:usize,
+}
+pub struct View{pub snapshot:Option<Snapshot>,pub stale:bool,pub identity_changed:bool}
+pub struct Attempt{id:i64,project:PathBuf,revision:String,settings:ConnectionSettings}
+fn timestamp()->Result<u64>{
+    Ok(u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis())?)
+}
+fn fingerprint(c:&ConnectionSettings)->Result<String>{c.validate()?;Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(c)?)))}
+fn instance(c:&ConnectionSettings)->String{c.instance.to_ascii_lowercase()}
+fn project_key(path:&Path)->Result<String>{
+    let p=path.canonicalize()?;
+    let s=p.to_str().context("Non-Unicode project path")?.to_owned();
+    #[cfg(windows)]let s=s.to_lowercase();
+    Ok(s)
+}
+pub fn database_path(project:&Path)->Result<PathBuf>{
+    let p=project.canonicalize()?;
+    let mut name=p.file_name().context("Invalid saved project path")?.to_os_string();
+    name.push(".media.sqlite.dam");Ok(p.with_file_name(name))
+}
+fn check_project(project:&Path,revision:&str,c:&ConnectionSettings)->Result<()>{
+    c.validate()?;
+    let (p,r)=crate::project::load_revision(project)?;
+    if r!=revision||!p.media_connections.contains(c){bail!("Saved project or media connection changed; reopen before inventory update");}
+    Ok(())
+}
+fn regular(path:&Path)->Result<bool>{
+    match std::fs::symlink_metadata(path){
+        Ok(m) if m.is_file()&&!redirected(&m)=>Ok(true),
+        Ok(_)=>bail!("Media inventory database path is not a regular file"),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into()),
+    }
+}
+fn open(project:&Path,write:bool)->Result<Option<Connection>>{
+    let path=database_path(project)?;let owner=project_key(project)?;
+    if !regular(&path)?{
+        if !write{return Ok(None);}
+        let temp=tempfile::NamedTempFile::new_in(path.parent().context("No database parent")?)?;
+        {
+            let db=Connection::open_with_flags(temp.path(),OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.execute_batch("PRAGMA synchronous=FULL; BEGIN IMMEDIATE;
+                CREATE TABLE owner(path TEXT NOT NULL);
+                CREATE TABLE attempts(id INTEGER PRIMARY KEY,instance TEXT NOT NULL,settings TEXT NOT NULL,
+                revision TEXT NOT NULL,state INTEGER NOT NULL CHECK(state IN (0,1,2)),
+                observed INTEGER NOT NULL,snapshot TEXT);
+                CREATE INDEX by_instance ON attempts(instance,id);
+                PRAGMA application_id=1145131853; PRAGMA user_version=1; COMMIT;")?;
+            db.execute("INSERT INTO owner(path) VALUES(?1)",params![owner])?;
+        }
+        temp.as_file().sync_all()?;
+        // Another cooperating process may create the same database first.
+        match temp.persist_noclobber(&path){Ok(_)=>{},Err(e) if e.error.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.error.into())}
+    }
+    if !regular(&path)?{bail!("Media inventory database disappeared");}
+    // Refuse redirected SQLite sidecars. The containing directory must remain trusted.
+    for suffix in ["-journal","-wal","-shm"]{
+        let mut name=path.as_os_str().to_os_string();name.push(suffix);let _=regular(Path::new(&name))?;
+    }
+    let db=Connection::open_with_flags(&path,if write{OpenFlags::SQLITE_OPEN_READ_WRITE}else{OpenFlags::SQLITE_OPEN_READ_ONLY})?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    let app:i64=db.pragma_query_value(None,"application_id",|r|r.get(0))?;
+    let ver:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
+    if app!=APP||ver!=1{bail!("Not a supported media inventory database");}
+    let stored:String=db.query_row("SELECT path FROM owner",[],|r|r.get(0))?;
+    if stored!=owner{bail!("Media inventory belongs to a different saved project");}
+    if write{db.execute_batch("PRAGMA synchronous=FULL;")?;}
+    Ok(Some(db))
+}
+pub fn begin(project:&Path,revision:&str,c:&ConnectionSettings)->Result<Attempt>{
+    check_project(project,revision,c)?;
+    let mut db=open(project,true)?.context("Media inventory database missing")?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    check_project(project,revision,c)?;
+    // An interrupted/older attempt cannot supersede a newer explicit review.
+    tx.execute("UPDATE attempts SET state=2 WHERE instance=?1 AND state=0",params![instance(c)])?;
+    tx.execute("INSERT INTO attempts(instance,settings,revision,state,observed) VALUES(?1,?2,?3,0,?4)",
+        params![instance(c),fingerprint(c)?,revision,timestamp()?])?;
+    let id=tx.last_insert_rowid();tx.commit()?;
+    Ok(Attempt{id,project:project.canonicalize()?,revision:revision.into(),settings:c.clone()})
+}
+fn validate_review(c:&ConnectionSettings,r:&Review)->Result<()>{
+    if r.version.application!=c.service.label()||r.version.api!=match c.service{crate::media::Service::Lidarr=>"v1",_=>"v3"}||r.files.len()>MAX_FILES{bail!("Invalid media review identity or size");}
+    let mut ids=HashSet::new();
+    for f in &r.files{
+        if f.instance!=c.instance||f.service!=c.service||f.file_id==0||f.parent_id==0||f.remote_path.is_empty()||!ids.insert(f.file_id){bail!("Invalid or duplicate media review file identity");}
+        let expected=c.map_path(&f.remote_path).ok();
+        if f.local_path!=expected||((f.state==FileState::Unmapped)!=expected.is_none()){bail!("Media review mapping identity changed");}
+    }
+    Ok(())
+}
+fn decode(s:String,c:&ConnectionSettings)->Result<Snapshot>{
+    if s.len()>MAX_SNAPSHOT{bail!("Media snapshot exceeds size limit");}
+    let v:Snapshot=serde_json::from_str(&s).map_err(|_|anyhow::anyhow!("Invalid saved media snapshot"))?;
+    if !v.complete||v.settings!=*c||v.settings_sha256!=fingerprint(c)?{bail!("Saved media snapshot identity mismatch");}
+    validate_review(c,&v.review)?;Ok(v)
+}
+fn latest(db:&Connection,c:&ConnectionSettings)->Result<Option<(i64,String,i64)>>{
+    Ok(db.query_row("SELECT id,settings,state FROM attempts WHERE instance=?1 ORDER BY id DESC LIMIT 1",params![instance(c)],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
+}
+fn success(db:&Connection,c:&ConnectionSettings)->Result<Option<(i64,String,String)>>{
+    Ok(db.query_row("SELECT id,settings,snapshot FROM attempts WHERE instance=?1 AND state=1 ORDER BY id DESC LIMIT 1",params![instance(c)],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
+}
+pub fn load(project:&Path,revision:&str,c:&ConnectionSettings)->Result<View>{
+    check_project(project,revision,c)?;
+    let Some(db)=open(project,false)? else{return Ok(View{snapshot:None,stale:true,identity_changed:false});};
+    let mut view=View{snapshot:None,stale:true,identity_changed:false};
+    let fp=fingerprint(c)?;
+    let last=latest(&db,c)?;
+    if let Some((id,settings,raw))=success(&db,c)?{
+        if settings==fp{
+            view.snapshot=Some(decode(raw,c)?);
+            view.stale=!last.as_ref().is_some_and(|(n,f,state)|*n==id&&f==&fp&&*state==1);
+        }else{view.identity_changed=true;}
+    }
+    if last.as_ref().is_some_and(|(_,f,_)|f!=&fp){view.identity_changed=true;view.stale=true;}
+    check_project(project,revision,c)?;Ok(view)
+}
+fn change(kind:Kind,a:Option<&MediaFile>,b:Option<&MediaFile>)->Change{
+    Change{kind,before_id:a.map(|v|v.file_id),after_id:b.map(|v|v.file_id),
+        before_path:a.map(|v|v.remote_path.clone()),after_path:b.map(|v|v.remote_path.clone())}
+}
+// A stable API file ID is not proof of content. Different IDs within the same
+// parent may be replacements, but never automatically treat them as new files.
+fn compare(old:&Review,new:&Review)->(Vec<Change>,usize){
+    let a:HashMap<_,_>=old.files.iter().map(|f|(f.file_id,f)).collect();
+    let b:HashMap<_,_>=new.files.iter().map(|f|(f.file_id,f)).collect();
+    let mut gone:HashMap<u64,Vec<&MediaFile>>=HashMap::new();
+    let mut added:HashMap<u64,Vec<&MediaFile>>=HashMap::new();
+    for f in &old.files{if !b.contains_key(&f.file_id){gone.entry(f.parent_id).or_default().push(f);}}
+    for f in &new.files{if !a.contains_key(&f.file_id){added.entry(f.parent_id).or_default().push(f);}}
+    let mut changes=vec![];let mut same=0;let mut matched=HashSet::new();
+    for f in &new.files{
+        if let Some(&prior)=a.get(&f.file_id){
+            let kind=if prior.parent_id!=f.parent_id{Some(Kind::IdentityConflict)}
+                else if prior.bytes!=f.bytes{Some(Kind::PossibleUpgrade)}
+                else if prior.remote_path!=f.remote_path||prior.local_path!=f.local_path{Some(Kind::PossibleRename)}
+                else if prior.state!=f.state{Some(Kind::AvailabilityChanged)}
+                else{None};
+            if let Some(k)=kind{changes.push(change(k,Some(prior),Some(f)));}else{same+=1;}
+        }else if let Some(old_rows)=gone.get(&f.parent_id){
+            // A unique removed and added file within one parent is a candidate
+            // replacement only; ambiguous many-to-many changes remain conflicts.
+            if old_rows.len()==1&&added.get(&f.parent_id).is_some_and(|v|v.len()==1){
+                let prior=old_rows[0];matched.insert(prior.file_id);
+                changes.push(change(Kind::PossibleUpgrade,Some(prior),Some(f)));
+            }else{changes.push(change(Kind::IdentityConflict,None,Some(f)));}
+        }else{changes.push(change(Kind::AddedCandidate,None,Some(f)));}
+    }
+    for f in &old.files{if !b.contains_key(&f.file_id)&&!matched.contains(&f.file_id){changes.push(change(Kind::MissingObservation,Some(f),None));}}
+    (changes,same)
+}
+pub fn finish(attempt:&Attempt,review:Review)->Result<Snapshot>{
+    let c=&attempt.settings;validate_review(c,&review)?;
+    check_project(&attempt.project,&attempt.revision,c)?;
+    let mut db=open(&attempt.project,true)?.context("Media inventory database missing")?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let fp=fingerprint(c)?;
+    if latest(&tx,c)?!=Some((attempt.id,fp.clone(),0)){bail!("Media inventory attempt is stale or superseded");}
+    let prior=match success(&tx,c)?{
+        Some((id,settings,raw)) if settings==fp=>Some((id,decode(raw,c)?)),
+        _=>None,
+    };
+    let (changes,unchanged_metadata)=prior.as_ref().map(|(_,s)|compare(&s.review,&review)).unwrap_or_default();
+    let snapshot=Snapshot{settings:c.clone(),settings_sha256:fp,project_revision:attempt.revision.clone(),
+        observed_utc_ms:timestamp()?,complete:true,review,previous_id:prior.map(|(id,_)|id),changes,unchanged_metadata};
+    let raw=serde_json::to_string(&snapshot)?;
+    if raw.len()>MAX_SNAPSHOT{bail!("Media snapshot exceeds size limit");}
+    check_project(&attempt.project,&attempt.revision,c)?;
+    if tx.execute("UPDATE attempts SET state=1,observed=?1,snapshot=?2 WHERE id=?3 AND state=0",params![snapshot.observed_utc_ms,raw,attempt.id])?!=1{bail!("Media inventory attempt was superseded");}
+    tx.commit()?;Ok(snapshot)
+}
+pub fn fail(attempt:&Attempt)->Result<()>{
+    let db=open(&attempt.project,true)?.context("Media inventory database missing")?;
+    // A late failure cannot invalidate a different attempt or a committed review.
+    db.execute("UPDATE attempts SET state=2 WHERE id=?1 AND state=0",params![attempt.id])?;Ok(())
+}
+/// Only a completed GET sequence can replace the latest observation. Failed
+/// validation/transport retains the last successful snapshot on disk.
+pub fn refresh(attempt:&Attempt,transport:&mut impl crate::media_api::GetTransport)->Result<Snapshot>{
+    let result=crate::media_api::inventory(&attempt.settings,transport).and_then(|r|finish(attempt,r));
+    if result.is_err(){fail(attempt)?;}
+    result
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::media::{Service,Mapping};
+    use crate::media_api::{Version,GetTransport,Request};
+    fn fixture(t:&tempfile::TempDir)->(PathBuf,String,ConnectionSettings){
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),
+            mappings:vec![Mapping{remote_root:"/tv".into(),local_root:t.path().to_owned()}]};
+        let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
+        let path=t.path().join("project.json.das");let rev=crate::project::save_new_revision(&path,&p).unwrap();(path,rev,c)
+    }
+    fn file(c:&ConnectionSettings,id:u64,parent:u64,name:&str,bytes:u64)->MediaFile{
+        let remote_path=format!("/tv/{name}");
+        MediaFile{instance:c.instance.clone(),service:c.service,parent_id:parent,file_id:id,local_path:c.map_path(&remote_path).ok(),
+            remote_path,bytes,state:FileState::Unavailable}
+    }
+    fn review(files:Vec<MediaFile>)->Review{Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}}
+    struct Failed;
+    impl GetTransport for Failed{fn get(&mut self,_:Request)->Result<Vec<u8>>{bail!("Synthetic unavailable")}}
+    #[test]fn persistent_snapshots_keep_previous_on_failure_and_reject_late_completion(){
+        let t=tempfile::tempdir().unwrap();let (p,r,c)=fixture(&t);
+        let before=std::fs::read(&p).unwrap();
+        assert!(load(&p,&r,&c).unwrap().snapshot.is_none());
+        assert!(!database_path(&p).unwrap().exists());
+        let first=begin(&p,&r,&c).unwrap();let one=finish(&first,review(vec![file(&c,1,1,"a",1)])).unwrap();
+        assert!(one.previous_id.is_none());
+        let interrupted=begin(&p,&r,&c).unwrap();
+        assert!(load(&p,&r,&c).unwrap().stale);
+        let failed=begin(&p,&r,&c).unwrap();
+        assert!(finish(&interrupted,review(vec![])).is_err());
+        assert!(refresh(&failed,&mut Failed).is_err());
+        let v=load(&p,&r,&c).unwrap();assert!(v.stale);assert!(v.snapshot.unwrap()==one);
+        let next=begin(&p,&r,&c).unwrap();
+        let two=finish(&next,review(vec![file(&c,1,1,"a",2)])).unwrap();
+        fail(&failed).unwrap();let v=load(&p,&r,&c).unwrap();
+        assert!(!v.stale);assert!(v.snapshot.unwrap()==two);
+        assert_eq!(two.changes[0].kind,Kind::PossibleUpgrade);assert_eq!(two.previous_id,Some(first.id));
+        assert_eq!(std::fs::read(&p).unwrap(),before);
+    }
+    #[test]fn identity_change_creates_new_baseline_and_preserves_older_rows(){
+        let t=tempfile::tempdir().unwrap();let(p,r,c)=fixture(&t);
+        let a=begin(&p,&r,&c).unwrap();finish(&a,review(vec![file(&c,1,1,"a",1)])).unwrap();
+        let mut changed=c.clone();changed.base_url="https://other.invalid".into();
+        let mut project=crate::project::load(&p).unwrap();project.media_connections=vec![changed.clone()];
+        let r=crate::project::save_revision(&p,&r,&project).unwrap();
+        let v=load(&p,&r,&changed).unwrap();assert!(v.identity_changed&&v.snapshot.is_none()&&v.stale);
+        let b=begin(&p,&r,&changed).unwrap();
+        let s=finish(&b,review(vec![file(&changed,2,1,"b",1)])).unwrap();assert!(s.previous_id.is_none());
+        let db=open(&p,false).unwrap().unwrap();
+        let count:i64=db.query_row("SELECT count(*) FROM attempts WHERE state=1",[],|r|r.get(0)).unwrap();assert_eq!(count,2);
+        let other=t.path().join("other.json.das");crate::project::save(&other,&project).unwrap();
+        std::fs::copy(database_path(&p).unwrap(),database_path(&other).unwrap()).unwrap();
+        assert!(open(&other,false).is_err());
+    }
+    #[test]fn conservative_delta_uses_ids_not_size_or_filename(){
+        let t=tempfile::tempdir().unwrap();let(_,_,c)=fixture(&t);
+        let old=review(vec![file(&c,1,1,"old",10),file(&c,2,2,"gone",10),file(&c,3,3,"upgrade",10),file(&c,4,4,"same",10),file(&c,5,5,"replace",10)]);
+        let new=review(vec![file(&c,1,1,"renamed",10),file(&c,3,3,"upgrade",11),file(&c,4,4,"same",10),file(&c,6,5,"replace",10),file(&c,7,7,"new",10)]);
+        let (changes,same)=compare(&old,&new);
+        assert_eq!(same,1);assert_eq!(changes.iter().map(|v|v.kind).collect::<Vec<_>>(),vec![Kind::PossibleRename,Kind::PossibleUpgrade,Kind::PossibleUpgrade,Kind::AddedCandidate,Kind::MissingObservation]);
+        assert_eq!(changes[2].before_id,Some(5));assert_eq!(changes[2].after_id,Some(6));
+    }
+    #[test]fn foreign_database_and_invalid_review_are_not_replaced(){
+        let t=tempfile::tempdir().unwrap();let(p,r,c)=fixture(&t);let path=database_path(&p).unwrap();
+        std::fs::write(&path,b"foreign").unwrap();assert!(begin(&p,&r,&c).is_err());assert_eq!(std::fs::read(&path).unwrap(),b"foreign");
+        std::fs::remove_file(&path).unwrap();let a=begin(&p,&r,&c).unwrap();
+        assert!(finish(&a,review(vec![file(&c,1,1,"a",1),file(&c,1,1,"b",1)])).is_err());
+        assert!(load(&p,&r,&c).unwrap().snapshot.is_none());
+    }
+}

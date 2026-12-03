@@ -41,15 +41,16 @@ impl Request{
 pub trait GetTransport{
     fn get(&mut self,request:Request)->Result<Vec<u8>>;
 }
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Version{pub application:String,pub version:String,pub api:&'static str}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Version{pub application:String,pub version:String,pub api:String}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub enum FileState{Ready,Unmapped,Unavailable,SizeMismatch,Unsafe}
-#[derive(Clone,PartialEq,Eq)]
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct MediaFile{
     pub instance:String,pub service:Service,pub parent_id:u64,pub file_id:u64,
     pub remote_path:String,pub bytes:u64,pub local_path:Option<PathBuf>,pub state:FileState,
 }
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Review{pub version:Version,pub files:Vec<MediaFile>}
 
 fn get_json(t:&mut impl GetTransport,r:Request)->Result<Value>{
@@ -68,7 +69,7 @@ pub fn detect(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Version>{
     let major=ver.split('.').next().and_then(|s|s.parse::<u32>().ok()).context("Invalid application version")?;
     let supported=match c.service{Service::Sonarr=>matches!(major,3|4),Service::Radarr=>matches!(major,3..=6),Service::Lidarr=>matches!(major,1..=3)};
     if !supported{bail!("Application major version not yet supported");}
-    Ok(Version{application:c.service.label().into(),version:ver.into(),api:version_path(c.service)})
+    Ok(Version{application:c.service.label().into(),version:ver.into(),api:version_path(c.service).into()})
 }
 fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->(Option<PathBuf>,FileState){
     let Ok(local)=c.map_path(path) else{return (None,FileState::Unmapped);};
