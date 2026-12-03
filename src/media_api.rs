@@ -106,7 +106,7 @@ pub fn discover_library(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<
     Ok(LibraryDiscovery{version,roots,parents})
 }
 fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->(Option<PathBuf>,FileState,Option<std::time::SystemTime>){
-    let Ok(local)=c.map_path(path) else{return (None,FileState::Unmapped,None);};
+    let Ok(local)=c.map_path_validated(path) else{return (None,FileState::Unmapped,None);};
     let mut modified=None;
     // Check every existing ancestor for redirects; never follow a junction/symlink
     // into another tree. No payload reads or hashes in inventory discovery.
@@ -204,6 +204,15 @@ mod tests{
         ConnectionSettings{instance:"synthetic".into(),service:s,base_url:"https://example.invalid/arr".into(),
             scope:Scope::All,mappings:vec![Mapping{remote_root:"/library".into(),local_root:root.into()}]}
     }
+    #[test]fn maximum_scope_membership_has_bounded_lookup_work(){
+        let t=tempfile::tempdir().unwrap();let mut c=config(Service::Sonarr,t.path());
+        c.scope=Scope::Selected{roots:vec!["/library".into()],parent_ids:(1..=20_000).collect()};c.validate().unwrap();
+        let start=std::time::Instant::now();
+        let mut count=0;
+        for id in 1..=100_000{if c.allows_file(id%25_000+1,"/library/file.bin").unwrap(){count+=1;}}
+        assert_eq!(count,80_000);
+        println!("SCOPE_LOOKUP_MEASUREMENT rows=100000 selected_ids=20000 matches={} elapsed_ms={}",count,start.elapsed().as_millis());
+    }
     #[test]fn scoped_inventory_requests_only_selected_parents_and_refuses_drift(){
         let t=tempfile::tempdir().unwrap();let local=t.path().canonicalize().unwrap();
         std::fs::write(local.join("ready.bin"),b"abc").unwrap();
@@ -222,6 +231,13 @@ mod tests{
             assert!(inventory(&c,&mut mock).is_err());
             let mut mock=Mock{items:vec![status,advertised,parents].into()};
             let discovery=discover_library(&c,&mut mock).unwrap();assert_eq!(discovery.roots.len(),2);assert_eq!(discovery.parents.len(),3);
+            let status=(Request::Status,json!({"appName":s.label(),"version":v}));
+            c.scope=Scope::Selected{roots:vec![],parent_ids:vec![9]};
+            let mut mock=Mock{items:vec![status.clone(),(Request::Parents,json!([{"id":7},{"id":9}])),(Request::Files(9),json!([]))].into()};
+            assert!(inventory(&c,&mut mock).unwrap().files.is_empty());assert!(mock.items.is_empty());
+            c.scope=Scope::Selected{roots:vec!["/library".into()],parent_ids:vec![]};
+            let mut mock=Mock{items:vec![status,(Request::Roots,json!([{"path":"/library"}])),(Request::Parents,json!([{"id":7,"path":"/library/show"},{"id":8,"path":"/library2/show"}])),(Request::Files(7),json!([]))].into()};
+            assert!(inventory(&c,&mut mock).unwrap().files.is_empty());assert!(mock.items.is_empty());
         }
     }
     #[test]fn all_services_use_expected_get_endpoints_and_classify_local_files(){

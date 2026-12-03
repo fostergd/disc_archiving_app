@@ -71,7 +71,9 @@ impl ConnectionSettings{
                 let key=if fold{format!("{prefix}/{}",parts.join("/").to_lowercase())}else{format!("{prefix}/{}",parts.join("/"))};
                 if !seen.insert(key){bail!("Repeated selected root");}
             }
-            let mut ids=HashSet::new();if parent_ids.iter().any(|&id|id==0||!ids.insert(id)){bail!("Invalid or repeated selected library ID");}
+            // Canonical order makes membership logarithmic, and reordering
+            // a typed ID list cannot create a new scope identity.
+            if parent_ids.first()==Some(&0)||parent_ids.windows(2).any(|pair|pair[0]>=pair[1]){bail!("Selected library IDs must be positive, distinct and sorted");}
         }
         let mut roots=HashSet::new();
         for m in &self.mappings{
@@ -81,11 +83,11 @@ impl ConnectionSettings{
         }
         Ok(())
     }
-    pub fn allows_file(&self,parent_id:u64,path:&str)->Result<bool>{
+    pub(crate) fn allows_file(&self,parent_id:u64,path:&str)->Result<bool>{
         match &self.scope{
             Scope::All=>Ok(true),
             Scope::Selected{roots,parent_ids}=>{
-                if !parent_ids.is_empty()&&!parent_ids.contains(&parent_id){return Ok(false);}
+                if !parent_ids.is_empty()&&parent_ids.binary_search(&parent_id).is_err(){return Ok(false);}
                 remote(path)?;
                 if roots.is_empty(){return Ok(true);}
                 for root in roots{if path_within(path,root)?{return Ok(true);}}
@@ -95,6 +97,10 @@ impl ConnectionSettings{
     }
     pub fn map_path(&self,path:&str)->Result<PathBuf>{
         self.validate()?;
+        self.map_path_validated(path)
+    }
+    // Only called after full settings validation at an inventory boundary.
+    pub(crate) fn map_path_validated(&self,path:&str)->Result<PathBuf>{
         let (prefix,parts,fold)=remote(path)?;
         let mut best=None;
         for m in &self.mappings{

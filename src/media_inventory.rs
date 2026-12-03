@@ -106,12 +106,14 @@ pub fn begin(project:&Path,revision:&str,c:&ConnectionSettings)->Result<Attempt>
     Ok(Attempt{id,project:project.canonicalize()?,revision:revision.into(),settings:c.clone()})
 }
 fn validate_review(c:&ConnectionSettings,r:&Review)->Result<()>{
+    c.validate()?;
     if r.version.application!=c.service.label()||r.version.api!=match c.service{crate::media::Service::Lidarr=>"v1",_=>"v3"}||r.files.len()>MAX_FILES{bail!("Invalid media review identity or size");}
     let mut ids=HashSet::new();
     for f in &r.files{
+        progress::checkpoint()?;
         if f.instance!=c.instance||f.service!=c.service||f.file_id==0||f.parent_id==0||f.remote_path.is_empty()||!ids.insert(f.file_id){bail!("Invalid or duplicate media review file identity");}
         if !c.allows_file(f.parent_id,&f.remote_path)?{bail!("Media observation file outside saved scope");}
-        let expected=c.map_path(&f.remote_path).ok();
+        let expected=c.map_path_validated(&f.remote_path).ok();
         if f.local_path!=expected||((f.state==FileState::Unmapped)!=expected.is_none()){bail!("Media review mapping identity changed");}
     }
     Ok(())
@@ -407,6 +409,12 @@ mod tests{
         assert!(s.previous_id.is_none()&&s.changes.is_empty());
         let db=open(&p,false).unwrap().unwrap();let count:i64=db.query_row("SELECT count(*) FROM attempts WHERE state=1",[],|r|r.get(0)).unwrap();assert_eq!(count,2);
         let raw=serde_json::to_value(&c).unwrap();assert!(raw.get("scope").is_none());assert!(serde_json::from_value::<ConnectionSettings>(raw).unwrap()==c);
+        // A failed attempt in a different scope must not bridge the old
+        // chain when the original selection is restored.
+        let mut project=crate::project::load(&p).unwrap();project.media_connections=vec![c.clone()];
+        let restored=crate::project::save_revision(&p,&next,&project).unwrap();
+        let again=begin(&p,&restored,&c).unwrap();let s=finish(&again,review(vec![file(&c,1,1,"one",3)])).unwrap();
+        assert!(s.previous_id.is_none()&&s.changes.is_empty());
     }
     #[test]fn cancelled_refresh_retains_previous_complete_observation(){
         use std::sync::{Arc,atomic::{AtomicBool,Ordering}};

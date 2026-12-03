@@ -18,3 +18,10 @@ Basis: Issue #2 original scope and owner external-archive declaration addition; 
 | No public secrets, physical writes, publication or resumed automation | CI publication holds, mock fixtures, local sidecars | Maintain holds until owner explicitly authorizes separate gates |
 
 Consolidated executable manual acceptance is in WINDOWS_ACCEPTANCE.md. Pending CI must be checked against exact commit; record actual result and test counts before integrating. No extra release or physical test required for synthetic validation.
+
+## Final pre-acceptance gate
+
+1. Verify exact development CI logs, including scope selection, legacy JSON compatibility, scope baseline isolation, all-service mocks and the 100,000-lookup measurement. Record observed timing, not a guaranteed target runtime.
+2. Guarded fast-forward only on passing results; inspect main build/notice/binary disposition and publication denial. No release asset upload. Build the exact accepted commit locally on the target Windows host with the locked toolchain/dependencies if a test binary is needed; record executable hashes and commit identity. Do not use an earlier public preview as evidence for this gate.
+3. Execute the Phase 9C section of WINDOWS_ACCEPTANCE.md in a disposable managed project. Report each row PASS/FAIL/BLOCKED with sanitized evidence; actual credentials, private inventory and source paths remain local.
+4. Explicitly accept or defer same-path recovery, unsupported network alias identities, project/sidecar moves and measured large-library performance. Do not silently waive a failed test. Keep on-open refresh off; no recorder writes, publication or automation restart.

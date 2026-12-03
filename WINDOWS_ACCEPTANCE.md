@@ -102,3 +102,5 @@ Status: proposed checklist; synthetic CI is not target Windows acceptance. Do no
 | Optional on-open check | Explicit refresh only, no automatic network call; confirm reopen remains offline. |
 
 Pass target acceptance only after each applicable implemented row has evidence. Open design items (same-path version recovery, universal alias handling, large-library measurements; live scope endpoint compatibility) must be resolved or explicitly accepted as limitations. Preserve Phase 8 accepted features; do not rerun physical recording solely for Phase 9C.
+
+For scope acceptance, start with saved All settings, discover roots and IDs, select a root and an ID, save project, review, reopen offline, and switch scope. Check that scope changes produce a fresh baseline and never delete archive assignments or old observations. If a selected root or explicit ID is absent from the service response, record a failed/stale review rather than an empty successful observation. Capture request counts and elapsed time locally; do not capture API keys or full private response bodies.

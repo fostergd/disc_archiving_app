@@ -1895,7 +1895,15 @@ impl Studio{
             if let Some(library)=&self.media_library{
                 ui.collapsing("Discovered library roots and IDs",|ui|{
                     ui.label(format!("{} {} | {} roots | {} libraries",library.version.application,library.version.version,library.roots.len(),library.parents.len()));
-                    egui::ScrollArea::vertical().id_salt("media_discovered_roots").max_height(140.).show(ui,|ui|{for root in &library.roots{ui.label(root);}});
+                    egui::ScrollArea::vertical().id_salt("media_discovered_roots").max_height(140.).show(ui,|ui|{for root in &library.roots{
+                        ui.horizontal(|ui|{
+                            ui.label(root);
+                            if ui.button("Select root").clicked(){
+                                self.media_scope_all=false;
+                                if !self.media_scope_roots.lines().any(|p|p.trim()==root){if !self.media_scope_roots.is_empty(){self.media_scope_roots.push('\n');}self.media_scope_roots.push_str(root);}
+                            }
+                        });
+                    }});
                     let last=library.parents.len().saturating_sub(1)/100;self.media_library_page=self.media_library_page.min(last);
                     ui.horizontal(|ui|{
                         if ui.add_enabled(self.media_library_page>0,egui::Button::new("Previous libraries")).clicked(){self.media_library_page-=1;}
@@ -1903,7 +1911,14 @@ impl Studio{
                         if ui.add_enabled(self.media_library_page<last,egui::Button::new("Next libraries")).clicked(){self.media_library_page+=1;}
                     });
                     for item in library.parents.iter().skip(self.media_library_page*100).take(100){
-                        ui.label(format!("{} | {} | {}",item.id,item.title,item.path.as_deref().unwrap_or("(no parent path)")));
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label(format!("{} | {} | {}",item.id,item.title,item.path.as_deref().unwrap_or("(no parent path)")));
+                            if ui.button("Select library ID").clicked(){
+                                self.media_scope_all=false;
+                                let id=item.id.to_string();
+                                if !self.media_scope_ids.split(',').any(|v|v.trim()==id){if !self.media_scope_ids.is_empty(){self.media_scope_ids.push_str(", ");}self.media_scope_ids.push_str(&id);}
+                            }
+                        });
                     }
                 });
             }
@@ -2748,6 +2763,8 @@ mod redesigned_workspace_smoke_tests{
         let mut c=ConnectionSettings{instance:"test".into(),service:Service::Sonarr,base_url:"http://example.invalid".into(),scope:disc_archive::media::Scope::All,mappings:vec![]};
         assert!(!media_action_allowed(&c,MediaAction::Test,false,false));
         assert!(!media_action_allowed(&c,MediaAction::Review,false,false));
+        assert!(!media_action_allowed(&c,MediaAction::Discover,false,false));
+        assert!(media_action_allowed(&c,MediaAction::Discover,true,false));
         assert!(media_action_allowed(&c,MediaAction::Test,true,false));
         assert!(!media_action_allowed(&c,MediaAction::Delete,true,false));
         assert!(media_action_allowed(&c,MediaAction::Delete,false,true));
