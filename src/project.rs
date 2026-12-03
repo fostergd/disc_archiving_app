@@ -58,7 +58,10 @@ impl Project {
         for entry in crate::media_append::active_entries(&self.media_appended,&self.media_relocations)?{
             if !self.inventory.as_ref().is_some_and(|i|i.files.contains(&entry)){bail!("Active media entry absent from inventory");}
         }
-        for relocation in &self.media_relocations{relocation.observed.settings.validate()?;}
+        for relocation in &self.media_relocations{
+            let pr=&relocation.observed;pr.settings.validate()?;
+            if pr.observation_id<=0||pr.file_id==0||pr.parent_id==0||pr.remote_path.is_empty()||!pr.entry.source.is_absolute(){bail!("Invalid relocation provenance");}
+        }
         let mut provenance_names=HashSet::new();
         for pr in &self.media_provenance{
             pr.settings.validate()?;

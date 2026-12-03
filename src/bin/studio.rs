@@ -1734,7 +1734,7 @@ impl Studio{
         let (Some(path),Some(revision))=(self.project_path.clone(),self.project_revision.clone()) else{return;};
         let allow_http=self.media_http;self.media_http=false;self.media_delete=false;
         if action==MediaAction::Review{self.media_result_stale=true;}
-        self.spawn_named(ctx,"Media manager request",move||{
+        let run=move||{
             let result=(||->anyhow::Result<MediaActionResult>{
                 check_saved_media(&path,&revision,&c)?;
                 if action==MediaAction::Load{return Ok(MediaActionResult::Snapshot(disc_archive::media_inventory::load(&path,&revision,&c)?,None));}
@@ -1766,7 +1766,9 @@ impl Studio{
                 #[cfg(not(windows))]{let _=(action,allow_http);anyhow::bail!("Media manager connection requires Windows");}
             })().map_err(|e|e.to_string());
             Ok(Work::MediaResult(c,result))
-        });
+        };
+        if action==MediaAction::Review{self.spawn_media_review(ctx,"Media manager request",run);}
+        else{self.spawn_named(ctx,"Media manager request",run);}
     }
     fn review_media_checksum(&mut self,ctx:&egui::Context,c:disc_archive::media::ConnectionSettings,file_id:u64){
         if self.dirty||self.worker.is_some()||self.media_result_stale{return;}

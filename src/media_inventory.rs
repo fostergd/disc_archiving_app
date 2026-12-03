@@ -445,6 +445,9 @@ mod tests{
         assert!(reverse_acknowledgement(&p,&r,&c,fourth.id,&event).is_err());
         let audit=load(&p,&r,&c).unwrap().audit;
         assert_eq!(audit.len(),2);assert!(!audit[0].acknowledged&&audit[1].acknowledged);
+        let(mut project,actual)=crate::project::load_revision(&p).unwrap();
+        project.media_connections.clear();let next=crate::project::save_revision(&p,&actual,&project).unwrap();
+        let all=project_audit(&p,&next).unwrap();assert_eq!(all,audit);
     }
     #[test]fn timestamp_change_is_not_content_proof(){
         let t=tempfile::tempdir().unwrap();let(_,_,c)=fixture(&t);

@@ -206,10 +206,12 @@ fn version_from_receipt(project:&Path,rev:&str,s:&Selection,receipt:&inv::SavedE
     let same_path=|e:&Entry|media_match::path_key(&e.source)==media_match::path_key(&local);
     let identity:Vec<_>=p.media_provenance.iter().chain(p.media_relocations.iter().map(|r|&r.observed)).filter(|pr|pr.settings.instance.eq_ignore_ascii_case(&s.settings.instance)&&pr.file_id==s.file_id).collect();
     let active=active_entries(&p.media_appended,&p.media_relocations)?;
-    let identity:Vec<_>=identity.into_iter().filter(|pr|active.contains(&pr.entry)).collect();
+    let mut identity:Vec<_>=identity.into_iter().filter(|pr|active.contains(&pr.entry)).collect();
+    identity.sort_by_key(|pr|pr.observation_id);
     let legacy:Vec<_>=p.media_appended.iter().filter(|e|!p.media_provenance.iter().any(|pr|&pr.entry==*e)&&same_path(e)&&same_content(e)).collect();
     let mut prior=Vec::new();
-    let state=if legacy.len()>1||(!identity.is_empty()&&!legacy.is_empty()){VersionState::Ambiguous}
+    let state=if legacy.len()>1||(!identity.is_empty()&&!legacy.is_empty())||
+        (identity.len()>1&&identity[identity.len()-1].observation_id==identity[identity.len()-2].observation_id){VersionState::Ambiguous}
     else if let Some(pr)=identity.last(){
         prior.push(pr.entry.archive.clone());
         if pr.settings!=s.settings||pr.parent_id!=f.parent_id{VersionState::DifferentIdentity}
@@ -447,6 +449,7 @@ mod tests{
         rev=apply_version(&project,&proposal).unwrap();let p=crate::project::load(&project).unwrap();
         assert_eq!(p.media_appended.len(),2);assert_eq!(serde_json::to_value(&p.plan.as_ref().unwrap().discs[0]).unwrap(),prior);
         assert!(apply_version(&project,&proposal).is_err());
+        assert_eq!(review_version(&project,&rev,&third,None).unwrap().state,VersionState::ExactContent);
         let cancelled=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         assert!(progress::cancellable(cancelled,||propose_selections(&project,&rev,&[third])).is_err());
     }
