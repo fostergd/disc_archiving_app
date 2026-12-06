@@ -39,7 +39,7 @@ struct PolicyIndex{default:bool,rules:HashMap<PathBuf,bool>,spines:HashSet<PathB
 impl PolicyIndex{
     fn new(p:&Project,source:&Path)->Self{
         let mut rules=HashMap::new();let mut spines=HashSet::new();
-        for rule in p.subtree_refresh.iter().filter(|r|r.source==source){
+        for rule in p.subtree_refresh.iter().filter(|r|r.source.as_path()==source){
             let relative=PathBuf::from(key(&rule.relative));
             if rule.refresh{for a in relative.ancestors(){spines.insert(a.to_owned());}}
             rules.insert(relative,rule.refresh);
@@ -445,6 +445,8 @@ fn nested_policy_preserves_archive_names_and_static_siblings(){
     assert_eq!(report.rows.iter().find(|r|r.kind==Kind::New).unwrap().entry.archive,"tv/show/season2/new.txt");
     let mut old=serde_json::to_value(&p).unwrap();old.as_object_mut().unwrap().remove("subtree_refresh");
     assert!(serde_json::from_value::<Project>(old).unwrap().subtree_refresh.is_empty());
+    std::fs::remove_dir_all(root.join("show")).unwrap();
+    let missing=inspect(&p).unwrap();assert_eq!(missing.count(Kind::Missing),0);assert!(!missing.warnings.is_empty());
     p.subtree_refresh.push(SubtreePolicy{source:root,relative:"../escape".into(),refresh:true});
     assert!(p.validate().is_err());
 }

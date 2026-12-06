@@ -234,6 +234,19 @@ mod tests{
         ConnectionSettings{instance:"synthetic".into(),service:s,base_url:"https://example.invalid/arr".into(),
             scope:Scope::All,mappings:vec![Mapping{remote_root:"/library".into(),local_root:root.into()}]}
     }
+    #[test]fn path_scope_filters_existing_files_without_requesting_other_parents(){
+        let t=tempfile::tempdir().unwrap();
+        let mut c=config(Service::Sonarr,t.path());
+        c.scope=Scope::Paths{roots:vec!["/library".into()],parent_ids:vec![7],paths:vec!["/library/show/season1".into()]};
+        let mut mock=Mock{items:vec![
+            (Request::Status,json!({"appName":"Sonarr","version":"4.0.0"})),
+            (Request::Roots,json!([{"path":"/library"}])),
+            (Request::Parents,json!([{"id":7,"path":"/library/show"},{"id":8,"path":"/library/other"}])),
+            (Request::Files(7),json!([{"id":1,"path":"/library/show/season1/one.bin","size":3},{"id":2,"path":"/library/show/season10/two.bin","size":3}]))
+        ].into()};
+        let view=inventory(&c,&mut mock).unwrap();
+        assert_eq!(view.files.len(),1);assert_eq!(view.files[0].file_id,1);assert!(mock.items.is_empty());
+    }
     #[test]fn maximum_scope_membership_has_bounded_lookup_work(){
         let t=tempfile::tempdir().unwrap();let mut c=config(Service::Sonarr,t.path());
         c.scope=Scope::Selected{roots:vec!["/library".into()],parent_ids:(1..=20_000).collect()};c.validate().unwrap();

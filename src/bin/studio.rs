@@ -381,7 +381,7 @@ impl Studio{
                                 else if view.identity_changed{"Connection or mappings changed; previous inventory is not a matching baseline.".into()}
                                 else if let Some(s)=&view.snapshot{format!("Saved review: {} {} (API {}), {} file records",s.review.version.application,s.review.version.version,s.review.version.api,s.review.files.len())}
                                 else{"No saved inventory for this connection.".into()};
-                            self.media_tree_rows=view.snapshot.as_ref().map(|s|media_scope_rows(&s.review.files)).unwrap_or_default();self.media_result=view.snapshot;self.media_result_page=0;self.media_observation_id=view.snapshot_id;self.media_unresolved=view.unresolved;self.media_history=view.historical;self.media_audit=view.audit;self.media_audit_page=0;self.media_version_review=None;self.media_version_proposal=None;self.media_version_confirm=false;self.media_selected.clear();self.media_show_ack=false;self.media_change_page=0;self.media_match=None;self.media_proposal=None;self.media_apply_confirm=false;self.media_ack_confirm=false;
+                            self.media_tree_rows=if view.stale||view.identity_changed{vec![]}else{view.snapshot.as_ref().map(|s|media_scope_rows(&s.review.files)).unwrap_or_default()};self.media_result=view.snapshot;self.media_result_page=0;self.media_observation_id=view.snapshot_id;self.media_unresolved=view.unresolved;self.media_history=view.historical;self.media_audit=view.audit;self.media_audit_page=0;self.media_version_review=None;self.media_version_proposal=None;self.media_version_confirm=false;self.media_selected.clear();self.media_show_ack=false;self.media_change_page=0;self.media_match=None;self.media_proposal=None;self.media_apply_confirm=false;self.media_ack_confirm=false;
                         }
                         Ok(MediaActionResult::Match(report))=>{self.media_match=Some(report);self.media_result_status="Selected checksum review stored; no archive decision applied".into();}
                         Ok(MediaActionResult::MediaProposal(proposal))=>{self.media_proposal=Some(proposal);self.media_apply_confirm=false;self.media_result_status="Review proposed new disc assignment; no plan change yet".into();}
@@ -1927,6 +1927,7 @@ impl Studio{
             ui.add(egui::TextEdit::singleline(&mut self.media_instance).hint_text("Unique instance ID"));
             ui.add(egui::TextEdit::singleline(&mut self.media_url).hint_text("Server URL (http/https, no credentials)"));
             if before.0!=self.media_service||before.1!=self.media_instance||before.2!=self.media_url{
+                self.media_result=None;self.media_observation_id=None;self.media_result_stale=true;
                 self.media_scope_all=true;self.media_scope_roots.clear();self.media_scope_ids.clear();self.media_scope_paths.clear();self.media_tree_rows.clear();self.media_scope_open=false;self.media_library=None;
             }
             ui.label("Remote media root / local drive or network path");
@@ -1953,6 +1954,7 @@ impl Studio{
                     }
                     if ui.button("Clear selection").clicked(){self.media_scope_all=false;self.media_scope_roots.clear();self.media_scope_ids.clear();self.media_scope_paths.clear();self.media_tree_rows.clear();}
                     if let Some(library)=&self.media_library{
+                        egui::ScrollArea::vertical().id_salt("media_scope_roots").max_height(100.).show(ui,|ui|{
                             for root in &library.roots{
                                 let mut checked=self.media_scope_roots.lines().any(|p|p.trim()==root);
                                 if ui.checkbox(&mut checked,root).changed(){
@@ -1962,6 +1964,7 @@ impl Studio{
                                     self.media_scope_roots=values.join("\n");self.media_scope_paths.clear();self.media_tree_rows.clear();
                                 }
                             }
+                        });
                             ui.separator();
                             // Virtualized full list, no page navigation.
                             egui::ScrollArea::vertical().id_salt("media_scope_parents").max_height(340.).show_rows(ui,28.,library.parents.len(),|ui,range|{
@@ -1987,14 +1990,13 @@ impl Studio{
                                 let mut checked=self.media_scope_paths.contains(path);
                                 let inherited=self.media_scope_paths.iter().any(|p|p!=path&&disc_archive::media::path_within(path,p).unwrap_or(false));
                                 let within=self.media_scope_roots.is_empty()||self.media_scope_roots.lines().any(|root|disc_archive::media::path_within(path,root).unwrap_or(false));
-                                if ui.add_enabled(within&&!inherited&&(checked||self.media_scope_paths.len()<256),egui::Checkbox::new(&mut checked,format!("{} {}",if *directory{"Folder:"}else{"File:"},path))).changed(){
+                                if ui.add_enabled(within&&!inherited&&(checked||self.media_scope_paths.len()<256),egui::Checkbox::new(&mut checked,format!("{} {}{}",if *directory{"Folder:"}else{"File:"},path,if inherited{" (included by ancestor)"}else{""}))).changed(){
                                     self.media_scope_all=false;
                                     if checked{
                                         self.media_scope_paths.retain(|p|!disc_archive::media::path_within(p,path).unwrap_or(false));
                                         self.media_scope_paths.insert(path.clone());
                                     }else{self.media_scope_paths.remove(path);}
                                 }
-                                if inherited{ui.weak("Included by selected ancestor");}
                             }
                         });
                         ui.label(format!("{} explicit path selections",self.media_scope_paths.len()));
@@ -2049,19 +2051,21 @@ impl Studio{
                     self.dirty=true;
                 }
                 let saved=!self.dirty&&self.project_path.is_some()&&self.project_revision.is_some()&&self.media_connections.contains(settings)&&valid_scope;
-                if !saved{ui.label("Save the connection and project before using credentials or making requests.");}
-                ui.add_enabled_ui(saved,|ui|{
+                if !saved{ui.label("Save pending connection or media selection changes before reviewing. Project changes save automatically.");}
+                let connection_saved=!self.dirty&&self.project_path.is_some()&&self.project_revision.is_some()&&same_connection;
+                let service_settings=existing.as_ref().filter(|_|same_connection).unwrap_or(settings);
+                ui.add_enabled_ui(connection_saved,|ui|{
                     if settings.base_url.starts_with("http://")&&!trusted{ui.label("Save HTTP trust for this endpoint to enable network operations.");}
                     ui.horizontal_wrapped(|ui|{
-                        if ui.button("Enter / replace API key").clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Store);}
-                        if ui.add_enabled(media_action_allowed(settings,MediaAction::Test,trusted,false),egui::Button::new("Test connection")).clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Test);}
-                        if ui.add_enabled(media_action_allowed(settings,MediaAction::Discover,trusted,false),egui::Button::new("Discover roots / library IDs")).clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Discover);}
-                        if ui.add_enabled(media_action_allowed(settings,MediaAction::Review,trusted,false),egui::Button::new("Review media inventory")).clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Review);}
+                        if ui.button("Enter / replace API key").clicked(){self.run_media_action(ui.ctx(),service_settings.clone(),MediaAction::Store);}
+                        if ui.add_enabled(media_action_allowed(settings,MediaAction::Test,trusted,false),egui::Button::new("Test connection")).clicked(){self.run_media_action(ui.ctx(),service_settings.clone(),MediaAction::Test);}
+                        if ui.add_enabled(media_action_allowed(settings,MediaAction::Discover,trusted,false),egui::Button::new("Discover roots / library IDs")).clicked(){self.run_media_action(ui.ctx(),service_settings.clone(),MediaAction::Discover);}
+                        if ui.add_enabled(saved&&media_action_allowed(settings,MediaAction::Review,trusted,false),egui::Button::new("Review media inventory")).clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Review);}
                     });
-                    if ui.button("Open last saved inventory (offline)").clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Load);}
+                    if ui.add_enabled(saved,egui::Button::new("Open last saved inventory (offline)")).clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Load);}
                     ui.horizontal_wrapped(|ui|{
                         ui.checkbox(&mut self.media_delete,"Confirm removal of stored key");
-                        if ui.add_enabled(self.media_delete,egui::Button::new("Remove API key")).clicked(){self.run_media_action(ui.ctx(),settings.clone(),MediaAction::Delete);}
+                        if ui.add_enabled(self.media_delete,egui::Button::new("Remove API key")).clicked(){self.run_media_action(ui.ctx(),service_settings.clone(),MediaAction::Delete);}
                     });
                 });
                 if !self.media_result_status.is_empty(){ui.label(&self.media_result_status);}
@@ -2236,7 +2240,7 @@ impl Studio{
                     self.media_scope_roots=roots.join("\n");self.media_scope_ids=parent_ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
                 }
                 if let disc_archive::media::Scope::Paths{paths,..}=&c.scope{self.media_scope_paths=paths.iter().cloned().collect();}
-                self.media_tree_rows.clear();
+                self.media_tree_rows.clear();self.media_result=None;self.media_observation_id=None;self.media_result_stale=true;
             }
             if let Some(i)=remove{let removed=self.media_connections.remove(i);self.media_http_trust.retain(|t|!t.instance.eq_ignore_ascii_case(&removed.instance));self.dirty=true;self.media_http=false;self.media_delete=false;self.media_result_stale=true;self.media_result_status="Settings removed; stored credentials remain until explicitly removed.".into();}
         });
@@ -2961,4 +2965,16 @@ mod close_lifecycle_tests{
         let _=ctx.run(egui::RawInput::default(),|ctx|assert!(s.authorize_exit(ctx)));
         assert!(s.exit_authorized&&!s.close_prompt);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn media_scope_rows_preserve_folder_boundaries(){
+    use disc_archive::media::Service;
+    use disc_archive::media_api::{MediaFile,FileState};
+    let f=MediaFile{instance:"fixture".into(),service:Service::Sonarr,parent_id:7,file_id:1,remote_path:r"Z:\tv\Show\Season 1\one.mkv".into(),bytes:1,local_path:None,state:FileState::Unmapped,modified:None};
+    let rows=media_scope_rows(&[f]);
+    assert!(rows.contains(&("Z:/tv/Show/Season 1".into(),true)));
+    assert!(rows.contains(&("Z:/tv/Show/Season 1/one.mkv".into(),false)));
+    assert!(!rows.iter().any(|(p,_)|p=="Z:"));
 }
