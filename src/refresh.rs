@@ -143,7 +143,7 @@ pub fn inspect(p:&Project)->Result<Report>{
         // A configured active subtree must remain a regular directory. Do not
         // turn an unavailable subtree into a completed missing-file observation.
         let mut unavailable=false;
-        for rule in p.subtree_refresh.iter().filter(|r|r.source==**source&&r.refresh){
+        for rule in p.subtree_refresh.iter().filter(|r|r.source.as_path()==source.as_path()&&r.refresh){
             let mut path=root.clone();
             for part in rule.relative.components(){
                 path.push(part.as_os_str());

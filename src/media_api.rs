@@ -148,7 +148,7 @@ fn preflight_root(path:&Path)->Result<()>{
 /// Partial failures return no snapshot: callers must retain previous inventory.
 pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>{
     let version=detect(c,t)?;
-    let selected_roots=match &c.scope{Scope::All=>&[][..],Scope::Selected{roots,..}=>roots.as_slice()};
+    let selected_roots=match &c.scope{Scope::All=>&[][..],Scope::Selected{roots,..}|Scope::Paths{roots,..}=>roots.as_slice()};
     if !selected_roots.is_empty(){
         let advertised=roots(t)?;
         for root in selected_roots{
@@ -159,7 +159,7 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
     let parents=parents.as_array().context("Expected media library array")?;
     if parents.len()>MAX_PARENTS{bail!("Media library exceeds review limit");}
     let mut seen_parents=HashSet::new();let mut selected=vec![];
-    let requested:HashSet<u64>=match &c.scope{Scope::All=>HashSet::new(),Scope::Selected{parent_ids,..}=>parent_ids.iter().copied().collect()};
+    let requested:HashSet<u64>=match &c.scope{Scope::All=>HashSet::new(),Scope::Selected{parent_ids,..}|Scope::Paths{parent_ids,..}=>parent_ids.iter().copied().collect()};
     for p in parents{progress::checkpoint()?;
         let id=positive(p,"id")?;
         if !seen_parents.insert(id){bail!("Duplicate media library ID");}
@@ -176,12 +176,12 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
     }
     if !requested.is_subset(&seen_parents){bail!("Selected library ID no longer present; retain previous observation");}
     #[cfg(windows)] let mut checked_roots=HashSet::new();
-    let mut seen_files=HashSet::new();let mut files=vec![];let total=selected.len() as u64;
+    let mut seen_files=HashSet::new();let mut files=vec![];let mut fetched_rows=0usize;let total=selected.len() as u64;
     for (index,(id,p)) in selected.into_iter().enumerate(){progress::checkpoint()?;
         progress::report("Reviewing selected media libraries (count = libraries)",index as u64,Some(total),progress::Unit::Files);
         let rows=get_json(t,Request::Files(id))?;
         let rows=rows.as_array().context("Expected media file array")?;
-        if rows.len()>MAX_FILES-files.len(){bail!("Media file inventory exceeds review limit");}
+        if rows.len()>MAX_FILES-fetched_rows{bail!("Media file inventory exceeds review limit");}fetched_rows+=rows.len();
         for f in rows{progress::checkpoint()?;
             let file_id=positive(f,"id")?;
             if !seen_files.insert(file_id){bail!("Duplicate media file ID");}
@@ -194,11 +194,12 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
                 Some(path)=>path.to_owned(),
                 None=>crate::media::relative_file_path(text(p,"path")?,text(f,"relativePath")?)?,
             };
-            if !c.allows_file(id,&path)?{bail!("Media file outside selected scope; retain previous observation");}
+            if !c.allows_parent_file(id,&path)?{bail!("Media file outside selected scope; retain previous observation");}
+            if !c.allows_file(id,&path)?{continue;}
             #[cfg(windows)]
             if let Ok(local)=c.map_path_validated(&path){
                 if let Some(mapping)=c.mappings.iter().filter(|m|local.starts_with(&m.local_root)).max_by_key(|m|m.local_root.components().count()){
-                    if mapping.local_root.to_string_lossy().starts_with("\\\\")&&checked_roots.insert(mapping.local_root.clone()){
+                    if matches!(mapping.local_root.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::UNC(..)|std::path::Prefix::VerbatimUNC(..)))&&checked_roots.insert(mapping.local_root.clone()){
                         preflight_root(&mapping.local_root)?;
                     }
                 }
@@ -330,4 +331,15 @@ mod tests{
         assert!(inventory(&c,&mut m).is_err());
         assert!(ApiKey::new("bad\r\nheader").is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_paths_select_only_component_boundary(){
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::Paths{roots:vec!["/tv".into()],parent_ids:vec![7],paths:vec!["/tv/show/season1".into()]},mappings:vec![]};
+    c.validate().unwrap();
+    assert!(c.allows_file(7,"/tv/show/season1/one.mkv").unwrap());
+    assert!(!c.allows_file(7,"/tv/show/season10/one.mkv").unwrap());
+    assert!(!c.allows_file(8,"/tv/show/season1/one.mkv").unwrap());
+    assert!(c.allows_parent_file(7,"/tv/show/season10/one.mkv").unwrap());
 }

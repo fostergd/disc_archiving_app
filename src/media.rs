@@ -7,7 +7,7 @@ impl Service{pub fn label(self)->&'static str{match self{Self::Sonarr=>"Sonarr",
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Mapping{pub remote_root:String,pub local_root:PathBuf}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize,Default)]
-pub enum Scope{#[default] All,Selected{roots:Vec<String>,parent_ids:Vec<u64>}}
+pub enum Scope{#[default] All,Selected{roots:Vec<String>,parent_ids:Vec<u64>},Paths{roots:Vec<String>,parent_ids:Vec<u64>,paths:Vec<String>}}
 impl Scope{pub fn is_all(&self)->bool{matches!(self,Self::All)}}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct ConnectionSettings{
@@ -53,7 +53,7 @@ fn remote(path:&str)->Result<(String,Vec<String>,bool)>{
     Ok((prefix,parts,fold))
 }
 fn equal(a:&str,b:&str,fold:bool)->bool{if fold{a.to_lowercase()==b.to_lowercase()}else{a==b}}
-pub(crate) fn path_within(path:&str,root:&str)->Result<bool>{
+pub fn path_within(path:&str,root:&str)->Result<bool>{
     let(p,a,fold)=remote(path)?;let(q,b,other)=remote(root)?;
     Ok(p==q&&fold==other&&b.len()<=a.len()&&b.iter().zip(&a).all(|(x,y)|equal(x,y,fold)))
 }
@@ -79,7 +79,7 @@ impl ConnectionSettings{
     pub fn validate(&self)->Result<()>{
         if self.instance.is_empty()||self.instance.len()>64||!self.instance.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){bail!("Use a unique instance ID containing letters, numbers, dash or underscore");}
         base_url(&self.base_url)?;
-        if let Scope::Selected{roots,parent_ids}=&self.scope{
+        if let Scope::Selected{roots,parent_ids}|Scope::Paths{roots,parent_ids,..}=&self.scope{
             if roots.len()>256||parent_ids.len()>20_000||(roots.is_empty()&&parent_ids.is_empty()){bail!("Choose at least one root or library ID within scope limits");}
             let mut seen=HashSet::new();
             for root in roots{
@@ -91,6 +91,13 @@ impl ConnectionSettings{
             // a typed ID list cannot create a new scope identity.
             if parent_ids.first()==Some(&0)||parent_ids.windows(2).any(|pair|pair[0]>=pair[1]){bail!("Selected library IDs must be positive, distinct and sorted");}
         }
+        if let Scope::Paths{roots,paths,..}=&self.scope{
+            if paths.is_empty()||paths.len()>256||paths.windows(2).any(|p|p[0]>=p[1]){bail!("Choose distinct sorted media paths within scope limits");}
+            for path in paths{
+                remote(path)?;
+                if !roots.is_empty()&&!roots.iter().any(|r|path_within(path,r).unwrap_or(false)){bail!("Selected path outside selected roots");}
+            }
+        }
         let mut roots=HashSet::new();
         for m in &self.mappings{
             let (prefix,parts,fold)=remote(&m.remote_root)?;
@@ -99,10 +106,10 @@ impl ConnectionSettings{
         }
         Ok(())
     }
-    pub(crate) fn allows_file(&self,parent_id:u64,path:&str)->Result<bool>{
+    pub(crate) fn allows_parent_file(&self,parent_id:u64,path:&str)->Result<bool>{
         match &self.scope{
             Scope::All=>Ok(true),
-            Scope::Selected{roots,parent_ids}=>{
+            Scope::Selected{roots,parent_ids}|Scope::Paths{roots,parent_ids,..}=>{
                 if !parent_ids.is_empty()&&parent_ids.binary_search(&parent_id).is_err(){return Ok(false);}
                 remote(path)?;
                 if roots.is_empty(){return Ok(true);}
@@ -110,6 +117,14 @@ impl ConnectionSettings{
                 Ok(false)
             }
         }
+    }
+    pub(crate) fn allows_file(&self,parent_id:u64,path:&str)->Result<bool>{
+        if !self.allows_parent_file(parent_id,path)?{return Ok(false);}
+        if let Scope::Paths{paths,..}=&self.scope{
+            for selected in paths{if path_within(path,selected)?{return Ok(true);}}
+            return Ok(false);
+        }
+        Ok(true)
     }
     pub fn map_path(&self,path:&str)->Result<PathBuf>{
         self.validate()?;
