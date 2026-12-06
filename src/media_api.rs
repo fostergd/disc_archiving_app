@@ -124,6 +124,26 @@ fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->(Option<PathBuf>,FileState
     }
     (Some(local),FileState::Ready,modified)
 }
+/// Retry a transient mapping-root failure once per used root, never once per file.
+/// The retry budget bounds sleeps and new attempts; native filesystem calls
+/// can themselves block beyond it. No detached filesystem workers are created.
+#[cfg(windows)]
+fn preflight_root(path:&Path)->Result<()>{
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
+    loop{
+        progress::checkpoint()?;
+        match std::fs::symlink_metadata(path){
+            Ok(m) if m.is_dir()&&!redirected(&m)=>return Ok(()),
+            Ok(_)=>bail!("Mapped network root is not a regular directory"),
+            Err(e) if e.kind()==std::io::ErrorKind::PermissionDenied||matches!(e.raw_os_error(),Some(5|86|1326))=>bail!("Mapped network root access denied (OS error {:?})",e.raw_os_error()),
+            Err(e)=>{
+                if std::time::Instant::now()>=deadline{bail!("Mapped network root unavailable (OS error {:?}); retain previous observation",e.raw_os_error());}
+                progress::stage("Waiting for mapped network storage");
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+}
 /// Only existing file resources, not wanted episodes, queue or download records.
 /// Partial failures return no snapshot: callers must retain previous inventory.
 pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>{
@@ -155,9 +175,10 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
         selected.push((id,p));
     }
     if !requested.is_subset(&seen_parents){bail!("Selected library ID no longer present; retain previous observation");}
+    #[cfg(windows)] let mut checked_roots=HashSet::new();
     let mut seen_files=HashSet::new();let mut files=vec![];let total=selected.len() as u64;
     for (index,(id,p)) in selected.into_iter().enumerate(){progress::checkpoint()?;
-        progress::report("Reviewing selected media libraries",index as u64,Some(total),progress::Unit::Files);
+        progress::report("Reviewing selected media libraries (count = libraries)",index as u64,Some(total),progress::Unit::Files);
         let rows=get_json(t,Request::Files(id))?;
         let rows=rows.as_array().context("Expected media file array")?;
         if rows.len()>MAX_FILES-files.len(){bail!("Media file inventory exceeds review limit");}
@@ -174,11 +195,19 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
                 None=>crate::media::relative_file_path(text(p,"path")?,text(f,"relativePath")?)?,
             };
             if !c.allows_file(id,&path)?{bail!("Media file outside selected scope; retain previous observation");}
+            #[cfg(windows)]
+            if let Ok(local)=c.map_path_validated(&path){
+                if let Some(mapping)=c.mappings.iter().filter(|m|local.starts_with(&m.local_root)).max_by_key(|m|m.local_root.components().count()){
+                    if mapping.local_root.to_string_lossy().starts_with("\\\\")&&checked_roots.insert(mapping.local_root.clone()){
+                        preflight_root(&mapping.local_root)?;
+                    }
+                }
+            }
             let (local_path,state,modified)=mapped(c,&path,bytes);
             files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:id,file_id,remote_path:path,bytes,local_path,state,modified});
         }
     }
-    progress::report("Reviewing selected media libraries",total,Some(total),progress::Unit::Files);
+    progress::report("Reviewing selected media libraries (count = libraries)",total,Some(total),progress::Unit::Files);
     Ok(Review{version,files})
 }
 

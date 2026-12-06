@@ -10,6 +10,8 @@ pub struct Project {
     /// Explicit opt-in; older projects and new sources are static until selected.
     #[serde(default)]
     pub refreshable_sources:Vec<PathBuf>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub subtree_refresh:Vec<crate::refresh::SubtreePolicy>,
     /// Owner declarations, not evidence of a recorder write or verification.
     #[serde(default)]
     pub manual_archive:Vec<crate::manual_archive::Mark>,
@@ -43,7 +45,7 @@ pub struct Project {
     pub prepared_images:Vec<PathBuf>,
 }
 impl Default for Project {
-    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],manual_archive:vec![],media_connections:vec![],media_http_trust:vec![],media_appended:vec![],media_provenance:vec![],media_relocations:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
+    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],manual_archive:vec![],media_connections:vec![],media_http_trust:vec![],media_appended:vec![],media_provenance:vec![],media_relocations:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
 }
 impl Project {
     pub fn validate(&self)->Result<()>{
@@ -74,6 +76,7 @@ impl Project {
                 if prior==&pr.entry.archive||!self.media_appended.iter().any(|e|&e.archive==prior){bail!("Invalid previous version reference");}
             }
         }
+        crate::refresh::validate_policies(&self.sources,&self.subtree_refresh)?;
         let mut refresh=HashSet::new();
         for root in &self.refreshable_sources{
             if !self.sources.contains(root)||!refresh.insert(root){bail!("Refresh policy references an absent or repeated source");}

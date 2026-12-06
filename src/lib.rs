@@ -103,6 +103,9 @@ fn archive_path(root:&Path,path:&Path)->Result<String> {
     Ok(parts.join("/"))
 }
 pub fn scan(roots:&[PathBuf], options:&ScanOptions)->Result<Inventory>{
+    scan_filtered(roots,options,|_,_|true)
+}
+pub(crate) fn scan_filtered(roots:&[PathBuf],options:&ScanOptions,visit:impl Fn(&Path,bool)->bool)->Result<Inventory>{
     progress::stage("Discovering source files");
     let mut scanned_bytes=0u64;
     let mut builder=GlobSetBuilder::new();
@@ -132,6 +135,8 @@ pub fn scan(roots:&[PathBuf], options:&ScanOptions)->Result<Inventory>{
         let mut walker=WalkDir::new(&root).follow_links(false).into_iter();
         while let Some(item)=walker.next(){
             let item=match item{Ok(v)=>v,Err(e)=>{inventory.errors.push(e.to_string());continue;}};
+            progress::checkpoint()?;
+            if !visit(item.path(),item.file_type().is_dir()){if item.file_type().is_dir(){walker.skip_current_dir();}continue;}
             let archive=archive_path(&root,item.path())?;
             let metadata=match std::fs::symlink_metadata(item.path()){
                 Ok(m)=>m,Err(e)=>{if item.file_type().is_dir(){walker.skip_current_dir();} inventory.errors.push(format!("{archive}: {e}"));continue;}

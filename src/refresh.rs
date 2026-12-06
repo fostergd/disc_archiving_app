@@ -22,6 +22,38 @@ fn key(path:&Path)->String{
     #[cfg(windows)]{s.to_lowercase()}
     #[cfg(not(windows))]{s.into_owned()}
 }
+/// Explicit subtree override, relative to an original selected source.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct SubtreePolicy{pub source:PathBuf,pub relative:PathBuf,pub refresh:bool}
+pub fn validate_policies(sources:&[PathBuf],rules:&[SubtreePolicy])->Result<()>{
+    let mut seen=HashSet::new();
+    if rules.len()>20_000{bail!("Too many subtree refresh policies");}
+    for rule in rules{
+        if !sources.contains(&rule.source)||rule.relative.as_os_str().is_empty()||
+            !rule.relative.components().all(|c|matches!(c,std::path::Component::Normal(_)))||
+            !seen.insert((key(&rule.source),key(&rule.relative))){bail!("Invalid or duplicate subtree refresh policy");}
+    }
+    Ok(())
+}
+struct PolicyIndex{default:bool,rules:HashMap<PathBuf,bool>,spines:HashSet<PathBuf>}
+impl PolicyIndex{
+    fn new(p:&Project,source:&Path)->Self{
+        let mut rules=HashMap::new();let mut spines=HashSet::new();
+        for rule in p.subtree_refresh.iter().filter(|r|r.source==source){
+            let relative=PathBuf::from(key(&rule.relative));
+            if rule.refresh{for a in relative.ancestors(){spines.insert(a.to_owned());}}
+            rules.insert(relative,rule.refresh);
+        }
+        Self{default:p.refreshable_sources.iter().any(|r|r==source),rules,spines}
+    }
+    fn enabled(&self,relative:&Path)->bool{
+        let relative=PathBuf::from(key(relative));
+        relative.ancestors().find_map(|a|self.rules.get(a).copied()).unwrap_or(self.default)
+    }
+    fn visit(&self,relative:&Path,directory:bool)->bool{
+        self.enabled(relative)||(directory&&self.spines.contains(&PathBuf::from(key(relative))))
+    }
+}
 fn overlaps(a:&Path,b:&Path)->bool{
     let a=PathBuf::from(key(a));let b=PathBuf::from(key(b));
     a.starts_with(&b)||b.starts_with(&a)
@@ -103,18 +135,34 @@ pub fn inspect(p:&Project)->Result<Report>{
     let mut candidates=Vec::new();
     let mut completed=Vec::new();
     for (i,(source,root)) in roots.iter().enumerate(){
-        if !p.refreshable_sources.contains(source){continue;}
+        let policy=PolicyIndex::new(p,source);
+        if !policy.visit(Path::new(""),true){continue;}
         if roots.iter().enumerate().any(|(j,(_,other))|j!=i&&overlaps(root,other)){
             report.warnings.push(format!("Overlapping source skipped: {}",source.display()));continue;
         }
-        match scan(std::slice::from_ref(root),&options){
+        // A configured active subtree must remain a regular directory. Do not
+        // turn an unavailable subtree into a completed missing-file observation.
+        let mut unavailable=false;
+        for rule in p.subtree_refresh.iter().filter(|r|r.source==**source&&r.refresh){
+            let mut path=root.clone();
+            for part in rule.relative.components(){
+                path.push(part.as_os_str());
+                if !std::fs::symlink_metadata(&path).ok().is_some_and(|m|m.is_dir()&&!redirected(&m)){
+                    unavailable=true;break;
+                }
+            }
+        }
+        if unavailable{report.warnings.push(format!("Selected refresh subtree unavailable: {}",source.display()));continue;}
+        match scan_filtered(std::slice::from_ref(root),&options,|path,directory|{
+            path.strip_prefix(root).ok().is_some_and(|rel|policy.visit(rel,directory))
+        }){
             Ok(current) if current.errors.is_empty()=>{
                 // scan can exclude redirected roots rather than error; verify root
                 // identity again before interpreting absence as a missing file.
                 let same=std::fs::symlink_metadata(source).ok().is_some_and(|m|!redirected(&m))
                     &&source.canonicalize().ok().as_ref()==Some(root);
                 if !same{report.warnings.push(format!("Source changed during refresh: {}",source.display()));continue;}
-                completed.push(root.clone());candidates.extend(current.files);
+                completed.push((root.clone(),policy));candidates.extend(current.files);
             }
             Ok(current)=>report.warnings.push(format!("Incomplete refresh of {}: {} scan errors; inventory retained",source.display(),current.errors.len())),
             Err(e)=>report.warnings.push(format!("Refresh unavailable for {}: {e:#}",source.display())),
@@ -140,7 +188,7 @@ pub fn inspect(p:&Project)->Result<Report>{
         report.rows.push(Row{kind,entry:f});
     }
     for f in &inventory.files{
-        if completed.iter().any(|r|PathBuf::from(key(&f.source)).starts_with(PathBuf::from(key(r))))&&!seen.contains(&key(&f.source)){
+        if completed.iter().any(|(r,policy)|PathBuf::from(key(&f.source)).strip_prefix(PathBuf::from(key(r))).ok().is_some_and(|rel|policy.enabled(rel)))&&!seen.contains(&key(&f.source)){
             report.rows.push(Row{kind:Kind::Missing,entry:f.clone()});
         }
     }
@@ -378,4 +426,25 @@ mod tests{
         let mut changed=e.clone();changed.bytes+=1;assert_eq!(idx.classify(&changed),Kind::Changed);
         let mut alias=e;alias.source="other.bin".into();assert_eq!(idx.classify(&alias),Kind::Conflict);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn nested_policy_preserves_archive_names_and_static_siblings(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("tv");
+    for folder in ["show/season1","show/season2","show2"]{std::fs::create_dir_all(root.join(folder)).unwrap();}
+    for file in ["show/season1/one.txt","show/season2/two.txt","show2/three.txt"]{std::fs::write(root.join(file),file).unwrap();}
+    let mut p=Project::default();p.sources=vec![root.clone()];
+    p.subtree_refresh=vec![SubtreePolicy{source:root.clone(),relative:"show".into(),refresh:true},SubtreePolicy{source:root.clone(),relative:"show/season1".into(),refresh:false}];
+    p.inventory=Some(scan(&p.sources,&ScanOptions::default()).unwrap());
+    std::fs::write(root.join("show/season2/new.txt"),b"new").unwrap();
+    std::fs::remove_file(root.join("show/season1/one.txt")).unwrap();
+    std::fs::write(root.join("show2/other.txt"),b"other").unwrap();
+    let report=inspect(&p).unwrap();
+    assert_eq!(report.count(Kind::New),1);assert_eq!(report.count(Kind::Missing),0);
+    assert_eq!(report.rows.iter().find(|r|r.kind==Kind::New).unwrap().entry.archive,"tv/show/season2/new.txt");
+    let mut old=serde_json::to_value(&p).unwrap();old.as_object_mut().unwrap().remove("subtree_refresh");
+    assert!(serde_json::from_value::<Project>(old).unwrap().subtree_refresh.is_empty());
+    p.subtree_refresh.push(SubtreePolicy{source:root,relative:"../escape".into(),refresh:true});
+    assert!(p.validate().is_err());
 }
