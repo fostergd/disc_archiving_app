@@ -15,6 +15,8 @@ pub struct Project {
     pub manual_archive:Vec<crate::manual_archive::Mark>,
     #[serde(default)]
     pub media_connections:Vec<crate::media::ConnectionSettings>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub media_http_trust:Vec<crate::media::HttpTrust>,
     /// Explicitly appended media entries must survive a folder-only rescan.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub media_appended:Vec<Entry>,
@@ -41,13 +43,14 @@ pub struct Project {
     pub prepared_images:Vec<PathBuf>,
 }
 impl Default for Project {
-    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],manual_archive:vec![],media_connections:vec![],media_appended:vec![],media_provenance:vec![],media_relocations:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
+    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],manual_archive:vec![],media_connections:vec![],media_http_trust:vec![],media_appended:vec![],media_provenance:vec![],media_relocations:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
 }
 impl Project {
     pub fn validate(&self)->Result<()>{
         self.storage.validate()?;
         crate::manual_archive::validate(&self.manual_archive)?;
         crate::media::validate_connections(&self.media_connections)?;
+        crate::media::validate_http_trust(&self.media_http_trust,&self.media_connections)?;
         let mut media_names=HashSet::new();
         for entry in &self.media_appended{
             if !media_names.insert(entry.archive.to_lowercase())||!entry.source.is_absolute()||

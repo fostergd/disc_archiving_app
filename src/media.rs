@@ -15,6 +15,22 @@ pub struct ConnectionSettings{
     #[serde(default,skip_serializing_if="Scope::is_all")]
     pub scope:Scope,
 }
+/// Non-secret authorization for one exact saved endpoint. Scope and mapping edits do not change it.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct HttpTrust{pub instance:String,pub service:Service,pub base_url:String}
+impl HttpTrust{
+    pub fn for_connection(c:&ConnectionSettings)->Self{Self{instance:c.instance.clone(),service:c.service,base_url:c.base_url.clone()}}
+    pub fn matches(&self,c:&ConnectionSettings)->bool{
+        c.base_url.starts_with("http://")&&self.instance==c.instance&&self.service==c.service&&self.base_url==c.base_url
+    }
+}
+pub fn validate_http_trust(rows:&[HttpTrust],connections:&[ConnectionSettings])->Result<()>{
+    let mut seen=HashSet::new();
+    for row in rows{
+        if !seen.insert(row.instance.to_ascii_lowercase())||!connections.iter().any(|c|row.matches(c)){bail!("HTTP authorization does not match a saved connection");}
+    }
+    Ok(())
+}
 fn valid_component(c:&str)->bool{
     if c.is_empty()||c=="."||c==".."||c.ends_with('.')||c.ends_with(' ')||
         c.chars().any(|x|x.is_control()||"<>:\"\\|?*".contains(x)){return false;}
@@ -133,4 +149,17 @@ mod tests{
         for bad in ["/tv2/Show.mkv","/TV/Show.mkv","/tv/../secret","/tv/CON.txt","/tv/a:stream","/tv"]{assert!(c.map_path(bad).is_err(),"{bad}");}
         let mut c=c;c.base_url="http://host?apikey=secret".into();assert!(c.validate().is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn http_authorization_is_endpoint_bound_not_scope_bound(){
+    let mut c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"http://example.invalid:8989".into(),scope:Scope::All,mappings:vec![]};
+    let trust=HttpTrust::for_connection(&c);
+    assert!(trust.matches(&c));
+    c.scope=Scope::Selected{roots:vec![],parent_ids:vec![1]};
+    assert!(trust.matches(&c));
+    c.service=Service::Radarr;assert!(!trust.matches(&c));
+    c.service=Service::Sonarr;c.base_url="http://example.invalid:7878".into();assert!(!trust.matches(&c));
+    assert!(validate_http_trust(&[trust],&[c]).is_err());
 }
