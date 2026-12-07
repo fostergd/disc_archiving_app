@@ -374,7 +374,11 @@ pub fn fail(attempt:&Attempt)->Result<()>{
 /// Only a completed GET sequence can replace the latest observation. Failed
 /// validation/transport retains the last successful snapshot on disk.
 pub fn refresh(attempt:&Attempt,transport:&mut impl crate::media_api::GetTransport)->Result<Snapshot>{
-    let result=crate::media_api::inventory(&attempt.settings,transport).and_then(|r|finish(attempt,r));
+    let result=(||{
+        let (p,revision)=crate::project::load_revision(&attempt.project)?;
+        if revision!=attempt.revision{bail!("Project changed before media refresh");}
+        crate::media_api::inventory_with_retry(&attempt.settings,transport,p.media_retry_seconds.unwrap_or(30)).and_then(|r|finish(attempt,r))
+    })();
     if result.is_err(){fail(attempt)?;}
     result
 }

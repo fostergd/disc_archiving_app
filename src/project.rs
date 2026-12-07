@@ -19,6 +19,8 @@ pub struct Project {
     pub media_connections:Vec<crate::media::ConnectionSettings>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub media_http_trust:Vec<crate::media::HttpTrust>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub media_retry_seconds:Option<u16>,
     /// Explicitly appended media entries must survive a folder-only rescan.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub media_appended:Vec<Entry>,
@@ -45,7 +47,7 @@ pub struct Project {
     pub prepared_images:Vec<PathBuf>,
 }
 impl Default for Project {
-    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],manual_archive:vec![],media_connections:vec![],media_http_trust:vec![],media_appended:vec![],media_provenance:vec![],media_relocations:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
+    fn default()->Self{Self{version:PROJECT_VERSION,name:"Untitled archive".into(),sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],manual_archive:vec![],media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],extensions:vec![],exclusions:vec![],hash:false,capacities:vec![50_000_000_000],reserve:50_000_000,strategy:Strategy::Hybrid,naming_pattern:"DISC_{n:03}".into(),inventory:None,plan:None,storage:Default::default(),recording_history:None,prepared_images:vec![]}}
 }
 impl Project {
     pub fn validate(&self)->Result<()>{
@@ -53,6 +55,7 @@ impl Project {
         crate::manual_archive::validate(&self.manual_archive)?;
         crate::media::validate_connections(&self.media_connections)?;
         crate::media::validate_http_trust(&self.media_http_trust,&self.media_connections)?;
+        if self.media_retry_seconds.is_some_and(|n|n>120){bail!("Network retry budget must be 0 to 120 seconds");}
         let mut media_names=HashSet::new();
         for entry in &self.media_appended{
             if !media_names.insert(entry.archive.to_lowercase())||!entry.source.is_absolute()||

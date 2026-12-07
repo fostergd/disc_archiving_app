@@ -105,31 +105,38 @@ pub fn discover_library(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<
     }
     Ok(LibraryDiscovery{version,roots,parents})
 }
-fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->(Option<PathBuf>,FileState,Option<std::time::SystemTime>){
-    let Ok(local)=c.map_path_validated(path) else{return (None,FileState::Unmapped,None);};
+fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->Result<(Option<PathBuf>,FileState,Option<std::time::SystemTime>)>{
+    let Ok(local)=c.map_path_validated(path) else{return Ok((None,FileState::Unmapped,None));};
     let mut modified=None;
     // Check every existing ancestor for redirects; never follow a junction/symlink
     // into another tree. No payload reads or hashes in inventory discovery.
     let ancestors:Vec<_>=local.ancestors().filter(|p|!p.as_os_str().is_empty()).collect();
     for p in ancestors.into_iter().rev(){
         let m=match std::fs::symlink_metadata(p){
-            Ok(m)=>m,Err(_)=>return (Some(local.clone()),FileState::Unavailable,None),
+            Ok(m)=>m,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                // Windows network failures are not evidence that a media file vanished.
+                #[cfg(windows)]
+                if matches!(e.raw_os_error(),Some(53|64|67|121|1203|1231|1232|2250)){bail!("Network storage unavailable (OS error {:?}); retain previous observation",e.raw_os_error());}
+                return Ok((Some(local.clone()),FileState::Unavailable,None));
+            }
+            Err(e)=>bail!("Mapped path metadata failed ({:?}, OS error {:?}); retain previous observation",e.kind(),e.raw_os_error()),
         };
-        if redirected(&m){return (Some(local.clone()),FileState::Unsafe,None);}
+        if redirected(&m){return Ok((Some(local.clone()),FileState::Unsafe,None));}
         if p==local{
-            if !m.is_file(){return (Some(local.clone()),FileState::Unsafe,None);}
+            if !m.is_file(){return Ok((Some(local.clone()),FileState::Unsafe,None));}
             modified=m.modified().ok();
-            if m.len()!=bytes{return (Some(local.clone()),FileState::SizeMismatch,modified);}
-        }else if !m.is_dir(){return (Some(local.clone()),FileState::Unsafe,None);}
+            if m.len()!=bytes{return Ok((Some(local.clone()),FileState::SizeMismatch,modified));}
+        }else if !m.is_dir(){return Ok((Some(local.clone()),FileState::Unsafe,None));}
     }
-    (Some(local),FileState::Ready,modified)
+    Ok((Some(local),FileState::Ready,modified))
 }
 /// Retry a transient mapping-root failure once per used root, never once per file.
 /// The retry budget bounds sleeps and new attempts; native filesystem calls
 /// can themselves block beyond it. No detached filesystem workers are created.
 #[cfg(windows)]
-fn preflight_root(path:&Path)->Result<()>{
-    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
+fn preflight_root(path:&Path,seconds:u16)->Result<()>{
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(seconds.into());
     loop{
         progress::checkpoint()?;
         match std::fs::symlink_metadata(path){
@@ -139,7 +146,7 @@ fn preflight_root(path:&Path)->Result<()>{
             Err(e)=>{
                 if std::time::Instant::now()>=deadline{bail!("Mapped network root unavailable (OS error {:?}); retain previous observation",e.raw_os_error());}
                 progress::stage("Waiting for mapped network storage");
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                std::thread::sleep(std::time::Duration::from_millis(500).min(deadline.saturating_duration_since(std::time::Instant::now())));
             }
         }
     }
@@ -147,6 +154,10 @@ fn preflight_root(path:&Path)->Result<()>{
 /// Only existing file resources, not wanted episodes, queue or download records.
 /// Partial failures return no snapshot: callers must retain previous inventory.
 pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>{
+    inventory_with_retry(c,t,30)
+}
+pub(crate) fn inventory_with_retry(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:u16)->Result<Review>{
+    if retry_seconds>120{bail!("Network retry budget must be 0 to 120 seconds");}
     let version=detect(c,t)?;
     let selected_roots=match &c.scope{Scope::All=>&[][..],Scope::Selected{roots,..}|Scope::Paths{roots,..}=>roots.as_slice()};
     if !selected_roots.is_empty(){
@@ -200,11 +211,11 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
             if let Ok(local)=c.map_path_validated(&path){
                 if let Some(mapping)=c.mappings.iter().filter(|m|local.starts_with(&m.local_root)).max_by_key(|m|m.local_root.components().count()){
                     if matches!(mapping.local_root.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::UNC(..)|std::path::Prefix::VerbatimUNC(..)))&&checked_roots.insert(mapping.local_root.clone()){
-                        preflight_root(&mapping.local_root)?;
+                        preflight_root(&mapping.local_root,retry_seconds)?;
                     }
                 }
             }
-            let (local_path,state,modified)=mapped(c,&path,bytes);
+            let (local_path,state,modified)=mapped(c,&path,bytes)?;
             files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:id,file_id,remote_path:path,bytes,local_path,state,modified});
         }
     }
