@@ -1,6 +1,8 @@
 //! Explicit reviewed media batch append; no mutation before approved apply.
 use super::*;
 use crate::{media::ConnectionSettings,media_inventory as inv,media_match,refresh};
+/// Bounded explicit review transaction size, not a library-size limit.
+pub const MAX_BATCH:usize=4096;
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Provenance{
     pub entry:Entry,pub settings:ConnectionSettings,pub observation_id:i64,pub parent_id:u64,pub file_id:u64,
@@ -52,17 +54,13 @@ fn planning_base(p:&crate::project::Project,history:&crate::jobs::Snapshot)->Res
 fn eligible(r:&media_match::MatchReport)->bool{
     r.confirmed_readbacks==0&&r.owner_declarations==0&&r.imported_declarations==0&&!r.folder_overlap&&!r.other_mapping_overlap&&!r.planned_overlap&&!r.same_snapshot_alias&&r.unresolved_roots==0
 }
-fn candidate(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64,p:&crate::project::Project,history:&crate::jobs::Snapshot)->Result<(inv::SavedEvidence,refresh::Addition,Provenance)>{
-    let evidence=inv::saved_evidence(project,rev,c,id,file_id)?;
-    let fresh=media_match::inspect(project,rev,c,id,file_id,evidence.shared.as_deref())?;
+fn candidate(c:&ConnectionSettings,id:i64,file:&crate::media_api::MediaFile,view:&inv::View,evidence:inv::SavedEvidence,fresh:media_match::MatchReport,p:&crate::project::Project,history:&crate::jobs::Snapshot,known:&HashMap<u64,HashSet<String>>)->Result<(inv::SavedEvidence,refresh::Addition,Provenance)>{
+    let file_id=file.file_id;
     if fresh!=evidence.report{bail!("Checksum or archive evidence changed; repeat review");}
     if !eligible(&fresh){bail!("Matching archive evidence or source overlap requires separate reconciliation");}
     let inventory=p.inventory.as_ref().context("Create initial inventory and plan first")?;
     if !inventory.errors.is_empty(){bail!("Resolve inventory errors before adding media");}
-    let view=inv::load(project,rev,c)?;
     if view.stale||view.snapshot_id!=Some(id){bail!("Refresh media inventory first");}
-    let snapshot=view.snapshot.context("No saved observation")?;
-    let file=snapshot.review.files.iter().find(|f|f.file_id==file_id).context("Selected file absent")?;
     if !view.baseline_ids.contains(&file_id)&&!view.unresolved.iter().any(|e|e.change.kind==inv::Kind::AddedCandidate&&e.change.after_id==Some(file_id)&&e.change.after_path.as_deref()==Some(file.remote_path.as_str())){
         bail!("Only initial baseline files or unresolved new-file candidates may be appended");
     }
@@ -84,7 +82,7 @@ fn candidate(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64,p:&
     }
     if !p.extensions.is_empty()&&!source.extension().and_then(|s|s.to_str()).is_some_and(|ext|p.extensions.iter().any(|e|e.trim_start_matches('.').eq_ignore_ascii_case(ext))){bail!("Selected file does not match project extensions");}
     let entry=Entry{source,archive,bytes:file.bytes,sha256:Some(sha.clone())};
-    if refresh::known_hashes(p,history).get(&entry.bytes).is_some_and(|h|h.contains(&sha)){bail!("Matching known content; review before adding");}
+    if known.get(&entry.bytes).is_some_and(|h|h.contains(&sha)){bail!("Matching known content; review before adding");}
     // Unknown same-size content must be compared, not silently assumed distinct.
     for e in &inventory.files{
         if e.bytes==entry.bytes&&e.sha256.is_none(){
@@ -113,6 +111,23 @@ fn planned_additions(p:&crate::project::Project,initial:bool,media:&[refresh::Ad
     }
     all.extend_from_slice(media);Ok(all)
 }
+/// Prepare and save a complete local scan before explicit provider requests.
+pub fn save_initial_scan(project:&Path,rev:&str,mut draft:crate::project::Project)->Result<(String,Inventory)>{
+    let (saved,actual)=crate::project::load_revision(project)?;
+    if actual!=rev{bail!("Project changed; reopen before scanning");}
+    let history=refresh::bound_history(&saved)?;
+    for p in [&saved,&draft]{
+        if p.plan.is_some()||!p.media_appended.is_empty()||!p.media_provenance.is_empty()||!p.media_relocations.is_empty()||!p.manual_archive.is_empty()||!p.prepared_images.is_empty()||!history.records.is_empty(){bail!("Initial source preparation requires a managed project without existing archive evidence");}
+    }
+    if draft.recording_history!=saved.recording_history{bail!("Recording journal link changed");}
+    if draft.sources.is_empty()&&draft.media_connections.is_empty(){bail!("Select at least one source");}
+    draft.inventory=None;draft.hash=true;draft.validate()?;
+    let inventory=refresh::scan_selected(&draft.sources,&ScanOptions{extensions:draft.extensions.clone(),exclude:draft.exclusions.clone(),hash:true},&draft.source_selection)?;
+    if !inventory.errors.is_empty(){bail!("Local scan incomplete: {} errors; previous saved inventory retained",inventory.errors.len());}
+    progress::checkpoint()?;
+    draft.inventory=Some(inventory.clone());let revision=crate::project::save_revision(project,rev,&draft)?;
+    Ok((revision,inventory))
+}
 /// Prepare an initial mixed proposal from every file in the explicitly
 /// selected, saved provider scopes. Never refresh a service implicitly or
 /// silently skip unavailable, duplicate, or over-limit candidates.
@@ -132,28 +147,37 @@ pub fn propose_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Re
         for file in &snapshot.review.files{
             progress::checkpoint()?;
             if file.state!=crate::media_api::FileState::Ready||file.modified.is_none(){bail!("Selected media contains unavailable or unsafe files; resolve inventory issues first");}
-            if selections.len()>=256{bail!("Initial mixed review exceeds 256 media candidates; narrow the source selection. No candidates were silently omitted");}
+            if selections.len()>=MAX_BATCH{bail!("Initial mixed review exceeds {MAX_BATCH} media candidates; narrow the source selection. No candidates were silently omitted");}
             selections.push(Selection{settings:c.clone(),observation_id:id,file_id:file.file_id});
         }
     }
     if selections.is_empty(){bail!("No selected media files in saved observations");}
-    for (i,s) in selections.iter().enumerate(){
-        progress::checkpoint()?;
-        progress::report("Reviewing selected media evidence",i as u64,Some(selections.len() as u64),progress::Unit::Files);
-        inv::review_and_store(project,rev,&s.settings,s.observation_id,s.file_id,shared)?;
-    }
+    review_selections(project,rev,&selections,shared)?;
     propose_selections(project,rev,&selections)
+}
+pub fn review_selections(project:&Path,rev:&str,selections:&[Selection],shared:Option<&Path>)->Result<()>{
+    if selections.is_empty()||selections.len()>MAX_BATCH{bail!("Select 1 to {MAX_BATCH} media candidates");}
+    let mut ordered=selections.to_vec();ordered.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
+    let mut seen=HashSet::new();
+    for s in &ordered{if !seen.insert((s.settings.instance.to_ascii_lowercase(),s.file_id)){bail!("Repeated candidate ID");}}
+    for group in ordered.chunk_by(|a,b|a.settings.instance.eq_ignore_ascii_case(&b.settings.instance)&&a.observation_id==b.observation_id){
+        let first=&group[0];
+        if group.iter().any(|s|s.settings!=first.settings){bail!("Inconsistent provider selection");}
+        let files:Vec<_>=group.iter().map(|s|s.file_id).collect();
+        inv::review_batch_and_store(project,rev,&first.settings,first.observation_id,&files,shared)?;
+    }
+    check_selections(project,rev,&ordered)
 }
 pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)->Result<Proposal>{
     propose_batch(project,rev,c,id,&[file_id])
 }
 pub fn propose_batch(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,files:&[u64])->Result<Proposal>{
-    if files.is_empty()||files.len()>256{bail!("Select 1 to 256 media candidates");}
+    if files.is_empty()||files.len()>MAX_BATCH{bail!("Select 1 to {MAX_BATCH} media candidates");}
     let selections=files.iter().map(|&file_id|Selection{settings:c.clone(),observation_id:id,file_id}).collect::<Vec<_>>();
     propose_selections(project,rev,&selections)
 }
 pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Result<Proposal>{
-    if selections.is_empty()||selections.len()>256{bail!("Select 1 to 256 media candidates");}
+    if selections.is_empty()||selections.len()>MAX_BATCH{bail!("Select 1 to {MAX_BATCH} media candidates");}
     let mut ordered=selections.to_vec();
     ordered.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     let mut identities=HashSet::new();
@@ -166,14 +190,33 @@ pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Resul
     let mut evidence=vec![];let mut additions=vec![];let mut provenance=vec![];
     let mut paths=HashSet::new();let mut hashes=HashSet::new();let mut names=HashSet::new();
     let mut physical=HashSet::new();
-    for (i,s) in ordered.iter().enumerate(){
-        progress::checkpoint()?;progress::report("Reviewing selected candidates",i as u64,Some(ordered.len() as u64),progress::Unit::Files);
-        let (e,a,pr)=candidate(project,rev,&s.settings,s.observation_id,s.file_id,&p,&history)?;
+    let known=refresh::known_hashes(&p,&history);
+    for group in ordered.chunk_by(|a,b|a.settings.instance.eq_ignore_ascii_case(&b.settings.instance)&&a.observation_id==b.observation_id){
+        let first=&group[0];
+        if group.iter().any(|s|s.settings!=first.settings){bail!("Inconsistent provider selection");}
+        let files:Vec<_>=group.iter().map(|s|s.file_id).collect();
+        let view=inv::load(project,rev,&first.settings)?;
+        if view.stale||view.snapshot_id!=Some(first.observation_id){bail!("Refresh media inventory first");}
+        let snapshot=view.snapshot.as_ref().context("No saved observation")?;
+        let by_id:HashMap<_,_>=snapshot.review.files.iter().map(|f|(f.file_id,f)).collect();
+        let receipts=inv::saved_evidence_many(project,rev,&first.settings,first.observation_id,&files)?;
+        let mut batches:std::collections::BTreeMap<Option<PathBuf>,Vec<u64>>=Default::default();
+        for e in &receipts{batches.entry(e.shared.clone()).or_default().push(e.report.file_id);}
+        let mut reports=HashMap::new();
+        for (shared,ids) in batches{
+            for report in media_match::inspect_many(project,rev,&first.settings,first.observation_id,&ids,shared.as_deref())?{reports.insert(report.file_id,report);}
+        }
+        for (s,receipt) in group.iter().zip(receipts){
+        progress::checkpoint()?;progress::report("Reviewing selected candidates",additions.len() as u64,Some(ordered.len() as u64),progress::Unit::Files);
+        let file=*by_id.get(&s.file_id).context("Selected file absent")?;
+        let fresh=reports.remove(&s.file_id).context("Missing fresh review")?;
+        let (e,a,pr)=candidate(&s.settings,s.observation_id,file,&view,receipt,fresh,&p,&history,&known)?;
         if let Some(identity)=media_match::file_identity(&a.entry.source)?{if !physical.insert(identity){bail!("Selected batch aliases the same physical file");}}
         if !paths.insert(media_match::path_key(&a.entry.source))||!hashes.insert((a.entry.bytes,e.report.sha256.clone()))||!names.insert(a.entry.archive.to_lowercase()){
             bail!("Selected batch contains overlapping paths or duplicate content");
         }
         evidence.push(e);additions.push(a);provenance.push(pr);
+        }
     }
     progress::checkpoint()?;
     let (new_discs,unassigned)=refresh::append_plan(project,&p,&history,&planned_additions(&p,initial,&additions)?)?;
@@ -594,8 +637,9 @@ mod tests{
         let project=root.join("mixed.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
         crate::project::create_managed(&project,&p).unwrap();
         let (mut p,rev)=crate::project::load_revision(&project).unwrap();
-        p.sources=vec![local.clone()];p.hash=true;p.inventory=Some(scan(&p.sources,&ScanOptions{hash:true,..Default::default()}).unwrap());
-        let rev=crate::project::save_revision(&project,&rev,&p).unwrap();
+        p.sources=vec![local.clone()];
+        let (rev,local_inventory)=save_initial_scan(&project,&rev,p).unwrap();
+        assert_eq!(local_inventory.files.len(),1);assert!(local_inventory.files[0].sha256.is_some());
         let file=MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:1,remote_path:"/tv/media.bin".into(),bytes:5,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(&path).unwrap().modified().unwrap())};
         let attempt=inv::begin(&project,&rev,&c).unwrap();
         inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files:vec![file]}).unwrap();
@@ -610,6 +654,32 @@ mod tests{
         std::fs::write(local.join("local.bin"),b"local").unwrap();
         apply(&project,&proposal).unwrap();
         let p=crate::project::load(&project).unwrap();assert_eq!(p.inventory.unwrap().files.len(),2);assert_eq!(p.media_appended.len(),1);assert_eq!(p.media_provenance.len(),1);
+    }
+    #[test]fn indexed_batch_review_exceeds_old_limit_and_preserves_reference_evidence(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        let media=root.join("media");std::fs::create_dir(&media).unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
+        let project=root.join("large.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
+        crate::project::create_managed(&project,&p).unwrap();let (_,rev)=crate::project::load_revision(&project).unwrap();
+        let mut files=Vec::new();
+        for n in 1u64..=257{
+            let name=format!("{n}.bin");let path=media.join(&name);std::fs::write(&path,n.to_le_bytes()).unwrap();
+            files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:n,remote_path:format!("/tv/{name}"),bytes:8,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(&path).unwrap().modified().unwrap())});
+        }
+        let attempt=inv::begin(&project,&rev,&c).unwrap();
+        inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
+        let id=inv::load(&project,&rev,&c).unwrap().snapshot_id.unwrap();
+        let ids:Vec<_>=(1..=257).collect();
+        let start=std::time::Instant::now();
+        let evidence=inv::review_batch_and_store(&project,&rev,&c,id,&ids,None).unwrap();
+        assert_eq!(evidence.len(),257);
+        for n in [1,129,257]{assert_eq!(evidence[n-1].report,media_match::inspect(&project,&rev,&c,id,n as u64,None).unwrap());}
+        let proposal=propose_batch(&project,&rev,&c,id,&ids).unwrap();
+        assert_eq!(proposal.additions.len(),257);
+        println!("BATCH_REVIEW_MEASUREMENT candidates=257 elapsed_ms={}",start.elapsed().as_millis());
+        let prior=std::fs::read(&project).unwrap();
+        std::fs::write(media.join("257.bin"),999u64.to_le_bytes()).unwrap();
+        assert!(apply(&project,&proposal).is_err());assert_eq!(prior,std::fs::read(&project).unwrap());
     }
     #[test]fn initial_media_batch_and_duplicate_hold_are_atomic(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();

@@ -16,7 +16,7 @@ type PlannedUpdate=Result<disc_archive::catalog::PlannedSummary,String>;
 fn planned_update(path:&std::path::Path,revision:&str)->PlannedUpdate{
     disc_archive::catalog::refresh_planned(path,revision).map_err(|e|format!("{e:#}"))
 }
-enum Work { Inventory(Inventory), MixedInventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf,String,PlannedUpdate), SaveFailed(String), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<HistoryUpdate>,String>,String,PlannedUpdate), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf,bool), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(HistoryUpdate,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,HistoryUpdate), RecordedResults(Vec<disc_archive::catalog::RecordedFile>,String,usize), PlannedResults(Vec<disc_archive::catalog::PlannedFile>,String,usize), Diagnostic(disc_archive::diagnostic::Report), ProjectAssignment(disc_archive::batch::Request), ReadyDiscs(Result<disc_archive::batch::Readiness,String>), SourceRefresh(disc_archive::refresh::Report), InitialMediaProposal(disc_archive::media_append::Proposal), FolderTree(PathBuf,Vec<PathBuf>), SourceChildren(PathBuf,Vec<(PathBuf,bool)>), ServiceProfile(disc_archive::media::ConnectionSettings), RefreshProposal(disc_archive::refresh::Proposal), MediaResult(disc_archive::media::ConnectionSettings,Result<MediaActionResult,String>), Error(String) }
+enum Work { Inventory(Inventory), MixedInventory(Inventory), Plan(Plan), Comparison(Vec<editing::Summary>), Duplicates(Vec<Vec<String>>), Saved(PathBuf,String,PlannedUpdate), SaveFailed(String), Exported(String), Project(PathBuf,disc_archive::project::Project,Result<Option<HistoryUpdate>,String>,String,PlannedUpdate), CatalogOpened(PathBuf,Vec<disc_archive::catalog::ProjectRow>), CatalogResults(Vec<disc_archive::catalog::Match>,usize,String,Option<i64>), CatalogImported(i64,Vec<disc_archive::catalog::ProjectRow>), CatalogLinked, ImageCreated(disc_archive::image::ImageReceipt,PathBuf,bool), ImageVerified(disc_archive::image::VerificationReceipt), ManifestSaved(PathBuf), Drives(disc_archive::optical::Discovery), DetectedCapacity(disc_archive::optical::Discovery,u64,Option<Plan>), MonitoredMedia(disc_archive::optical::Discovery,Result<Option<(u64,Option<Plan>)>,String>), MonitorFailed(String), Jobs(HistoryUpdate,String), BatchPreview(Vec<disc_archive::optical::BurnPreview>), BatchDone(Vec<disc_archive::batch::Outcome>,HistoryUpdate), RecordedResults(Vec<disc_archive::catalog::RecordedFile>,String,usize), PlannedResults(Vec<disc_archive::catalog::PlannedFile>,String,usize), Diagnostic(disc_archive::diagnostic::Report), ProjectAssignment(disc_archive::batch::Request), ReadyDiscs(Result<disc_archive::batch::Readiness,String>), SourceRefresh(disc_archive::refresh::Report), InitialMediaProposal(disc_archive::media_append::Proposal), InitialSourcesPrepared(String,Inventory,PlannedUpdate,Vec<String>), FolderTree(PathBuf,Vec<PathBuf>), SourceChildren(PathBuf,Vec<(PathBuf,bool)>), ServiceProfile(disc_archive::media::ConnectionSettings), RefreshProposal(disc_archive::refresh::Proposal), MediaResult(disc_archive::media::ConnectionSettings,Result<MediaActionResult,String>), Error(String) }
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum MediaAction{Store,Delete,Test,Discover,Review,Load}
 enum MediaActionResult{Message(&'static str),Version(disc_archive::media_api::Version),Library(disc_archive::media_api::LibraryDiscovery),Browse(ParentTrees,Option<u64>),Snapshot(disc_archive::media_inventory::View,Option<String>),Match(disc_archive::media_match::MatchReport),MediaProposal(disc_archive::media_append::Proposal),VersionReview(disc_archive::media_append::VersionReview),VersionProposal(disc_archive::media_append::VersionProposal),ProjectAudit(Vec<disc_archive::media_inventory::AuditRow>)}
@@ -522,6 +522,15 @@ impl Studio{
                     self.status="Service profile loaded as draft; existing matching project selection retained. Save connection explicitly.".into();
                 }
                 Work::SourceChildren(root,children)=>{self.local_browser_cache.insert(root.clone(),children);self.local_browser_open.insert(root);self.status="Folder listing loaded; archive sources unchanged".into();},
+                Work::InitialSourcesPrepared(revision,inventory,catalog,problems)=>{
+                    self.inventory=Some(inventory);self.inventory_stale=false;self.hash=true;self.dirty=false;
+                    self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;
+                    self.apply_planned_catalog(catalog);self.media_result_stale=true;self.media_queue.clear();self.media_selected.clear();
+                    self.media_proposal=None;self.media_apply_confirm=false;self.media_match=None;self.media_version_instance_reset();self.readiness=None;
+                    self.tab=0;
+                    if problems.is_empty(){self.status="All selected sources checked; review combined inventory before planning.".into();}
+                    else{self.status_error=true;self.status=format!("Local inventory saved; media checks incomplete: {}",problems.join("; "));}
+                }
                 Work::InitialMediaProposal(proposal)=>{
                     self.select_saved_media(proposal.settings.clone());self.media_config_open=false;
                     self.media_result_stale=false;self.media_apply_confirm=false;self.media_proposal=Some(proposal);
@@ -605,6 +614,9 @@ impl Studio{
     }
     fn snapshot(&self)->anyhow::Result<disc_archive::project::Project>{
         if self.inventory_stale{anyhow::bail!("Rescan changed sources before saving a project with inventory.");}
+        self.snapshot_for_scan()
+    }
+    fn snapshot_for_scan(&self)->anyhow::Result<disc_archive::project::Project>{
         let (reserve,strategy)=self.plan.as_ref().map(|p|(p.reserve,p.strategy)).unwrap_or((self.reserve.trim().parse()?,self.strategy));
         Ok(disc_archive::project::Project{name:self.project_name.clone(),sources:self.sources.clone(),refreshable_sources:self.refreshable_sources.clone(),subtree_refresh:self.subtree_refresh.clone(),source_selection:self.source_selection.clone(),manual_archive:self.manual_archive.clone(),media_connections:self.media_connections.clone(),media_http_trust:self.media_http_trust.clone(),media_retry_seconds:self.media_retry_seconds,media_appended:self.media_appended.clone(),media_provenance:self.media_provenance.clone(),media_relocations:self.media_relocations.clone(),extensions:self.extensions.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),exclusions:self.exclusions.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),hash:self.hash,capacities:caps(&self.capacities)?,reserve,strategy,naming_pattern:self.pattern.clone(),inventory:self.inventory.clone(),plan:self.plan.clone(),storage:self.storage.clone(),recording_history:self.history_link.clone(),prepared_images:self.prepared_images.clone(),..Default::default()})
     }
@@ -1786,6 +1798,44 @@ impl Studio{
             self.manual_archive_ui(ui,ctx);
         });
     }
+    fn initial_source_drafts_pending(&self)->bool{
+        self.global_selection_dirty||self.inline_cache.values().any(|cache|cache.rules.as_ref().is_some_and(|rules|rules.scope()!=cache.saved.scope))
+        ||self.library_inline_id.is_some()&&self.media_hierarchy.as_ref().is_some_and(|rules|self.media_connections.iter().find(|c|c.instance==self.media_instance).is_some_and(|c|rules.scope()!=c.scope))
+    }
+    fn prepare_initial_sources(&mut self,ctx:&egui::Context){
+        if self.worker.is_some()||self.plan.is_some()||!self.burn_requests.is_empty()||self.initial_source_drafts_pending(){return;}
+        let (Some(path),Some(rev))=(self.project_path.clone(),self.project_revision.clone())else{return;};
+        let draft=match self.snapshot_for_scan(){Ok(p)=>p,Err(e)=>{self.status=e.to_string();self.status_error=true;return;}};
+        // Validate all HTTP authorizations before scanning or saving.
+        if draft.media_connections.iter().any(|c|c.base_url.starts_with("http://")&&!draft.media_http_trust.iter().any(|t|t.matches(c))){
+            self.status="Authorize each selected HTTP endpoint in settings before checking sources.".into();self.status_error=true;return;
+        }
+        self.media_proposal=None;self.media_apply_confirm=false;
+        self.spawn_media_review(ctx,"Scanning and checking selected sources",move||{
+            let (revision,inventory)=disc_archive::media_append::save_initial_scan(&path,&rev,draft.clone())?;
+            let mut problems=Vec::new();
+            for c in &draft.media_connections{
+                if let Err(e)=disc_archive::progress::checkpoint(){problems.push(format!("Remaining services not checked: {e}"));break;}
+                let result=(||->anyhow::Result<()>{
+                    #[cfg(windows)]{
+                        use disc_archive::{media_api as api,media_inventory as inv};
+                        let trusted=draft.media_http_trust.iter().any(|t|t.matches(c));
+                        let attempt=inv::begin(&path,&revision,c)?;
+                        let fetched=(||->anyhow::Result<_>{
+                            let key=api::load_key(c)?;let mut get=api::WindowsGet::new(c,key,trusted)?;
+                            inv::refresh(&attempt,&mut get)
+                        })();
+                        if let Err(e)=fetched{inv::fail(&attempt)?;return Err(e);}
+                        Ok(())
+                    }
+                    #[cfg(not(windows))]{let _=c;anyhow::bail!("Media manager connection requires Windows");}
+                })();
+                if let Err(e)=result{problems.push(format!("{}: {e}",c.instance));}
+            }
+            let catalog=planned_update(&path,&revision);
+            Ok(Work::InitialSourcesPrepared(revision,inventory,catalog,problems))
+        });
+    }
     fn source_results_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         ui.heading("Inventory and scan results");
         if self.inventory_stale{
@@ -1793,10 +1843,15 @@ impl Studio{
         }
         let ready=self.inventory_ready();
         if self.plan.is_none()&&!self.media_connections.is_empty(){
-            let can_review=!self.dirty&&!self.inventory_stale&&self.project_path.is_some()&&self.project_revision.is_some()&&self.worker.is_none()&&self.burn_requests.is_empty()&&(self.sources.is_empty()||ready);
+            let can_review=!self.dirty&&!self.inventory_stale&&!self.initial_source_drafts_pending()&&self.project_path.is_some()&&self.project_revision.is_some()&&self.worker.is_none()&&self.burn_requests.is_empty()&&(self.sources.is_empty()||ready);
             ui.group(|ui|{
                 ui.strong("Initial mixed-source review");
-                ui.weak("Use the saved local scan and complete saved observations for all selected service scopes. This checks file content and archive evidence without refreshing services or applying a plan.");
+                let can_scan=self.project_path.is_some()&&self.project_revision.is_some()&&self.worker.is_none()&&self.burn_requests.is_empty()&&!self.initial_source_drafts_pending();
+                if ui.add_enabled(can_scan,egui::Button::new("Scan and check selected sources").min_size(egui::vec2(200.,36.))).clicked(){self.prepare_initial_sources(ctx);}
+                ui.weak("Scans local selections, saves the project and explicitly checks each configured provider. No plan is applied.");
+                if self.initial_source_drafts_pending(){ui.weak("Save or discard all provider selection drafts first.");}
+                ui.separator();
+                ui.weak("Review all saved sources uses complete saved observations without contacting services or applying a plan.");
                 if ui.add_enabled(can_review,egui::Button::new("Review all saved sources")).clicked(){
                     if let (Some(path),Some(rev))=(self.project_path.clone(),self.project_revision.clone()){
                         self.media_proposal=None;self.media_apply_confirm=false;
@@ -2241,8 +2296,7 @@ impl Studio{
         self.spawn_media_review(ctx,"Review media append proposal",move||{
             let result=(||->anyhow::Result<MediaActionResult>{
                 if review_keys{
-                    if files.is_empty()||files.len()>256{anyhow::bail!("Select 1 to 256 files");}
-                    for file in &files{disc_archive::media_inventory::review_and_store(&path,&rev,&c,id,*file,shared.as_deref())?;}
+                    disc_archive::media_inventory::review_batch_and_store(&path,&rev,&c,id,&files,shared.as_deref())?;
                 }
                 Ok(MediaActionResult::MediaProposal(disc_archive::media_append::propose_batch(&path,&rev,&c,id,&files)?))
             })().map_err(|e|e.to_string());
@@ -2256,7 +2310,7 @@ impl Studio{
         self.media_proposal=None;self.media_apply_confirm=false;
         self.spawn_media_review(ctx,"Review cross-instance media proposal",move||{
             let result=(||->anyhow::Result<MediaActionResult>{
-                for s in &queue{disc_archive::media_inventory::review_and_store(&path,&rev,&s.settings,s.observation_id,s.file_id,shared.as_deref())?;}
+                disc_archive::media_append::review_selections(&path,&rev,&queue,shared.as_deref())?;
                 Ok(MediaActionResult::MediaProposal(disc_archive::media_append::propose_selections(&path,&rev,&queue)?))
             })().map_err(|e|e.to_string());Ok(Work::MediaResult(c,result))
         });
@@ -2433,8 +2487,10 @@ impl Studio{
             });}
             let mut checksum_request=None;let mut ack_request=None;let mut propose_request=None;let mut apply_request=None;let mut queue_request=false;let mut version_request=None;let mut version_propose=None;let mut version_apply=None;
             if !self.media_config_open{
-            ui.collapsing(format!("Cross-instance selection ({} of 256)",self.media_queue.len()),|ui|{
-                for s in &self.media_queue{ui.label(format!("{} | observation {} | file {}",s.settings.instance,s.observation_id,s.file_id));}
+            ui.collapsing(format!("Cross-instance selection ({} of {})",self.media_queue.len(),disc_archive::media_append::MAX_BATCH),|ui|{
+                egui::ScrollArea::vertical().id_salt("media_queue_rows").max_height(160.).show_rows(ui,22.,self.media_queue.len(),|ui,range|{
+                    for index in range{let s=&self.media_queue[index];ui.label(format!("{} | observation {} | file {}",s.settings.instance,s.observation_id,s.file_id));}
+                });
                 if ui.button("Clear cross-instance selection").clicked(){self.media_queue.clear();self.media_proposal=None;self.media_apply_confirm=false;}
                 if ui.add_enabled(!self.dirty&&self.worker.is_none()&&!self.media_queue.is_empty()&&self.burn_requests.is_empty(),egui::Button::new("Review cross-instance batch")).clicked(){queue_request=true;}
             });
@@ -2780,11 +2836,11 @@ impl Studio{
                         let matches:Vec<_>=review.files.iter().filter(|f|term.is_empty()||f.remote_path.to_lowercase().contains(&term)).collect();
                         ui.label(format!("{} matching files",matches.len()));
                         ui.horizontal_wrapped(|ui|{
-                            ui.label(format!("{} files selected (max 256)",self.media_selected.len()));
+                            ui.label(format!("{} files selected (max {})",self.media_selected.len(),disc_archive::media_append::MAX_BATCH));
                             let ready_ids:Vec<_>=matches.iter().filter(|f|f.state==FileState::Ready&&f.modified.is_some()).map(|f|f.file_id).collect();
                             let combined=self.media_selected.iter().copied().chain(ready_ids.iter().copied()).collect::<std::collections::BTreeSet<_>>();
-                            if ui.add_enabled(saved&&!self.media_result_stale&&!ready_ids.is_empty()&&combined.len()<=256,egui::Button::new("Select all matching ready files")).clicked(){self.media_selected=combined;self.media_proposal=None;self.media_apply_confirm=false;}
-                            if combined_count_exceeds(&self.media_selected,&ready_ids,256){ui.weak("Narrow the filter to select within the reviewed batch limit; no silent truncation.");}
+                            if ui.add_enabled(saved&&!self.media_result_stale&&!ready_ids.is_empty()&&combined.len()<=disc_archive::media_append::MAX_BATCH,egui::Button::new("Select all matching ready files")).clicked(){self.media_selected=combined;self.media_proposal=None;self.media_apply_confirm=false;}
+                            if combined_count_exceeds(&self.media_selected,&ready_ids,disc_archive::media_append::MAX_BATCH){ui.weak("Narrow the filter to select within the reviewed batch limit; no silent truncation.");}
                             if ui.button("Clear media selection").clicked(){self.media_selected.clear();self.media_proposal=None;self.media_apply_confirm=false;}
                             if ui.add_enabled(saved&&!self.media_result_stale&&!self.media_selected.is_empty(),egui::Button::new("Add selected to cross-instance batch")).clicked(){
                                 if let Some(id)=self.media_observation_id{
@@ -2793,7 +2849,7 @@ impl Studio{
                                         next.retain(|s|!s.settings.instance.eq_ignore_ascii_case(&settings.instance)||s.file_id!=*file);
                                         next.push(disc_archive::media_append::Selection{settings:settings.clone(),observation_id:id,file_id:*file});
                                     }
-                                    if next.len()<=256{self.media_queue=next;self.media_proposal=None;self.media_apply_confirm=false;}
+                                    if next.len()<=disc_archive::media_append::MAX_BATCH{self.media_queue=next;self.media_proposal=None;self.media_apply_confirm=false;}
                                 }
                             }
                             if ui.add_enabled(saved&&!self.media_result_stale&&!self.media_selected.is_empty()&&self.burn_requests.is_empty(),egui::Button::new("Checksum selected files and propose batch")).clicked(){
@@ -2807,7 +2863,7 @@ impl Studio{
                             let f=matches[index];
                             ui.push_id(f.file_id,|ui|{
                                 let mut selected=self.media_selected.contains(&f.file_id);
-                                let can_select=saved&&!self.media_result_stale&&f.state==FileState::Ready&&f.modified.is_some()&&(selected||self.media_selected.len()<256);
+                                let can_select=saved&&!self.media_result_stale&&f.state==FileState::Ready&&f.modified.is_some()&&(selected||self.media_selected.len()<disc_archive::media_append::MAX_BATCH);
                                 let name=f.remote_path.rsplit(|c|c=='/'||c=='\\').next().unwrap_or(&f.remote_path);
                                 let response=ui.horizontal(|ui|{
                                     if ui.add_enabled(can_select,egui::Checkbox::without_text(&mut selected)).changed(){

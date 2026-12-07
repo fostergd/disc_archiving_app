@@ -127,6 +127,95 @@ pub fn inspect(project:&Path,revision:&str,c:&ConnectionSettings,observation_id:
     if now.stale||now.snapshot_id!=Some(observation_id){bail!("Media observation changed during checksum review");}
     report.sha256=hash;Ok(report)
 }
+/// Indexed evidence review for one saved observation. Keep the single-file
+/// path as a reference and independently revalidate batch context at the end.
+#[derive(PartialEq,Eq)]
+struct ReviewIndex{
+    paths:HashMap<String,usize>,
+    identities:HashMap<(u64,u64,u128),usize>,
+    planned_paths:HashSet<String>,
+    planned_ids:HashSet<(u64,u64,u128)>,
+    roots:Vec<(bool,Option<PathBuf>)>,
+}
+fn review_index(p:&crate::project::Project,c:&ConnectionSettings,files:&[MediaFile],sizes:&HashSet<u64>)->Result<ReviewIndex>{
+    let mut index=ReviewIndex{paths:HashMap::new(),identities:HashMap::new(),planned_paths:HashSet::new(),planned_ids:HashSet::new(),roots:vec![]};
+    for f in files{
+        progress::checkpoint()?;
+        if let Some(path)=&f.local_path{*index.paths.entry(path_key(path)).or_default()+=1;}
+        if sizes.contains(&f.bytes)&&f.state==FileState::Ready{
+            if let Ok((path,_))=checked_file(f){if let Ok(Some((volume,id)))=file_identity(&path){*index.identities.entry((f.bytes,volume,id)).or_default()+=1;}}
+        }
+    }
+    if let Some(plan)=&p.plan{
+        for entry in plan.discs.iter().flat_map(|d|d.files.iter()).chain(plan.oversized.iter()){
+            progress::checkpoint()?;
+            index.planned_paths.insert(path_key(&entry.source));
+            if let Ok(path)=entry.source.canonicalize(){index.planned_paths.insert(path_key(&path));}
+            if sizes.contains(&entry.bytes){if let Ok(Some((volume,id)))=file_identity(&entry.source){index.planned_ids.insert((entry.bytes,volume,id));}}
+        }
+    }
+    index.roots.extend(p.sources.iter().map(|r|(true,r.canonicalize().ok())));
+    for other in &p.media_connections{if other!=c{index.roots.extend(other.mappings.iter().map(|m|(false,m.local_root.canonicalize().ok())));}}
+    Ok(index)
+}
+pub(crate) fn inspect_many(project:&Path,revision:&str,c:&ConnectionSettings,observation_id:i64,ids:&[u64],shared:Option<&Path>)->Result<Vec<MatchReport>>{
+    if ids.is_empty()||ids.len()>crate::media_append::MAX_BATCH{bail!("Invalid media review batch size");}
+    if ids.len()==1{return Ok(vec![inspect(project,revision,c,observation_id,ids[0],shared)?]);}
+    let (p,rev)=crate::project::load_revision(project)?;
+    if rev!=revision||!p.media_connections.contains(c){bail!("Saved project changed");}
+    let view=crate::media_inventory::load(project,revision,c)?;
+    if view.stale||view.snapshot_id!=Some(observation_id){bail!("Media observation stale or superseded");}
+    let snapshot=view.snapshot.context("No saved media observation")?;
+    let by_id:HashMap<_,_>=snapshot.review.files.iter().map(|f|(f.file_id,f)).collect();
+    let mut seen=HashSet::new();let mut selected=Vec::new();let mut sizes=HashSet::new();
+    for id in ids{
+        if !seen.insert(*id){bail!("Repeated media candidate");}
+        let f=*by_id.get(id).context("File not in saved observation")?;
+        selected.push(f);sizes.insert(f.bytes);
+    }
+    let evidence=crate::manual_archive::collect_evidence(project)?;
+    let shared_before=collect_shared(shared,&evidence.project)?;
+    let index=review_index(&p,c,&snapshot.review.files,&sizes)?;
+    let mut matches:HashMap<(u64,String),(usize,usize,usize)>=HashMap::new();
+    for row in evidence.rows.iter().chain(shared_before.iter().flat_map(|v|v.rows.iter())){
+        if let Some(hash)=&row.entry.sha256{
+            let count=matches.entry((row.entry.bytes,hash.to_ascii_lowercase())).or_default();
+            if row.note.starts_with("Successful full readback in source journal,"){count.0+=1;}else{count.1+=1;}
+        }
+    }
+    for mark in &p.manual_archive{if mark.imported_from.is_some(){if let Some(hash)=&mark.entry.sha256{
+        matches.entry((mark.entry.bytes,hash.to_ascii_lowercase())).or_default().2+=1;
+    }}}
+    let mut reports=Vec::with_capacity(selected.len());let mut stamps=Vec::new();
+    for (n,f) in selected.iter().enumerate(){
+        progress::checkpoint()?;progress::report("Reviewing media evidence batch",n as u64,Some(selected.len() as u64),progress::Unit::Files);
+        let (local,stamp)=checked_file(f)?;let identity=file_identity(&local)?;
+        let mut report=MatchReport{file_id:f.file_id,sha256:String::new(),confirmed_readbacks:0,owner_declarations:0,imported_declarations:0,
+            folder_overlap:false,other_mapping_overlap:false,planned_overlap:index.planned_paths.contains(&path_key(&local)),
+            same_snapshot_alias:index.paths.get(&path_key(f.local_path.as_ref().unwrap())).copied().unwrap_or(0)>1,unresolved_roots:0};
+        for (folder,root) in &index.roots{
+            match root{None=>report.unresolved_roots+=1,Some(root) if within(&local,root)=>{if *folder{report.folder_overlap=true;}else{report.other_mapping_overlap=true;}},_=>{}}
+        }
+        if let Some((volume,id))=identity{
+            report.same_snapshot_alias|=index.identities.get(&(f.bytes,volume,id)).copied().unwrap_or(0)>1;
+            report.planned_overlap|=index.planned_ids.contains(&(f.bytes,volume,id));
+        }
+        let hash=digest_stage(&local,"Review selected media checksum",f.bytes)?;
+        if file_identity(&local)?!=identity||checked_file(f)?!=(local.clone(),stamp){bail!("Mapped source changed during checksum review");}
+        let (readbacks,declared,imported)=matches.get(&(f.bytes,hash.to_ascii_lowercase())).copied().unwrap_or_default();
+        report.confirmed_readbacks=readbacks;report.owner_declarations=declared;report.imported_declarations=imported;report.sha256=hash;
+        stamps.push((local,stamp,identity));reports.push(report);
+    }
+    if review_index(&p,c,&snapshot.review.files,&sizes)?!=index{bail!("Media alias or source identity changed during batch review");}
+    for (f,(path,stamp,identity)) in selected.iter().zip(stamps){
+        progress::checkpoint()?;
+        if checked_file(f)?!=(path.clone(),stamp)||file_identity(&path)?!=identity{bail!("Mapped source changed during batch review");}
+    }
+    if crate::manual_archive::collect_evidence(project)?!=evidence||collect_shared(shared,&evidence.project)?!=shared_before{bail!("Archive evidence changed during batch review");}
+    let now=crate::media_inventory::load(project,revision,c)?;
+    if now.stale||now.snapshot_id!=Some(observation_id){bail!("Media observation changed during batch review");}
+    Ok(reports)
+}
 #[cfg(test)]
 mod tests{
     use super::*;
