@@ -107,6 +107,10 @@ fn unified_library_rows(library:&disc_archive::media_api::LibraryDiscovery,group
     }
     rows
 }
+fn local_service_profile_library(create:bool)->anyhow::Result<PathBuf>{
+    let base=std::env::var_os("LOCALAPPDATA").ok_or_else(||anyhow::anyhow!("LOCALAPPDATA is unavailable; use portable service profile import/export"))?;
+    disc_archive::media::service_profile_library(&PathBuf::from(base),create)
+}
 fn editable_field(ui:&mut egui::Ui,value:&mut String,hint:&str){
     let response=ui.add(egui::TextEdit::singleline(value).hint_text(hint));
     response.context_menu(|ui|{
@@ -2079,11 +2083,22 @@ impl Studio{
         ui.group(|ui|{
             use disc_archive::media::{Service,ConnectionSettings,Mapping};
             ui.label("1. Service setup (normally once per connection). API keys remain in Windows Credential Manager; requests never modify the service.");
-            if ui.add_enabled(self.worker.is_none(),egui::Button::new("Load reusable service profile")).clicked(){
-                if let Some(path)=rfd::FileDialog::new().add_filter("Service profile",&["json"]).pick_file(){
-                    self.spawn_named(ui.ctx(),"Loading reusable service profile",move||Ok(Work::ServiceProfile(disc_archive::media::ServiceProfile::load(&path)?.connection()?)));
+            ui.horizontal_wrapped(|ui|{
+                if ui.add_enabled(self.worker.is_none(),egui::Button::new("Open service profile library")).clicked(){
+                    match local_service_profile_library(false){
+                        Ok(dir)=>{if let Some(path)=rfd::FileDialog::new().set_directory(dir).add_filter("Service profile",&["json"]).pick_file(){
+                            self.spawn_named(ui.ctx(),"Loading reusable service profile",move||Ok(Work::ServiceProfile(disc_archive::media::ServiceProfile::load(&path)?.connection()?)));
+                        }},
+                        Err(e)=>{self.status=format!("Service profile library unavailable: {e}. Save a profile to the library first, or import a portable profile.");self.status_error=true;}
+                    }
                 }
-            }
+                if ui.add_enabled(self.worker.is_none(),egui::Button::new("Import portable service profile")).clicked(){
+                    if let Some(path)=rfd::FileDialog::new().add_filter("Service profile",&["json"]).pick_file(){
+                        self.spawn_named(ui.ctx(),"Loading reusable service profile",move||Ok(Work::ServiceProfile(disc_archive::media::ServiceProfile::load(&path)?.connection()?)));
+                    }
+                }
+            });
+            ui.weak("The per-user service profile library is shared across projects. Import only fills a draft; project selection and HTTP trust remain separate.");
             let mut retry=self.media_retry_seconds.unwrap_or(30);
             if ui.horizontal(|ui|{
                 ui.label("Network root retry budget (seconds)");
@@ -2266,12 +2281,23 @@ impl Studio{
                 let existing=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(&settings.instance)).cloned();
                 let same_endpoint=existing.as_ref().is_some_and(|c|c.instance==settings.instance&&c.service==settings.service&&c.base_url==settings.base_url);
                 let same_connection=same_endpoint&&existing.as_ref().is_some_and(|c|c.mappings==settings.mappings);
-                if ui.add_enabled(same_connection&&self.worker.is_none(),egui::Button::new("Save reusable service profile")).clicked(){
-                    if let Some(path)=rfd::FileDialog::new().set_file_name("media-service.json").add_filter("Service profile",&["json"]).save_file(){
-                        let profile=disc_archive::media::ServiceProfile::from_connection(settings);
-                        self.spawn_named(ui.ctx(),"Saving reusable service profile",move||{profile.save_new(&path)?;Ok(Work::Exported("Service profile saved (no credentials, scope or HTTP authorization)".into()))});
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(same_connection&&self.worker.is_none(),egui::Button::new("Save to service profile library")).clicked(){
+                        match local_service_profile_library(true){
+                            Ok(dir)=>{if let Some(path)=rfd::FileDialog::new().set_directory(dir).set_file_name(format!("{}-{}.json",settings.instance,settings.service.label())).add_filter("Service profile",&["json"]).save_file(){
+                                let profile=disc_archive::media::ServiceProfile::from_connection(settings);
+                                self.spawn_named(ui.ctx(),"Saving reusable service profile",move||{profile.save_new(&path)?;Ok(Work::Exported("Service profile saved (no credentials, scope or HTTP authorization)".into()))});
+                            }},
+                            Err(e)=>{self.status=format!("Service profile library unavailable: {e}");self.status_error=true;}
+                        }
                     }
-                }
+                    if ui.add_enabled(same_connection&&self.worker.is_none(),egui::Button::new("Export portable service profile")).clicked(){
+                        if let Some(path)=rfd::FileDialog::new().set_file_name("media-service.json").add_filter("Service profile",&["json"]).save_file(){
+                            let profile=disc_archive::media::ServiceProfile::from_connection(settings);
+                            self.spawn_named(ui.ctx(),"Saving reusable service profile",move||{profile.save_new(&path)?;Ok(Work::Exported("Service profile saved (no credentials, scope or HTTP authorization)".into()))});
+                        }
+                    }
+                });
                 if ui.button("Save connection settings").clicked(){
                     let mut connection=settings.clone();
                     connection.scope=if same_endpoint{existing.as_ref().unwrap().scope.clone()}else{disc_archive::media::Scope::All};

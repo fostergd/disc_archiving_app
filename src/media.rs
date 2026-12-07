@@ -31,6 +31,33 @@ pub fn validate_http_trust(rows:&[HttpTrust],connections:&[ConnectionSettings])-
     }
     Ok(())
 }
+/// A per-user profile library. Do not create directories on project open;
+/// callers opt in to the library explicitly. Reject redirected/non-directory
+/// components rather than traversing them for profile writes.
+pub fn service_profile_library(base:&Path,create:bool)->Result<PathBuf>{
+    if !base.is_absolute(){bail!("Local application data directory must be absolute");}
+    let meta=std::fs::symlink_metadata(base)?;
+    if redirected(&meta)||!meta.is_dir(){bail!("Local application data directory is not a regular directory");}
+    let mut path=base.to_path_buf();
+    for name in ["DiscArchiveStudio","ServiceProfiles"]{
+        path.push(name);
+        match std::fs::symlink_metadata(&path){
+            Ok(meta) if meta.is_dir()&&!redirected(&meta)=>{},
+            Ok(_)=>bail!("Service profile library is not a regular directory"),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound&&create=>{
+                match std::fs::create_dir(&path){
+                    Ok(())=>{},
+                    Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+                    Err(e)=>return Err(e.into()),
+                }
+                let meta=std::fs::symlink_metadata(&path)?;
+                if redirected(&meta)||!meta.is_dir(){bail!("Service profile library is not a regular directory");}
+            },
+            Err(e)=>return Err(e.into()),
+        }
+    }
+    Ok(path)
+}
 /// Reusable service configuration, independent of project selection and trust.
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,8 +82,10 @@ impl ServiceProfile{
         use std::io::Write;
         self.connection()?;
         let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let bytes=serde_json::to_vec_pretty(self)?;
+        if bytes.len()>1024*1024{bail!("Service profile exceeds size limit");}
         let mut temp=tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(&serde_json::to_vec_pretty(self)?)?;temp.as_file().sync_all()?;
+        temp.write_all(&bytes)?;temp.as_file().sync_all()?;
         temp.persist_noclobber(path).map_err(|e|e.error)?;Ok(())
     }
 }
@@ -299,4 +328,25 @@ fn relative_media_depths_match_component_scope(){
     assert_eq!(relative_media_depths("/tv/Show",["/tv/show/a","/tv/Show/a"]).unwrap(),vec![None,Some(1)]);
     assert_eq!(relative_media_depths("//SERVER/share",["//server/SHARE/a","//server/share2/a"]).unwrap(),vec![Some(1),None]);
     assert!(relative_media_depths("relative",["/tv"]).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn per_user_service_profile_library_is_explicit_and_non_overwriting(){
+    let t=tempfile::tempdir().unwrap();
+    assert!(service_profile_library(t.path(),false).is_err());
+    assert!(!t.path().join("DiscArchiveStudio").exists());
+    let dir=service_profile_library(t.path(),true).unwrap();
+    assert_eq!(dir,t.path().join("DiscArchiveStudio").join("ServiceProfiles"));
+    assert_eq!(service_profile_library(t.path(),false).unwrap(),dir);
+    let c=ConnectionSettings{instance:"test".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![],scope:Scope::Selected{roots:vec![],parent_ids:vec![7]}};
+    let profile=ServiceProfile::from_connection(&c);let path=dir.join("test-Sonarr.json");
+    profile.save_new(&path).unwrap();
+    assert_eq!(ServiceProfile::load(&path).unwrap().connection().unwrap().scope,Scope::All);
+    let before=std::fs::read(&path).unwrap();
+    assert!(profile.save_new(&path).is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
+    let blocked=tempfile::tempdir().unwrap();std::fs::write(blocked.path().join("DiscArchiveStudio"),b"existing").unwrap();
+    assert!(service_profile_library(blocked.path(),true).is_err());
+    assert_eq!(std::fs::read(blocked.path().join("DiscArchiveStudio")).unwrap(),b"existing");
+    assert!(service_profile_library(Path::new("relative"),true).is_err());
 }
