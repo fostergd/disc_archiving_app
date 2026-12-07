@@ -135,6 +135,26 @@ fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->Result<(Option<PathBuf>,Fi
 /// The retry budget bounds sleeps and new attempts; native filesystem calls
 /// can themselves block beyond it. No detached filesystem workers are created.
 #[cfg(windows)]
+fn network_root(path:&Path)->bool{
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component,Prefix};
+    #[link(name="kernel32")]
+    extern "system"{fn GetDriveTypeW(root:*const u16)->u32;}
+    match path.components().next(){
+        Some(Component::Prefix(p))=>match p.kind(){
+            Prefix::UNC(..)|Prefix::VerbatimUNC(..)=>true,
+            Prefix::Disk(letter)|Prefix::VerbatimDisk(letter)=>{
+                let root=PathBuf::from(format!("{}:\\",letter as char));
+                let wide:Vec<u16>=root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                // DRIVE_REMOTE or DRIVE_NO_ROOT_DIR: a disconnected drive can report the latter.
+                matches!(unsafe{GetDriveTypeW(wide.as_ptr())},1|4)
+            },
+            _=>false
+        },
+        _=>false
+    }
+}
+#[cfg(windows)]
 fn preflight_root(path:&Path,seconds:u16)->Result<()>{
     let deadline=std::time::Instant::now()+std::time::Duration::from_secs(seconds.into());
     loop{
@@ -157,9 +177,16 @@ pub fn inventory(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Review>
     inventory_with_retry(c,t,30)
 }
 pub(crate) fn inventory_with_retry(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:u16)->Result<Review>{
+    enumerate_files(c,t,retry_seconds,true)
+}
+/// API-only browse. No mapped storage access, observation writes or archive evidence.
+pub fn browse_files(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Vec<String>>{
+    Ok(enumerate_files(c,t,0,false)?.files.into_iter().map(|f|f.remote_path).collect())
+}
+fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:u16,check_storage:bool)->Result<Review>{
     if retry_seconds>120{bail!("Network retry budget must be 0 to 120 seconds");}
     let version=detect(c,t)?;
-    let selected_roots=match &c.scope{Scope::All=>&[][..],Scope::Selected{roots,..}|Scope::Paths{roots,..}=>roots.as_slice()};
+    let selected_roots=match &c.scope{Scope::All=>&[][..],Scope::Selected{roots,..}|Scope::Paths{roots,..}|Scope::PathRules{roots,..}=>roots.as_slice()};
     if !selected_roots.is_empty(){
         let advertised=roots(t)?;
         for root in selected_roots{
@@ -170,7 +197,7 @@ pub(crate) fn inventory_with_retry(c:&ConnectionSettings,t:&mut impl GetTranspor
     let parents=parents.as_array().context("Expected media library array")?;
     if parents.len()>MAX_PARENTS{bail!("Media library exceeds review limit");}
     let mut seen_parents=HashSet::new();let mut selected=vec![];
-    let requested:HashSet<u64>=match &c.scope{Scope::All=>HashSet::new(),Scope::Selected{parent_ids,..}|Scope::Paths{parent_ids,..}=>parent_ids.iter().copied().collect()};
+    let requested:HashSet<u64>=match &c.scope{Scope::All=>HashSet::new(),Scope::Selected{parent_ids,..}|Scope::Paths{parent_ids,..}|Scope::PathRules{parent_ids,..}=>parent_ids.iter().copied().collect()};
     for p in parents{progress::checkpoint()?;
         let id=positive(p,"id")?;
         if !seen_parents.insert(id){bail!("Duplicate media library ID");}
@@ -189,7 +216,7 @@ pub(crate) fn inventory_with_retry(c:&ConnectionSettings,t:&mut impl GetTranspor
     #[cfg(windows)] let mut checked_roots=HashSet::new();
     let mut seen_files=HashSet::new();let mut files=vec![];let mut fetched_rows=0usize;let total=selected.len() as u64;
     for (index,(id,p)) in selected.into_iter().enumerate(){progress::checkpoint()?;
-        progress::report("Reviewing selected media libraries (count = libraries)",index as u64,Some(total),progress::Unit::Files);
+        progress::report(if check_storage{"Reviewing selected media libraries (count = libraries)"}else{"Browsing media file paths (count = libraries)"},index as u64,Some(total),progress::Unit::Files);
         let rows=get_json(t,Request::Files(id))?;
         let rows=rows.as_array().context("Expected media file array")?;
         if rows.len()>MAX_FILES-fetched_rows{bail!("Media file inventory exceeds review limit");}fetched_rows+=rows.len();
@@ -208,18 +235,18 @@ pub(crate) fn inventory_with_retry(c:&ConnectionSettings,t:&mut impl GetTranspor
             if !c.allows_parent_file(id,&path)?{bail!("Media file outside selected scope; retain previous observation");}
             if !c.allows_file(id,&path)?{continue;}
             #[cfg(windows)]
-            if let Ok(local)=c.map_path_validated(&path){
+            if check_storage {if let Ok(local)=c.map_path_validated(&path){
                 if let Some(mapping)=c.mappings.iter().filter(|m|local.starts_with(&m.local_root)).max_by_key(|m|m.local_root.components().count()){
-                    if matches!(mapping.local_root.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::UNC(..)|std::path::Prefix::VerbatimUNC(..)))&&checked_roots.insert(mapping.local_root.clone()){
+                    if network_root(&mapping.local_root)&&checked_roots.insert(mapping.local_root.clone()){
                         preflight_root(&mapping.local_root,retry_seconds)?;
                     }
                 }
-            }
-            let (local_path,state,modified)=mapped(c,&path,bytes)?;
+            }}
+            let (local_path,state,modified)=if check_storage{mapped(c,&path,bytes)?}else{(None,FileState::Unmapped,None)};
             files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:id,file_id,remote_path:path,bytes,local_path,state,modified});
         }
     }
-    progress::report("Reviewing selected media libraries (count = libraries)",total,Some(total),progress::Unit::Files);
+    progress::report(if check_storage{"Reviewing selected media libraries (count = libraries)"}else{"Browsing media file paths (count = libraries)"},total,Some(total),progress::Unit::Files);
     Ok(Review{version,files})
 }
 
@@ -257,6 +284,22 @@ mod tests{
         ].into()};
         let view=inventory(&c,&mut mock).unwrap();
         assert_eq!(view.files.len(),1);assert_eq!(view.files[0].file_id,1);assert!(mock.items.is_empty());
+    }
+    #[test]fn browse_does_not_touch_storage_and_rules_filter_only_review(){
+        let t=tempfile::tempdir().unwrap();
+        let mut c=config(Service::Sonarr,&t.path().join("not-present"));
+        c.scope=Scope::PathRules{roots:vec!["/library".into()],parent_ids:vec![7],paths:vec!["/library/show".into(),"/library/show/season1/special.bin".into()],excluded:vec!["/library/show/season1".into()]};
+        let fixture=||Mock{items:vec![
+            (Request::Status,json!({"appName":"Sonarr","version":"4.0.0"})),
+            (Request::Roots,json!([{"path":"/library"}])),
+            (Request::Parents,json!([{"id":7,"path":"/library/show"}])),
+            (Request::Files(7),json!([{"id":1,"path":"/library/show/season1/no.bin","size":3},{"id":2,"path":"/library/show/season1/special.bin","size":3},{"id":3,"path":"/library/show/season10/yes.bin","size":3}]))
+        ].into()};
+        let mut mock=fixture();
+        assert_eq!(browse_files(&c,&mut mock).unwrap(),vec!["/library/show/season1/special.bin","/library/show/season10/yes.bin"]);
+        assert!(mock.items.is_empty());
+        c.scope=Scope::Selected{roots:vec!["/library".into()],parent_ids:vec![7]};
+        assert_eq!(browse_files(&c,&mut fixture()).unwrap().len(),3);
     }
     #[test]fn maximum_scope_membership_has_bounded_lookup_work(){
         let t=tempfile::tempdir().unwrap();let mut c=config(Service::Sonarr,t.path());
