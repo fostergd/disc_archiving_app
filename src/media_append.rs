@@ -24,11 +24,27 @@ pub struct Proposal{
 fn planning_base(p:&crate::project::Project,history:&crate::jobs::Snapshot)->Result<crate::project::Project>{
     let mut base=p.clone();
     if base.plan.is_none(){
-        if !base.sources.is_empty()||base.inventory.as_ref().is_some_and(|i|!i.files.is_empty()||!i.errors.is_empty())||
-            !base.media_appended.is_empty()||!base.manual_archive.is_empty()||!base.prepared_images.is_empty()||!history.records.is_empty(){
-            bail!("Initial media-only planning requires an empty managed project with no existing archive evidence");
+        if !base.media_appended.is_empty()||!base.media_provenance.is_empty()||!base.media_relocations.is_empty()||!base.manual_archive.is_empty()||!base.prepared_images.is_empty()||!history.records.is_empty(){
+            bail!("Initial mixed planning requires a managed project with no existing archive evidence");
         }
-        base.inventory=Some(Inventory::default());
+        if base.sources.is_empty(){
+            if base.inventory.as_ref().is_some_and(|i|!i.files.is_empty()||!i.errors.is_empty()){bail!("Imported inventory requires an existing plan before media additions");}
+            base.inventory=Some(Inventory::default());
+        }else{
+            // Match the explicitly saved folder inventory; do not silently
+            // include newly discovered files. Hash all local files so the
+            // proposed mixed plan and apply recheck are content-bound.
+            let saved=base.inventory.as_ref().context("Scan and save selected local sources before mixed planning")?;
+            if !saved.errors.is_empty(){bail!("Resolve local scan errors before mixed planning");}
+            let fresh=scan(&base.sources,&ScanOptions{extensions:base.extensions.clone(),exclude:base.exclusions.clone(),hash:true})?;
+            if !fresh.errors.is_empty()||fresh.files.len()!=saved.files.len()||fresh.excluded!=saved.excluded{bail!("Local inventory changed; rescan and save before reviewing mixed plan");}
+            let mut old=saved.files.clone();let mut now=fresh.files.clone();sort_entries(&mut old);sort_entries(&mut now);
+            for (expected,actual) in old.iter().zip(&mut now){
+                if expected.sha256.is_none(){actual.sha256=None;}
+                if expected!=actual{bail!("Local inventory changed; rescan and save before reviewing mixed plan");}
+            }
+            base.inventory=Some(fresh);
+        }
         base.plan=Some(Plan{strategy:p.strategy,reserve:p.reserve,discs:vec![],oversized:vec![]});
     }
     Ok(base)
@@ -87,6 +103,16 @@ fn candidate(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64,p:&
         remote_path:file.remote_path.clone(),modified,reviewed_utc_ms:evidence.reviewed_utc_ms,recovered:false,supersedes:None};
     Ok((evidence,refresh::Addition{entry,modified},provenance))
 }
+fn planned_additions(p:&crate::project::Project,initial:bool,media:&[refresh::Addition])->Result<Vec<refresh::Addition>>{
+    let mut all=Vec::new();
+    if initial{
+        for entry in &p.inventory.as_ref().context("Missing initial inventory")?.files{
+            progress::checkpoint()?;
+            all.push(refresh::Addition{entry:entry.clone(),modified:refresh::file_stamp(entry)?});
+        }
+    }
+    all.extend_from_slice(media);Ok(all)
+}
 pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)->Result<Proposal>{
     propose_batch(project,rev,c,id,&[file_id])
 }
@@ -119,7 +145,7 @@ pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Resul
         evidence.push(e);additions.push(a);provenance.push(pr);
     }
     progress::checkpoint()?;
-    let (new_discs,unassigned)=refresh::append_plan(project,&p,&history,&additions)?;
+    let (new_discs,unassigned)=refresh::append_plan(project,&p,&history,&planned_additions(&p,initial,&additions)?)?;
     if crate::project::load_revision(project)?.1!=rev{bail!("Project changed during proposal");}
     check_selections(project,rev,&ordered)?;
     let first=&ordered[0];
@@ -143,7 +169,7 @@ pub fn apply(project:&Path,proposal:&Proposal)->Result<String>{
     if rev!=proposal.revision{bail!("Project changed");}
     let history=refresh::bound_history(&saved)?;
     let mut p=planning_base(&saved,&history)?;
-    let (discs,unassigned)=refresh::append_plan(project,&p,&history,&current.additions)?;
+    let (discs,unassigned)=refresh::append_plan(project,&p,&history,&planned_additions(&p,current.initial,&current.additions)?)?;
     if serde_json::to_value((&discs,&unassigned))?!=serde_json::to_value((&proposal.new_discs,&proposal.unassigned))?{bail!("Plan delta changed");}
     let known=refresh::known_hashes(&p,&history);
     for a in &current.additions{
@@ -526,6 +552,32 @@ mod tests{
         assert_eq!(review_version(&project,&rev,&third,None).unwrap().state,VersionState::ExactContent);
         let cancelled=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         assert!(progress::cancellable(cancelled,||propose_selections(&project,&rev,&[third])).is_err());
+    }
+    #[test]fn initial_mixed_plan_includes_saved_local_inventory_and_rejects_changes(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        let local=root.join("local");let media=root.join("media");
+        std::fs::create_dir(&local).unwrap();std::fs::create_dir(&media).unwrap();
+        std::fs::write(local.join("local.bin"),b"local").unwrap();
+        let path=media.join("media.bin");std::fs::write(&path,b"media").unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
+        let project=root.join("mixed.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
+        p.sources=vec![local.clone()];p.inventory=Some(scan(&p.sources,&ScanOptions::default()).unwrap());
+        crate::project::create_managed(&project,&p).unwrap();
+        let (_,rev)=crate::project::load_revision(&project).unwrap();
+        let file=MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:1,remote_path:"/tv/media.bin".into(),bytes:5,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(&path).unwrap().modified().unwrap())};
+        let attempt=inv::begin(&project,&rev,&c).unwrap();
+        inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files:vec![file]}).unwrap();
+        let id=inv::load(&project,&rev,&c).unwrap().snapshot_id.unwrap();
+        inv::review_and_store(&project,&rev,&c,id,1,None).unwrap();
+        let proposal=propose_batch(&project,&rev,&c,id,&[1]).unwrap();
+        assert!(proposal.initial);assert_eq!(proposal.additions.len(),1);
+        assert_eq!(proposal.new_discs.iter().map(|d|d.files.len()).sum::<usize>(),2);
+        let before=std::fs::read(&project).unwrap();
+        std::fs::write(local.join("local.bin"),b"other").unwrap();
+        assert!(apply(&project,&proposal).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
+        std::fs::write(local.join("local.bin"),b"local").unwrap();
+        apply(&project,&proposal).unwrap();
+        let p=crate::project::load(&project).unwrap();assert_eq!(p.inventory.unwrap().files.len(),2);assert_eq!(p.media_appended.len(),1);assert_eq!(p.media_provenance.len(),1);
     }
     #[test]fn initial_media_batch_and_duplicate_hold_are_atomic(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
