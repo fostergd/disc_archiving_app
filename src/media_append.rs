@@ -36,7 +36,7 @@ fn planning_base(p:&crate::project::Project,history:&crate::jobs::Snapshot)->Res
             // proposed mixed plan and apply recheck are content-bound.
             let saved=base.inventory.as_ref().context("Scan and save selected local sources before mixed planning")?;
             if !saved.errors.is_empty(){bail!("Resolve local scan errors before mixed planning");}
-            let fresh=scan(&base.sources,&ScanOptions{extensions:base.extensions.clone(),exclude:base.exclusions.clone(),hash:true})?;
+            let fresh=refresh::scan_selected(&base.sources,&ScanOptions{extensions:base.extensions.clone(),exclude:base.exclusions.clone(),hash:true},&base.source_selection)?;
             if !fresh.errors.is_empty()||fresh.files.len()!=saved.files.len()||fresh.excluded!=saved.excluded{bail!("Local inventory changed; rescan and save before reviewing mixed plan");}
             let mut old=saved.files.clone();let mut now=fresh.files.clone();sort_entries(&mut old);sort_entries(&mut now);
             for (expected,actual) in old.iter().zip(&mut now){
@@ -112,6 +112,37 @@ fn planned_additions(p:&crate::project::Project,initial:bool,media:&[refresh::Ad
         }
     }
     all.extend_from_slice(media);Ok(all)
+}
+/// Prepare an initial mixed proposal from every file in the explicitly
+/// selected, saved provider scopes. Never refresh a service implicitly or
+/// silently skip unavailable, duplicate, or over-limit candidates.
+pub fn propose_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Result<Proposal>{
+    let (p,actual)=crate::project::load_revision(project)?;
+    if actual!=rev||p.plan.is_some(){bail!("Open a saved project without a plan before reviewing initial sources");}
+    let history=refresh::bound_history(&p)?;
+    // Validate the local inventory before storing any checksum review.
+    planning_base(&p,&history)?;
+    let mut selections=Vec::new();
+    for c in &p.media_connections{
+        progress::checkpoint()?;
+        let view=inv::load(project,rev,c)?;
+        if view.stale||view.identity_changed{bail!("Saved media observation is stale; explicitly check media changes first");}
+        let id=view.snapshot_id.context("No saved observation for a selected service; explicitly check media changes first")?;
+        let snapshot=view.snapshot.context("No complete saved media observation")?;
+        for file in &snapshot.review.files{
+            progress::checkpoint()?;
+            if file.state!=crate::media_api::FileState::Ready||file.modified.is_none(){bail!("Selected media contains unavailable or unsafe files; resolve inventory issues first");}
+            if selections.len()>=256{bail!("Initial mixed review exceeds 256 media candidates; narrow the source selection. No candidates were silently omitted");}
+            selections.push(Selection{settings:c.clone(),observation_id:id,file_id:file.file_id});
+        }
+    }
+    if selections.is_empty(){bail!("No selected media files in saved observations");}
+    for (i,s) in selections.iter().enumerate(){
+        progress::checkpoint()?;
+        progress::report("Reviewing selected media evidence",i as u64,Some(selections.len() as u64),progress::Unit::Files);
+        inv::review_and_store(project,rev,&s.settings,s.observation_id,s.file_id,shared)?;
+    }
+    propose_selections(project,rev,&selections)
 }
 pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)->Result<Proposal>{
     propose_batch(project,rev,c,id,&[file_id])
@@ -561,15 +592,16 @@ mod tests{
         let path=media.join("media.bin");std::fs::write(&path,b"media").unwrap();
         let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
         let project=root.join("mixed.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
-        p.sources=vec![local.clone()];p.inventory=Some(scan(&p.sources,&ScanOptions::default()).unwrap());
         crate::project::create_managed(&project,&p).unwrap();
-        let (_,rev)=crate::project::load_revision(&project).unwrap();
+        let (mut p,rev)=crate::project::load_revision(&project).unwrap();
+        p.sources=vec![local.clone()];p.hash=true;p.inventory=Some(scan(&p.sources,&ScanOptions{hash:true,..Default::default()}).unwrap());
+        let rev=crate::project::save_revision(&project,&rev,&p).unwrap();
         let file=MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:1,remote_path:"/tv/media.bin".into(),bytes:5,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(&path).unwrap().modified().unwrap())};
         let attempt=inv::begin(&project,&rev,&c).unwrap();
         inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files:vec![file]}).unwrap();
         let id=inv::load(&project,&rev,&c).unwrap().snapshot_id.unwrap();
-        inv::review_and_store(&project,&rev,&c,id,1,None).unwrap();
-        let proposal=propose_batch(&project,&rev,&c,id,&[1]).unwrap();
+        let proposal=propose_all_saved_scopes(&project,&rev,None).unwrap();
+        assert_eq!(proposal.observation_id,id);
         assert!(proposal.initial);assert_eq!(proposal.additions.len(),1);
         assert_eq!(proposal.new_discs.iter().map(|d|d.files.len()).sum::<usize>(),2);
         let before=std::fs::read(&project).unwrap();

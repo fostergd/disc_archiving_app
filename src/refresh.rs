@@ -35,6 +35,75 @@ pub fn validate_policies(sources:&[PathBuf],rules:&[SubtreePolicy])->Result<()>{
     }
     Ok(())
 }
+/// Independent archive inclusion rules, relative to selected source roots.
+/// A selected root includes unseen descendants; the nearest rule wins.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct SourceSelectionRule{pub source:PathBuf,pub relative:PathBuf,pub include:bool}
+pub fn validate_selection(sources:&[PathBuf],rules:&[SourceSelectionRule])->Result<()>{
+    if rules.len()>20_000{bail!("Too many source selection rules");}
+    let mut seen=HashSet::new();
+    for rule in rules{
+        if !sources.contains(&rule.source)||rule.relative.as_os_str().is_empty()||
+            !rule.relative.components().all(|c|matches!(c,std::path::Component::Normal(_)))||
+            !seen.insert((key(&rule.source),key(&rule.relative))){bail!("Invalid or duplicate source selection rule");}
+    }
+    Ok(())
+}
+pub fn source_selected(source:&Path,relative:&Path,rules:&[SourceSelectionRule])->bool{
+    let relative=PathBuf::from(key(relative));
+    rules.iter().filter(|r|r.source==source&&relative.starts_with(PathBuf::from(key(&r.relative))))
+        .max_by_key(|r|r.relative.components().count()).map(|r|r.include).unwrap_or(true)
+}
+pub fn source_partial(source:&Path,relative:&Path,rules:&[SourceSelectionRule])->bool{
+    let selected=source_selected(source,relative,rules);
+    let rel=PathBuf::from(key(relative));
+    rules.iter().any(|r|r.source==source&&r.include!=selected&&PathBuf::from(key(&r.relative)).starts_with(&rel))
+}
+pub fn set_source_selection(rules:&mut Vec<SourceSelectionRule>,source:&Path,relative:&Path,include:bool){
+    let relative_key=PathBuf::from(key(relative));
+    rules.retain(|r|r.source!=source||!PathBuf::from(key(&r.relative)).starts_with(&relative_key));
+    if !relative.as_os_str().is_empty()&&source_selected(source,relative,rules)!=include{
+        rules.push(SourceSelectionRule{source:source.to_owned(),relative:relative.to_owned(),include});
+    }
+}
+struct SelectionIndex{rules:HashMap<PathBuf,bool>,spines:HashSet<PathBuf>}
+impl SelectionIndex{
+    fn new(source:&Path,rules:&[SourceSelectionRule])->Self{
+        let mut index=Self{rules:HashMap::new(),spines:HashSet::new()};
+        for r in rules.iter().filter(|r|r.source==source){
+            let rel=PathBuf::from(key(&r.relative));
+            if r.include{index.spines.extend(rel.ancestors().map(Path::to_owned));}
+            index.rules.insert(rel,r.include);
+        }
+        index
+    }
+    fn includes(&self,rel:&Path)->bool{
+        PathBuf::from(key(rel)).ancestors().find_map(|p|self.rules.get(p).copied()).unwrap_or(true)
+    }
+    fn visit(&self,rel:&Path,dir:bool)->bool{self.includes(rel)||(dir&&self.spines.contains(&PathBuf::from(key(rel))))}
+}
+/// Retain the original scanner's root naming and glob behavior. When rules
+/// exist, reject ambiguous overlapping canonical roots instead of guessing.
+pub fn scan_selected(sources:&[PathBuf],options:&ScanOptions,rules:&[SourceSelectionRule])->Result<Inventory>{
+    validate_selection(sources,rules)?;
+    if rules.is_empty(){return scan(sources,options);}
+    let mut roots:Vec<(PathBuf,SelectionIndex)>=Vec::new();
+    for source in sources{
+        let meta=std::fs::symlink_metadata(source)?;
+        if redirected(&meta){bail!("Redirected selected source");}
+        let root=source.canonicalize()?;
+        if roots.iter().any(|(other,_)|overlaps(&root,other)){bail!("Overlapping source roots require explicit reconciliation before using subtree selections");}
+        roots.push((root,SelectionIndex::new(source,rules)));
+    }
+    let canonical:Vec<_>=roots.iter().map(|(root,_)|root.clone()).collect();
+    let inventory=scan_filtered(&canonical,options,|path,dir|{
+        roots.iter().any(|(root,index)|path.strip_prefix(root).ok().is_some_and(|rel|index.visit(rel,dir)))
+    })?;
+    for (source,(root,_)) in sources.iter().zip(&roots){
+        if redirected(&std::fs::symlink_metadata(source)?)||source.canonicalize()?!=*root{bail!("Source identity changed during scan");}
+    }
+    Ok(inventory)
+}
 /// Explicit folder-policy discovery only, not a refresh or inventory observation.
 pub fn browse_subfolders(source:&Path)->Result<Vec<PathBuf>>{
     let metadata=std::fs::symlink_metadata(source)?;
@@ -170,6 +239,7 @@ pub fn inspect(p:&Project)->Result<Report>{
     for (i,(source,root)) in roots.iter().enumerate(){
         progress::checkpoint()?;
         let policy=PolicyIndex::new(p,source);
+        let selection=SelectionIndex::new(source,&p.source_selection);
         if !policy.visit(Path::new(""),true){continue;}
         if roots.iter().enumerate().any(|(j,(_,other))|j!=i&&overlaps(root,other)){
             report.warnings.push(format!("Overlapping source skipped: {}",source.display()));continue;
@@ -190,7 +260,7 @@ pub fn inspect(p:&Project)->Result<Report>{
         progress::checkpoint()?;
         if unavailable{report.warnings.push(format!("Selected refresh subtree unavailable: {}",source.display()));continue;}
         let scanned=scan_filtered(std::slice::from_ref(root),&options,|path,directory|{
-            path.strip_prefix(root).ok().is_some_and(|rel|policy.visit(rel,directory))
+            path.strip_prefix(root).ok().is_some_and(|rel|policy.visit(rel,directory)&&selection.visit(rel,directory))
         });
         // A cancelled scan is not an ordinary unavailable-source report.
         progress::checkpoint()?;
@@ -201,7 +271,7 @@ pub fn inspect(p:&Project)->Result<Report>{
                 let same=std::fs::symlink_metadata(source).ok().is_some_and(|m|!redirected(&m))
                     &&source.canonicalize().ok().as_ref()==Some(root);
                 if !same{report.warnings.push(format!("Source changed during refresh: {}",source.display()));continue;}
-                completed.push((root.clone(),policy));candidates.extend(current.files);
+                completed.push((root.clone(),policy,selection));candidates.extend(current.files);
             }
             Ok(current)=>report.warnings.push(format!("Incomplete refresh of {}: {} scan errors; inventory retained",source.display(),current.errors.len())),
             Err(e)=>report.warnings.push(format!("Refresh unavailable for {}: {e:#}",source.display())),
@@ -229,7 +299,7 @@ pub fn inspect(p:&Project)->Result<Report>{
     }
     for f in &inventory.files{
         progress::checkpoint()?;
-        if completed.iter().any(|(r,policy)|PathBuf::from(key(&f.source)).strip_prefix(PathBuf::from(key(r))).ok().is_some_and(|rel|policy.enabled(rel)))&&!seen.contains(&key(&f.source)){
+        if completed.iter().any(|(r,policy,selection)|PathBuf::from(key(&f.source)).strip_prefix(PathBuf::from(key(r))).ok().is_some_and(|rel|policy.enabled(rel)&&selection.includes(rel)))&&!seen.contains(&key(&f.source)){
             report.rows.push(Row{kind:Kind::Missing,entry:f.clone()});
         }
     }
@@ -534,4 +604,35 @@ fn cancelled_folder_refresh_and_proposal_leave_saved_project_unchanged(){
     assert!(result.unwrap_err().to_string().contains("cancelled"));
     assert_eq!(std::fs::read(&path).unwrap(),bytes);
     assert!(propose_saved(&path,&rev,&report).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn archive_selection_inherits_unloaded_children_and_reincludes_nested_files(){
+    let t=tempfile::tempdir().unwrap();
+    let source=t.path().join("Library");
+    std::fs::create_dir_all(source.join("skip/keep")).unwrap();
+    std::fs::write(source.join("base.bin"),b"a").unwrap();
+    std::fs::write(source.join("skip/omit.bin"),b"b").unwrap();
+    std::fs::write(source.join("skip/keep/new.bin"),b"c").unwrap();
+    let mut rules=vec![];
+    set_source_selection(&mut rules,&source,Path::new("skip"),false);
+    set_source_selection(&mut rules,&source,Path::new("skip/keep"),true);
+    assert!(source_partial(&source,Path::new(""),&rules));
+    assert!(!source_selected(&source,Path::new("skip/unloaded.bin"),&rules));
+    assert!(source_selected(&source,Path::new("skip/keep/unloaded.bin"),&rules));
+    let roots=vec![source.clone()];
+    let inv=scan_selected(&roots,&ScanOptions::default(),&rules).unwrap();
+    assert!(inv.errors.is_empty());assert_eq!(inv.files.len(),2);
+    assert!(inv.files.iter().any(|e|e.archive=="Library/skip/keep/new.bin"));
+    assert!(scan_selected(&[source.clone(),source.join("skip")],&ScanOptions::default(),&rules).is_err());
+    let mut p=Project::default();p.sources=roots;p.source_selection=rules.clone();
+    p.refreshable_sources=p.sources.clone();p.inventory=Some(inv);
+    let restored:Project=serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+    assert_eq!(restored.source_selection,rules);
+    std::fs::write(source.join("skip/ignored.bin"),b"d").unwrap();
+    std::fs::write(source.join("skip/keep/added.bin"),b"e").unwrap();
+    let report=inspect(&restored).unwrap();
+    assert!(report.rows.iter().any(|r|r.entry.archive=="Library/skip/keep/added.bin"));
+    assert!(!report.rows.iter().any(|r|r.entry.archive.contains("ignored.bin")||r.entry.archive.contains("omit.bin")));
 }
