@@ -60,7 +60,13 @@ type ParentTrees=std::collections::BTreeMap<u64,Vec<(String,bool)>>;
 enum LibraryTreeRow{Root(usize),Parent(usize),Path{parent:u64,row:usize,depth:usize}}
 fn build_parent_trees(records:Vec<(u64,String)>)->anyhow::Result<ParentTrees>{
     let mut grouped:std::collections::BTreeMap<u64,Vec<String>>=Default::default();
-    for (id,path) in records{grouped.entry(id).or_default().push(path);}
+    let mut seen=std::collections::HashMap::new();
+    for (id,path) in records{
+        let normalized=path.replace('\\',"/");
+        let key=if normalized.starts_with("//")||normalized.as_bytes().get(1)==Some(&b':'){normalized.to_lowercase()}else{normalized};
+        if seen.insert(key,id).is_some_and(|previous|previous!=id){anyhow::bail!("A media file path is shared by multiple library IDs; narrow the browse scope before selecting paths");}
+        grouped.entry(id).or_default().push(path);
+    }
     let mut total=0usize;let mut trees=ParentTrees::new();
     for (id,paths) in grouped{
         disc_archive::progress::checkpoint()?;
@@ -429,12 +435,13 @@ impl Studio{
                 Work::FolderTree(root,rows)=>{if self.sources.contains(&root){
                     self.folder_collapsed.clear();self.folder_visible=(0..rows.len()).collect();self.folder_tree=Some((root,rows));self.status="Folder policy browser loaded; no inventory changed".into();
                 }}
-                Work::ServiceProfile(c)=>{
+                Work::ServiceProfile(mut c)=>{
                     // Import populates a draft only. It never overwrites a project or authorizes HTTP.
+                    if let Some(prior)=self.media_connections.iter().find(|v|v.instance==c.instance&&v.service==c.service&&v.base_url==c.base_url){c.scope=prior.scope.clone();}
                     self.media_service=c.service;self.media_instance=c.instance;self.media_url=c.base_url;self.media_mappings=c.mappings.into_iter().map(|m|(m.remote_root,m.local_root.display().to_string())).collect();
-                    self.media_scope_all=true;self.media_scope_roots.clear();self.media_scope_ids.clear();self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;
+                    self.load_scope_draft(&c.scope);
                     self.media_scope_open=false;self.media_library=None;self.media_tree_rows.clear();self.media_tree_visible.clear();self.media_tree_collapsed.clear();self.media_parent_trees.clear();self.media_parent_collapsed.clear();self.rebuild_media_tree();self.media_result=None;self.media_result_stale=true;self.media_observation_id=None;self.media_selected.clear();self.media_proposal=None;self.media_match=None;self.media_version_review=None;self.media_version_proposal=None;self.media_apply_confirm=false;self.media_version_confirm=false;self.media_http=false;self.media_delete=false;self.media_result_status.clear();
-                    self.status="Service profile loaded as draft; save connection explicitly, then edit saved service to restore any existing selection".into();
+                    self.status="Service profile loaded as draft; existing matching project selection retained. Save connection explicitly.".into();
                 }
                 Work::SourceRefresh(report)=>{self.status=format!("Source refresh review: {} candidate additions; plan unchanged",report.count(disc_archive::refresh::Kind::New));self.refresh_report=Some(report);},
                 Work::ReadyDiscs(result)=>{self.readiness=Some(result);self.status="Saved disc readiness refreshed; live checks still required".into();},
@@ -2053,6 +2060,15 @@ impl Studio{
             Ok(Work::MediaResult(s.settings,result))
         });
     }
+    fn load_scope_draft(&mut self,scope:&disc_archive::media::Scope){
+        use disc_archive::media::Scope;
+        self.media_scope_all=scope.is_all();self.media_scope_roots.clear();self.media_scope_ids.clear();self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;
+        if let Scope::Selected{roots,parent_ids}|Scope::Paths{roots,parent_ids,..}|Scope::PathRules{roots,parent_ids,..}=scope{
+            self.media_scope_roots=roots.join("\n");self.media_scope_ids=parent_ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        }
+        if let Scope::Paths{paths,..}|Scope::PathRules{paths,..}=scope{self.media_scope_paths=paths.iter().cloned().collect();}
+        if let Scope::PathRules{excluded,..}=scope{self.media_scope_excluded=excluded.iter().cloned().collect();}
+    }
     fn rebuild_media_tree(&mut self){
         self.media_unified_rows=self.media_library.as_ref().map(|library|unified_library_rows(library,&self.media_library_groups,&self.media_parent_trees,&self.media_library_collapsed,&self.media_parent_collapsed,&self.media_tree_collapsed)).unwrap_or_default();
     }
@@ -2109,7 +2125,7 @@ impl Studio{
             editable_field(ui,&mut self.media_url,"Server URL (http/https, no credentials)");
             if before.0!=self.media_service||before.1!=self.media_instance||before.2!=self.media_url{
                 self.media_result=None;self.media_observation_id=None;self.media_result_stale=true;
-                self.media_scope_all=true;self.media_scope_roots.clear();self.media_scope_ids.clear();self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;self.media_tree_rows.clear();self.media_tree_visible.clear();self.media_tree_collapsed.clear();self.media_parent_trees.clear();self.media_parent_collapsed.clear();self.rebuild_media_tree();self.media_scope_open=false;self.media_library=None;
+                self.media_scope_all=true;self.media_scope_roots.clear();self.media_scope_ids.clear();self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;self.media_library=None;self.media_tree_rows.clear();self.media_tree_visible.clear();self.media_tree_collapsed.clear();self.media_parent_trees.clear();self.media_parent_collapsed.clear();self.rebuild_media_tree();self.media_scope_open=false;
             }
             ui.label("Remote media root / local drive or network path");
             let mut remove_mapping=None;
@@ -3233,6 +3249,7 @@ fn unified_tree_preserves_parent_ownership_and_expansion(){
     let groups=vec![vec![0,1],vec![]];
     let rows=unified_library_rows(&library,&groups,&trees,&Default::default(),&Default::default(),&Default::default());
     assert_eq!(rows.len(),7);
+    assert!(build_parent_trees(vec![(1,"Z:/tv/Show/one.mkv".into()),(2,"z:/TV/show/one.mkv".into())]).is_err());
     assert!(matches!(rows[0],LibraryTreeRow::Root(0)));
     assert!(matches!(rows[1],LibraryTreeRow::Parent(0)));
     assert!(matches!(rows[2],LibraryTreeRow::Path{parent:1,depth:0,..}));

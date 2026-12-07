@@ -271,6 +271,20 @@ mod tests{
         p.plan=Some(plan_mixed(&files,&p.capacities,p.reserve,p.strategy).unwrap());
         editing::set_lock(p.plan.as_mut().unwrap(),1,true).unwrap();p
     }
+    #[test]fn service_and_refresh_configuration_preserve_existing_locked_plan(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("archive.json.das");
+        let mut p=sample();let source=dir.path().join("source");std::fs::create_dir_all(&source).unwrap();
+        p.sources.push(source.clone());
+        save(&path,&p).unwrap();let (mut next,revision)=load_revision(&path).unwrap();
+        let before=serde_json::to_vec(&next.plan).unwrap();
+        let c=crate::media::ConnectionSettings{instance:"fixture".into(),service:crate::media::Service::Sonarr,base_url:"http://example.invalid".into(),scope:crate::media::Scope::Selected{roots:vec![],parent_ids:vec![1]},mappings:vec![]};
+        next.media_http_trust.push(crate::media::HttpTrust::for_connection(&c));next.media_connections.push(c);
+        next.subtree_refresh.push(crate::refresh::SubtreePolicy{source,relative:"show/season".into(),refresh:true});
+        save_revision(&path,&revision,&next).unwrap();
+        let restored=load(&path).unwrap();assert_eq!(serde_json::to_vec(&restored.plan).unwrap(),before);
+        assert_eq!(restored.media_connections,next.media_connections);assert_eq!(restored.media_http_trust,next.media_http_trust);
+        assert_eq!(restored.subtree_refresh,next.subtree_refresh);
+    }
     #[test]fn roundtrip_and_no_clobber(){
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("archive.json.das");
         let p=sample();save(&path,&p).unwrap();let before=std::fs::read(&path).unwrap();

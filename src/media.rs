@@ -198,7 +198,8 @@ impl ConnectionSettings{
         self.map_path_validated(path)
     }
     // Only called after full settings validation at an inventory boundary.
-    pub(crate) fn map_path_validated(&self,path:&str)->Result<PathBuf>{
+    pub(crate) fn map_path_validated(&self,path:&str)->Result<PathBuf>{Ok(self.map_path_and_root_validated(path)?.0)}
+    pub(crate) fn map_path_and_root_validated(&self,path:&str)->Result<(PathBuf,&Path)>{
         let (prefix,parts,fold)=remote(path)?;
         let mut best=None;
         for m in &self.mappings{
@@ -211,7 +212,7 @@ impl ConnectionSettings{
         let (n,local)=best.context("No path mapping matches media file")?;
         if n==parts.len(){bail!("Mapped path is a root, not a file");}
         let mut result=local.clone();for c in &parts[n..]{result.push(c);}
-        Ok(result)
+        Ok((result,local.as_path()))
     }
 }
 pub fn validate_connections(c:&[ConnectionSettings])->Result<()>{
@@ -265,4 +266,14 @@ fn discovery_root_grouping_is_component_aware(){
     let roots=vec!["Z:/tv".into(),"Z:/tv/special".into(),"/music".into()];
     let paths=vec![Some("z:/TV/show".into()),Some("Z:/tv/special/show".into()),Some("Z:/tv2/show".into()),Some("/Music/artist".into()),None];
     assert_eq!(library_root_indices(&roots,&paths).unwrap(),vec![Some(0),Some(1),None,None,None]);
+}
+
+#[cfg(test)]
+#[test]
+fn mapping_recovery_uses_actual_remote_prefix_not_local_overlap(){
+    let t=tempfile::tempdir().unwrap();let root=t.path();
+    let c=ConnectionSettings{instance:"test".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:root.into()},Mapping{remote_root:"/other".into(),local_root:root.join("show")}]};
+    c.validate().unwrap();
+    let (file,selected_root)=c.map_path_and_root_validated("/tv/show/episode.mkv").unwrap();
+    assert_eq!(file,root.join("show/episode.mkv"));assert_eq!(selected_root,root);
 }

@@ -254,7 +254,7 @@ fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:
             let (local_path,state,modified)=if check_storage{
                 #[cfg(windows)]
                 {
-                    let root=c.map_path_validated(&path).ok().and_then(|local|c.mappings.iter().filter(|m|local.starts_with(&m.local_root)).max_by_key(|m|m.local_root.components().count()).map(|m|m.local_root.clone()));
+                    let root=c.map_path_and_root_validated(&path).ok().map(|(_,root)|root.to_owned());
                     if let Some(root)=root{
                         if !checked_roots.contains_key(&root){
                             let budget=if network_root(&root){let mut budget=std::time::Duration::from_secs(retry_seconds.into());retry_transient(&mut budget,||root_metadata(&root))?;Some(budget)}else{None};
