@@ -93,6 +93,11 @@ fn open(project:&Path,write:bool)->Result<Option<Connection>>{
     if write{db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS owner_reviews(kind TEXT NOT NULL, identity TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(kind,identity));")?;}
     Ok(Some(db))
 }
+/// A read-only check for any historical attempt, including incomplete ones.
+pub fn has_instance_history(project:&Path,id:&str)->Result<bool>{
+    let Some(db)=open(project,false)? else{return Ok(false);};
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE instance=?1)",params![id.to_ascii_lowercase()],|r|r.get::<_,bool>(0))?)
+}
 pub fn begin(project:&Path,revision:&str,c:&ConnectionSettings)->Result<Attempt>{
     check_project(project,revision,c)?;
     let mut db=open(project,true)?.context("Media inventory database missing")?;

@@ -7,7 +7,76 @@ impl Service{pub fn label(self)->&'static str{match self{Self::Sonarr=>"Sonarr",
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Mapping{pub remote_root:String,pub local_root:PathBuf}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize,Default)]
-pub enum Scope{#[default] All,Selected{roots:Vec<String>,parent_ids:Vec<u64>},Paths{roots:Vec<String>,parent_ids:Vec<u64>,paths:Vec<String>},PathRules{roots:Vec<String>,parent_ids:Vec<u64>,paths:Vec<String>,excluded:Vec<String>}}
+pub enum Scope{#[default] All,Selected{roots:Vec<String>,parent_ids:Vec<u64>},Paths{roots:Vec<String>,parent_ids:Vec<u64>,paths:Vec<String>},PathRules{roots:Vec<String>,parent_ids:Vec<u64>,paths:Vec<String>,excluded:Vec<String>},Hierarchy(HierarchyRules)}
+/// Explicit inherited selection. Root rules match component paths, parent
+/// rules match API ownership, and path rules apply only to that parent.
+/// Absence of a rule inherits the nearest ancestor, including unseen files.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HierarchyRules{
+    pub all:bool,
+    pub roots:std::collections::BTreeMap<String,bool>,
+    pub parents:std::collections::BTreeMap<u64,bool>,
+    pub paths:std::collections::BTreeMap<u64,std::collections::BTreeMap<String,bool>>,
+}
+impl HierarchyRules{
+    pub fn new(all:bool)->Self{Self{all,roots:Default::default(),parents:Default::default(),paths:Default::default()}}
+    pub fn uniform(&self)->bool{self.roots.is_empty()&&self.parents.is_empty()&&self.paths.is_empty()}
+    pub fn scope(&self)->Scope{if self.all&&self.uniform(){Scope::All}else{Scope::Hierarchy(self.clone())}}
+    fn nearest(rules:&std::collections::BTreeMap<String,bool>,path:&str,default:bool)->bool{
+        rules.iter().filter(|(p,_)|path_within(path,p).unwrap_or(false)).max_by_key(|(p,_)|remote(p).map(|(_,parts,_)|parts.len()).unwrap_or(0)).map(|(_,v)|*v).unwrap_or(default)
+    }
+    pub fn root_selected(&self,path:&str)->bool{Self::nearest(&self.roots,path,self.all)}
+    pub fn parent_selected(&self,id:u64,path:Option<&str>)->bool{self.parents.get(&id).copied().unwrap_or_else(||path.map(|p|self.root_selected(p)).unwrap_or(self.all))}
+    /// Only skip an API parent when no possible file belonging to it can
+    /// be selected, even if its advertised folder differs from actual files.
+    pub fn may_select_parent(&self,id:u64)->bool{
+        self.paths.get(&id).is_some_and(|rules|rules.values().any(|v|*v))||
+        self.parents.get(&id).copied().unwrap_or_else(||self.all||self.roots.values().any(|v|*v))
+    }
+    pub fn path_selected(&self,id:u64,path:&str)->bool{
+        let parent=self.parent_selected(id,Some(path));
+        self.paths.get(&id).map(|rules|Self::nearest(rules,path,parent)).unwrap_or(parent)
+    }
+    pub fn path_partial(&self,id:u64,path:&str)->bool{
+        let effective=self.path_selected(id,path);
+        self.paths.get(&id).is_some_and(|rules|rules.iter().any(|(p,v)|*v!=effective&&path_within(p,path).unwrap_or(false)&&!same_root(p,path).unwrap_or(false)))||
+        (!self.parents.contains_key(&id)&&self.roots.iter().any(|(p,v)|*v!=effective&&path_within(p,path).unwrap_or(false)&&!same_root(p,path).unwrap_or(false)))
+    }
+    pub fn set_root(&mut self,path:&str,selected:bool,descendants:&[u64]){
+        self.roots.retain(|p,_|!path_within(p,path).unwrap_or(false));
+        if self.root_selected(path)!=selected{self.roots.insert(path.into(),selected);}
+        for id in descendants{self.parents.remove(id);self.paths.remove(id);}
+    }
+    pub fn set_parent(&mut self,id:u64,path:Option<&str>,selected:bool){
+        self.parents.remove(&id);self.paths.remove(&id);
+        // Explicit ownership override is necessary even when the current
+        // advertised folder inherits the same value: API-owned files may
+        // reside outside that folder.
+        let _=path;self.parents.insert(id,selected);
+    }
+    pub fn set_path(&mut self,id:u64,path:&str,selected:bool){
+        if let Some(rules)=self.paths.get_mut(&id){rules.retain(|p,_|!path_within(p,path).unwrap_or(false));}
+        if self.path_selected(id,path)!=selected{self.paths.entry(id).or_default().insert(path.into(),selected);}
+        self.paths.retain(|_,rules|!rules.is_empty());
+    }
+    pub fn validate(&self)->Result<()>{
+        if self.roots.len()>4096||self.parents.len()>20_000||self.paths.len()>20_000||self.paths.values().map(|r|r.len()).sum::<usize>()>20_000||self.parents.contains_key(&0)||self.paths.contains_key(&0){bail!("Hierarchical selection exceeds limits");}
+        fn validate_paths(rules:&std::collections::BTreeMap<String,bool>)->Result<()>{
+            let mut seen=HashSet::new();
+            for path in rules.keys(){
+                let(prefix,parts,fold)=remote(path)?;
+                let key=(prefix,if fold{parts.join("/").to_lowercase()}else{parts.join("/")});
+                if !seen.insert(key){bail!("Duplicate hierarchical path identity");}
+            }
+            Ok(())
+        }
+        validate_paths(&self.roots)?;
+        for rules in self.paths.values(){if rules.is_empty(){bail!("Empty hierarchical path rules");}validate_paths(rules)?;}
+        if !self.all&&!self.roots.values().chain(self.parents.values()).chain(self.paths.values().flat_map(|v|v.values())).any(|v|*v){bail!("Select media before saving; remove an unused provider in Library / sources instead");}
+        Ok(())
+    }
+}
 impl Scope{pub fn is_all(&self)->bool{matches!(self,Self::All)}}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct ConnectionSettings{
@@ -186,6 +255,33 @@ pub fn attach_services(existing:&[ConnectionSettings],trust:&[HttpTrust],selecte
     validate_connections(&connections)?;validate_http_trust(&authorizations,&connections)?;
     Ok((connections,authorizations))
 }
+/// Apply explicitly reviewed provider membership. Existing snapshots are
+/// retained exactly unless the owner explicitly selects their entire service.
+/// Removed providers with observation/provenance evidence are refused.
+pub fn reconcile_services(existing:&[ConnectionSettings],trust:&[HttpTrust],registry:&ServiceRegistry,selected:&std::collections::BTreeSet<String>,whole:&std::collections::BTreeSet<String>,protected:&std::collections::BTreeSet<String>)->Result<(Vec<ConnectionSettings>,Vec<HttpTrust>)>{
+    registry.validate()?;validate_connections(existing)?;validate_http_trust(trust,existing)?;
+    if !whole.is_subset(selected){bail!("Whole service selection must belong to selected providers");}
+    let mut next=Vec::new();let mut next_trust=Vec::new();
+    for old in existing{
+        let id=old.instance.to_ascii_lowercase();
+        if !selected.contains(&id){
+            if protected.contains(&id){bail!("Provider has saved observation or archive evidence; keep its historical connection");}
+            continue;
+        }
+        let mut c=old.clone();if whole.contains(&id){c.scope=Scope::All;}
+        next.push(c);
+        next_trust.extend(trust.iter().filter(|t|t.matches(old)).cloned());
+    }
+    for id in selected{
+        if next.iter().any(|c|c.instance.to_ascii_lowercase()==*id){continue;}
+        let entry=registry.services.iter().find(|v|v.profile.instance.to_ascii_lowercase()==*id).context("Selected service is no longer configured")?;
+        if !whole.contains(id){bail!("New provider requires an explicit whole-service selection before refinement");}
+        let c=entry.connection()?;
+        if let Some(t)=&entry.http_trust{next_trust.push(t.clone());}
+        next.push(c);
+    }
+    validate_connections(&next)?;validate_http_trust(&next_trust,&next)?;Ok((next,next_trust))
+}
 fn valid_component(c:&str)->bool{
     if c.is_empty()||c=="."||c==".."||c.ends_with('.')||c.ends_with(' ')||
         c.chars().any(|x|x.is_control()||"<>:\"\\|?*".contains(x)){return false;}
@@ -262,6 +358,7 @@ impl ConnectionSettings{
     pub fn validate(&self)->Result<()>{
         if self.instance.is_empty()||self.instance.len()>64||!self.instance.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){bail!("Use a unique instance ID containing letters, numbers, dash or underscore");}
         base_url(&self.base_url)?;
+        if let Scope::Hierarchy(rules)=&self.scope{rules.validate()?;}
         if let Scope::Selected{roots,parent_ids}|Scope::Paths{roots,parent_ids,..}|Scope::PathRules{roots,parent_ids,..}=&self.scope{
             if roots.len()>256||parent_ids.len()>20_000||(roots.is_empty()&&parent_ids.is_empty()){bail!("Choose at least one root or library ID within scope limits");}
             let mut seen=HashSet::new();
@@ -307,7 +404,7 @@ impl ConnectionSettings{
     }
     pub(crate) fn allows_parent_file(&self,parent_id:u64,path:&str)->Result<bool>{
         match &self.scope{
-            Scope::All=>Ok(true),
+            Scope::All|Scope::Hierarchy(_)=>Ok(true),
             Scope::Selected{roots,parent_ids}|Scope::Paths{roots,parent_ids,..}|Scope::PathRules{roots,parent_ids,..}=>{
                 if !parent_ids.is_empty()&&parent_ids.binary_search(&parent_id).is_err(){return Ok(false);}
                 remote(path)?;
@@ -319,6 +416,7 @@ impl ConnectionSettings{
     }
     pub(crate) fn allows_file(&self,parent_id:u64,path:&str)->Result<bool>{
         if !self.allows_parent_file(parent_id,path)?{return Ok(false);}
+        if let Scope::Hierarchy(rules)=&self.scope{remote(path)?;return Ok(rules.path_selected(parent_id,path));}
         if let Scope::Paths{paths,..}|Scope::PathRules{paths,..}=&self.scope{
             let mut depth=0usize;
             for selected in paths{if path_within(path,selected)?{depth=depth.max(remote(selected)?.1.len()+1);}}
@@ -468,4 +566,51 @@ fn application_registry_is_scope_free_revision_guarded_and_conflict_safe(){
     next.upsert(changed,true).unwrap();assert!(next.services[0].http_trust.is_none());
     let json=std::fs::read_to_string(base.join("DiscArchiveStudio/services.json")).unwrap();
     assert!(!json.contains("parent_ids")&&!json.contains("api_key")&&!json.contains("scope"));
+}
+
+#[cfg(test)]
+#[test]
+fn hierarchy_inherits_unloaded_descendants_and_isolates_parent_ownership(){
+    let mut rules=HierarchyRules::new(true);
+    rules.set_parent(7,Some("/music/artist"),false);
+    assert!(!rules.path_selected(7,"/music/artist/new/unseen.mp3"));
+    assert!(rules.path_selected(8,"/music/artist/new/unseen.mp3"));
+    rules.set_path(7,"/music/artist/album",true);
+    assert!(rules.path_selected(7,"/music/artist/album/new.mp3"));
+    assert!(!rules.path_selected(7,"/music/artist/other/new.mp3"));
+    rules.set_path(7,"/music/artist/album/skip.mp3",false);
+    assert!(rules.path_partial(7,"/music/artist/album"));
+    assert!(!rules.path_selected(7,"/music/artist/album/skip.mp3"));
+    rules.set_parent(7,Some("/music/artist"),true);
+    assert!(rules.path_selected(7,"/outside/new.mp3"));
+    assert!(!rules.paths.contains_key(&7));
+    rules.set_root("/music",false,&[7,8]);
+    assert!(!rules.path_selected(7,"/music/unknown/new.mp3"));
+    assert!(rules.path_selected(9,"/other/new.mp3"));
+    rules.validate().unwrap();
+    let encoded=serde_json::to_vec(&rules.scope()).unwrap();
+    assert_eq!(serde_json::from_slice::<Scope>(&encoded).unwrap(),rules.scope());
+    assert!(HierarchyRules::new(false).validate().is_err());
+    assert_eq!(HierarchyRules::new(true).scope(),Scope::All);
+}
+
+#[cfg(test)]
+#[test]
+fn provider_group_selection_is_explicit_and_protects_observed_connections(){
+    use std::collections::BTreeSet;
+    let c=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"http://example.invalid".into(),mappings:vec![],scope:Scope::Selected{roots:vec![],parent_ids:vec![7]}};
+    let mut registry=ServiceRegistry::default();
+    registry.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    let tv=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![],scope:Scope::All};
+    registry.upsert(RegisteredService::from_connection(&tv),false).unwrap();
+    let selected=BTreeSet::from(["music".to_owned()]);
+    let none=BTreeSet::new();
+    let (kept,_)=reconcile_services(&[c.clone()],&[],&registry,&selected,&none,&none).unwrap();
+    assert_eq!(kept,vec![c.clone()]); // newly configured TV is not implicitly selected
+    let (expanded,_)=reconcile_services(&[c.clone()],&[],&registry,&selected,&selected,&none).unwrap();
+    assert_eq!(expanded[0].scope,Scope::All);
+    assert!(reconcile_services(&[c.clone()],&[],&registry,&none,&none,&selected).is_err());
+    assert!(reconcile_services(&[c],&[],&registry,&none,&none,&none).unwrap().0.is_empty());
+    let both=BTreeSet::from(["music".to_owned(),"tv".to_owned()]);
+    assert_eq!(reconcile_services(&[],&[],&registry,&both,&both,&none).unwrap().0.len(),2);
 }

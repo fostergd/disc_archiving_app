@@ -218,7 +218,13 @@ pub fn browse_parent_files(c:&ConnectionSettings,t:&mut impl GetTransport)->Resu
 fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:u16,check_storage:bool)->Result<Review>{
     if retry_seconds>120{bail!("Network retry budget must be 0 to 120 seconds");}
     let version=detect(c,t)?;
-    let selected_roots=match &c.scope{Scope::All=>&[][..],Scope::Selected{roots,..}|Scope::Paths{roots,..}|Scope::PathRules{roots,..}=>roots.as_slice()};
+    let selected_roots=match &c.scope{Scope::All|Scope::Hierarchy(_)=>&[][..],Scope::Selected{roots,..}|Scope::Paths{roots,..}|Scope::PathRules{roots,..}=>roots.as_slice()};
+    if let Scope::Hierarchy(rules)=&c.scope{
+        if !rules.roots.is_empty(){
+            let advertised=roots(t)?;
+            for root in rules.roots.keys(){if !advertised.iter().any(|p|crate::media::same_root(p,root).unwrap_or(false)){bail!("Hierarchical root no longer advertised; retain previous observation");}}
+        }
+    }
     if !selected_roots.is_empty(){
         let advertised=roots(t)?;
         for root in selected_roots{
@@ -229,7 +235,7 @@ fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:
     let parents=parents.as_array().context("Expected media library array")?;
     if parents.len()>MAX_PARENTS{bail!("Media library exceeds review limit");}
     let mut seen_parents=HashSet::new();let mut selected=vec![];
-    let requested:HashSet<u64>=match &c.scope{Scope::All=>HashSet::new(),Scope::Selected{parent_ids,..}|Scope::Paths{parent_ids,..}|Scope::PathRules{parent_ids,..}=>parent_ids.iter().copied().collect()};
+    let requested:HashSet<u64>=match &c.scope{Scope::All|Scope::Hierarchy(_)=>HashSet::new(),Scope::Selected{parent_ids,..}|Scope::Paths{parent_ids,..}|Scope::PathRules{parent_ids,..}=>parent_ids.iter().copied().collect()};
     for p in parents{progress::checkpoint()?;
         let id=positive(p,"id")?;
         if !seen_parents.insert(id){bail!("Duplicate media library ID");}
@@ -242,9 +248,13 @@ fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:
                 continue;
             }
         }
+        if let Scope::Hierarchy(rules)=&c.scope{if !rules.may_select_parent(id){continue;}}
         selected.push((id,p));
     }
     if !requested.is_subset(&seen_parents){bail!("Selected library ID no longer present; retain previous observation");}
+    if let Scope::Hierarchy(rules)=&c.scope{
+        if rules.parents.keys().chain(rules.paths.keys()).any(|id|!seen_parents.contains(id)){bail!("Hierarchical library ID no longer present; retain previous observation");}
+    }
     #[cfg(windows)] let mut checked_roots:HashMap<PathBuf,Option<std::time::Duration>>=HashMap::new();
     let mut seen_files=HashSet::new();let mut files=vec![];let mut fetched_rows=0usize;let total=selected.len() as u64;
     for (index,(id,p)) in selected.into_iter().enumerate(){progress::checkpoint()?;
