@@ -1358,7 +1358,12 @@ impl Studio{
                                     ui.add_space((path.components().count().saturating_sub(1).min(24)*16) as f32);
                                     if ui.small_button(if self.folder_collapsed.contains(path){">"}else{"v"}).clicked(){toggle=Some(path.clone());}
                                     let name=path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-                                    if ui.checkbox(&mut enabled,format!("{name} {}",if explicit{"(override)"}else{"(inherited)"})).changed(){change=Some((path.clone(),Some(enabled)));}
+                                    let response=ui.checkbox(&mut enabled,format!("{name} {}",if explicit{"(override)"}else{"(inherited)"}));
+                                    if response.changed(){change=Some((path.clone(),Some(enabled)));}
+                                    response.context_menu(|ui|{
+                                        if ui.button("Copy folder path").clicked(){ui.ctx().copy_text(root.join(path).display().to_string());ui.close_menu();}
+                                        if explicit&&ui.button("Remove override (inherit)").clicked(){change=Some((path.clone(),None));ui.close_menu();}
+                                    });
                                     if explicit&&ui.small_button("Inherit").clicked(){change=Some((path.clone(),None));}
                                 });});
                             }
@@ -1392,7 +1397,7 @@ impl Studio{
             if ui.add_enabled(can,egui::Button::new("Check for new files")).clicked(){
                 let path=self.project_path.clone().unwrap();let expected=self.project_revision.clone().unwrap();
                 self.refresh_report=None;self.refresh_proposal=None;
-                self.spawn_named(ctx,"Checking refreshable sources",move||Ok(Work::SourceRefresh(disc_archive::refresh::inspect_saved(&path,&expected)?)));
+                self.spawn_media_review(ctx,"Checking refreshable sources",move||Ok(Work::SourceRefresh(disc_archive::refresh::inspect_saved(&path,&expected)?)));
             }
             if !can{ui.label("Select refreshable sources, scan the initial inventory, and save the project before checking.");}
             if !self.dirty{
@@ -1411,7 +1416,7 @@ impl Studio{
                     if ui.add_enabled(can_propose,egui::Button::new("Review additions to plan")).clicked(){
                         let report=report.clone();let path=self.project_path.clone().unwrap();let expected=self.project_revision.clone().unwrap();
                         self.refresh_proposal=None;
-                        self.spawn_named(ctx,"Reviewing additions and candidate checksums",move||Ok(Work::RefreshProposal(disc_archive::refresh::propose_saved(&path,&expected,&report)?)));
+                        self.spawn_media_review(ctx,"Reviewing additions and candidate checksums",move||Ok(Work::RefreshProposal(disc_archive::refresh::propose_saved(&path,&expected,&report)?)));
                     }
                 }
                 if let Some(proposal)=&self.refresh_proposal{
@@ -1419,9 +1424,12 @@ impl Studio{
                     ui.label(format!("{} additions | {} new discs | {} unassigned | {} matching-content candidates held",proposal.additions.len(),proposal.new_discs.len(),proposal.unassigned.len(),proposal.held_duplicates.len()));
                     ui.label("All existing disc assignments, labels, locks, journal and images are retained. No existing disc is repacked.");
                     egui::ScrollArea::vertical().id_salt(("refresh_delta",settings)).max_height(180.).show(ui,|ui|{
-                        for d in &proposal.new_discs{ui.label(format!("{} | {} files | {} estimated",d.label,d.files.len(),gb(d.estimated_used)));}
-                        for f in &proposal.held_duplicates{ui.label(format!("Held matching content: {}",f.archive));}
-                        for f in &proposal.unassigned{ui.label(format!("Unassigned: {}",f.archive));}
+                        for d in &proposal.new_discs{
+                            copyable_label(ui,format!("{} | {} files | {} estimated",d.label,d.files.len(),gb(d.estimated_used)));
+                            for f in &d.files{copyable_label(ui,format!("{} | {} bytes",f.archive,f.bytes));}
+                        }
+                        for f in &proposal.held_duplicates{copyable_label(ui,format!("Held matching content: {}",f.archive));}
+                        for f in &proposal.unassigned{copyable_label(ui,format!("Unassigned: {}",f.archive));}
                     });
                     let apply=can&&self.burn_requests.is_empty()&&!proposal.additions.is_empty()&&self.project_revision.as_ref()==Some(&proposal.revision);
                     if ui.add_enabled(apply,egui::Button::new("Apply reviewed additions and save project")).clicked(){
@@ -2675,7 +2683,7 @@ impl Studio{
                 });
                 if let Some(meter)=snapshot{render_activity(ui,meter,now);}
                 if let Some(flag)=&self.media_cancel{
-                    if ui.add_enabled(!flag.load(std::sync::atomic::Ordering::Relaxed),egui::Button::new("Cancel media review")).clicked(){flag.store(true,std::sync::atomic::Ordering::Relaxed);}
+                    if ui.add_enabled(!flag.load(std::sync::atomic::Ordering::Relaxed),egui::Button::new("Cancel review")).clicked(){flag.store(true,std::sync::atomic::Ordering::Relaxed);}
                 }
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }else{

@@ -107,28 +107,33 @@ impl Index{
     }
 }
 pub fn inspect_saved(path:&Path,expected:&str)->Result<Report>{
+    progress::checkpoint()?;
     let (p,rev)=crate::project::load_revision(path)?;
     if rev!=expected{bail!("Saved project changed; reopen before refreshing");}
     let report=inspect(&p)?;
     if crate::project::load_revision(path)?.1!=expected{bail!("Saved project changed during refresh; repeat after reopening");}
+    progress::checkpoint()?;
     Ok(report)
 }
 pub fn inspect(p:&Project)->Result<Report>{
+    progress::checkpoint()?;
     p.validate()?;
     let inventory=p.inventory.as_ref().context("Scan the initial inventory before refreshing")?;
     if !inventory.errors.is_empty(){bail!("Resolve initial scan errors before refreshing");}
     let mut report=Report{rows:vec![],warnings:vec![],history_complete:false};
     let mut index=Index::default();
-    for f in &inventory.files{index.add(f.clone(),false);}
-    if let Some(plan)=&p.plan{for f in plan.discs.iter().flat_map(|d|&d.files).chain(&plan.oversized){index.add(f.clone(),false);}}
+    for f in &inventory.files{progress::checkpoint()?;index.add(f.clone(),false);}
+    if let Some(plan)=&p.plan{for f in plan.discs.iter().flat_map(|d|&d.files).chain(&plan.oversized){progress::checkpoint()?;index.add(f.clone(),false);}}
     let mut uncertain=Index::default();
     match p.recording_history.as_ref().map(|l|l.snapshot()){
         Some(Ok(snapshot))=>{
             report.history_complete=true;
             for r in snapshot.records{
+                progress::checkpoint()?;
                 if r.job.state!="written_unverified"&&r.job.reconciliation.is_some(){continue;}
                 if let Some(m)=r.manifest{
                     for f in m.files{
+                        progress::checkpoint()?;
                         let e=Entry{source:f.source,archive:f.archive,bytes:f.bytes,sha256:Some(f.sha256)};
                         if r.job.state=="written_unverified"{index.add(e,true);}else{uncertain.add(e,false);}
                     }
@@ -143,6 +148,7 @@ pub fn inspect(p:&Project)->Result<Report>{
     let mut roots=Vec::new();
     let mut unresolved=false;
     for source in &p.sources{
+        progress::checkpoint()?;
         let resolved=(||->Result<PathBuf>{
             let m=std::fs::symlink_metadata(source)?;
             if redirected(&m){bail!("Redirected source");}
@@ -153,6 +159,7 @@ pub fn inspect(p:&Project)->Result<Report>{
             Err(e)=>{unresolved=true;report.warnings.push(format!("Source identity unavailable: {}: {e:#}",source.display()));}
         }
     }
+    progress::checkpoint()?;
     if unresolved{
         report.warnings.push("Refresh paused: overlapping sources cannot be ruled out while a configured root is unavailable. Saved inventory retained.".into());
         return Ok(report);
@@ -161,6 +168,7 @@ pub fn inspect(p:&Project)->Result<Report>{
     let mut candidates=Vec::new();
     let mut completed=Vec::new();
     for (i,(source,root)) in roots.iter().enumerate(){
+        progress::checkpoint()?;
         let policy=PolicyIndex::new(p,source);
         if !policy.visit(Path::new(""),true){continue;}
         if roots.iter().enumerate().any(|(j,(_,other))|j!=i&&overlaps(root,other)){
@@ -172,16 +180,21 @@ pub fn inspect(p:&Project)->Result<Report>{
         for rule in p.subtree_refresh.iter().filter(|r|r.source.as_path()==source.as_path()&&r.refresh){
             let mut path=root.clone();
             for part in rule.relative.components(){
+                progress::checkpoint()?;
                 path.push(part.as_os_str());
                 if !std::fs::symlink_metadata(&path).ok().is_some_and(|m|m.is_dir()&&!redirected(&m)){
                     unavailable=true;break;
                 }
             }
         }
+        progress::checkpoint()?;
         if unavailable{report.warnings.push(format!("Selected refresh subtree unavailable: {}",source.display()));continue;}
-        match scan_filtered(std::slice::from_ref(root),&options,|path,directory|{
+        let scanned=scan_filtered(std::slice::from_ref(root),&options,|path,directory|{
             path.strip_prefix(root).ok().is_some_and(|rel|policy.visit(rel,directory))
-        }){
+        });
+        // A cancelled scan is not an ordinary unavailable-source report.
+        progress::checkpoint()?;
+        match scanned{
             Ok(current) if current.errors.is_empty()=>{
                 // scan can exclude redirected roots rather than error; verify root
                 // identity again before interpreting absence as a missing file.
@@ -196,8 +209,9 @@ pub fn inspect(p:&Project)->Result<Report>{
     }
     let mut fresh=Index::default();
     let mut seen=HashSet::new();
-    for f in &candidates{fresh.add(f.clone(),false);seen.insert(key(&f.source));}
+    for f in &candidates{progress::checkpoint()?;fresh.add(f.clone(),false);seen.insert(key(&f.source));}
     for f in candidates{
+        progress::checkpoint()?;
         let kind=if fresh.classify(&f)==Kind::Conflict{Kind::Conflict}
             else if uncertain.classify(&f)!=Kind::New{Kind::HistoryBlocked}
             else {
@@ -214,11 +228,13 @@ pub fn inspect(p:&Project)->Result<Report>{
         report.rows.push(Row{kind,entry:f});
     }
     for f in &inventory.files{
+        progress::checkpoint()?;
         if completed.iter().any(|(r,policy)|PathBuf::from(key(&f.source)).strip_prefix(PathBuf::from(key(r))).ok().is_some_and(|rel|policy.enabled(rel)))&&!seen.contains(&key(&f.source)){
             report.rows.push(Row{kind:Kind::Missing,entry:f.clone()});
         }
     }
     report.rows.sort_by(|a,b|natural_cmp(&a.entry.archive,&b.entry.archive));
+    progress::checkpoint()?;
     Ok(report)
 }
 
@@ -328,6 +344,7 @@ pub(crate) fn append_plan(path:&Path,p:&Project,history:&crate::jobs::Snapshot,a
     Ok((next.discs,next.oversized))
 }
 pub fn propose_saved(path:&Path,expected:&str,reviewed:&Report)->Result<Proposal>{
+    progress::checkpoint()?;
     let (p,rev)=crate::project::load_revision(path)?;
     if rev!=expected{bail!("Project changed; repeat refresh");}
     let candidates=clean_candidates(reviewed)?;
@@ -338,6 +355,7 @@ pub fn propose_saved(path:&Path,expected:&str,reviewed:&Report)->Result<Proposal
     let mut known=known_hashes(&p,&history);
     let mut additions=Vec::new();let mut held_duplicates=Vec::new();
     for mut e in candidates{
+        progress::checkpoint()?;
         let modified=file_stamp(&e)?;
         if p.hash||known.contains_key(&e.bytes){
             let hash=hash_candidate(&e)?;
@@ -352,6 +370,7 @@ pub fn propose_saved(path:&Path,expected:&str,reviewed:&Report)->Result<Proposal
     }
     let (new_discs,unassigned)=append_plan(path,&p,&history,&additions)?;
     if crate::project::load_revision(path)?.1!=expected{bail!("Project changed; repeat refresh");}
+    progress::checkpoint()?;
     Ok(Proposal{revision:rev,additions,held_duplicates,new_discs,unassigned})
 }
 pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
@@ -488,4 +507,31 @@ fn folder_browse_and_policy_inheritance(){
     assert!(!folder_refresh_state(root,Path::new("show/s1/file.txt"),false,&rules));
     assert!(folder_refresh_state(root,Path::new("show/s10/file.txt"),false,&rules));
     assert!(!folder_refresh_state(root,Path::new("other"),false,&rules));
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_folder_refresh_and_proposal_leave_saved_project_unchanged(){
+    use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("source");std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("old.bin"),b"old").unwrap();
+    let path=t.path().join("project.json.das");
+    crate::project::create_managed(&path,&Project::default()).unwrap();
+    let (mut p,rev)=crate::project::load_revision(&path).unwrap();
+    p.sources=vec![root.clone()];p.refreshable_sources=p.sources.clone();
+    p.inventory=Some(scan(&p.sources,&ScanOptions::default()).unwrap());
+    p.plan=Some(plan_mixed(&p.inventory.as_ref().unwrap().files,&p.capacities,p.reserve,p.strategy).unwrap());
+    let rev=crate::project::save_revision(&path,&rev,&p).unwrap();
+    let bytes=std::fs::read(&path).unwrap();
+    std::fs::write(root.join("new.bin"),b"new file").unwrap();
+    let flag=Arc::new(AtomicBool::new(false));let signal=flag.clone();
+    let result=progress::scoped(move|e|{if e.stage=="Scanning source files"{signal.store(true,Ordering::Relaxed);}},||progress::cancellable(flag.clone(),||inspect_saved(&path,&rev)));
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    let report=inspect_saved(&path,&rev).unwrap();
+    assert_eq!(report.count(Kind::New),1);
+    let result=progress::cancellable(flag,||propose_saved(&path,&rev,&report));
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    assert!(propose_saved(&path,&rev,&report).is_ok());
 }
