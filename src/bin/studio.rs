@@ -56,7 +56,7 @@ fn visible_media_rows(rows:&[(String,bool)],collapsed:&std::collections::BTreeSe
     visible
 }
 type ParentTrees=std::collections::BTreeMap<u64,Vec<(String,bool)>>;
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,Hash)]
 enum LibraryTreeRow{Root(usize),Parent(usize),Path{parent:u64,row:usize,depth:usize}}
 fn build_parent_trees(records:Vec<(u64,String)>)->anyhow::Result<ParentTrees>{
     let mut grouped:std::collections::BTreeMap<u64,Vec<String>>=Default::default();
@@ -128,6 +128,14 @@ fn copyable_label(ui:&mut egui::Ui,text:String){
 }
 fn media_filter_changes_allowed(included:&std::collections::BTreeSet<String>,excluded:&std::collections::BTreeSet<String>,empty:bool)->bool{
     included.is_empty()&&excluded.is_empty()&&!empty
+}
+fn same_media_path(a:&str,b:&str)->bool{
+    disc_archive::media::path_within(a,b).unwrap_or(false)&&disc_archive::media::path_within(b,a).unwrap_or(false)
+}
+// Removing the last filter from one side of an intersection changes it
+// into an unrestricted dimension. Require the explicit reset control.
+fn library_filter_toggle_allowed(restricted:bool,checked:bool,count:usize,other_count:usize)->bool{
+    !restricted&&!(checked&&count==1&&other_count>0)
 }
 fn media_rule_selected(path:&str,included:&std::collections::BTreeSet<String>,excluded:&std::collections::BTreeSet<String>)->bool{
     let depth=|p:&str|p.replace('\\',"/").split('/').filter(|x|!x.is_empty()).count()+1;
@@ -2178,22 +2186,24 @@ impl Studio{
                         if ui.add_enabled(!self.dirty&&self.worker.is_none()&&self.media_library.is_some(),egui::Button::new("Load subfolders and files")).clicked(){browse_request=true;}
                         if ui.add_enabled(!media_filter_changes_allowed(&self.media_scope_paths,&self.media_scope_excluded,self.media_scope_empty),egui::Button::new("Clear path restriction (whole libraries)")).clicked(){self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;}
                     });
-                    ui.weak("Root and library checkboxes define the browse scope. Checking a folder or file narrows that scope. Clear the path restriction explicitly before changing root/library filters.");
+                    ui.weak("Root and library checkboxes are explicit filters (intersection when both are selected). Use Clear selection to rebuild an intersection without its final root or library filter. Clear path restrictions explicitly before changing filters. Folder/file rules apply across all selected libraries sharing that path.");
                     if let Some(library)=&self.media_library{
                         let mut changed=false;let mut rebuild=false;
                         let restricted=!media_filter_changes_allowed(&self.media_scope_paths,&self.media_scope_excluded,self.media_scope_empty);
                         egui::ScrollArea::vertical().id_salt("unified_media_tree").max_height(430.).show_rows(ui,26.,self.media_unified_rows.len(),|ui,range|{
                             for i in range{
-                                ui.push_id(("unified_media",i),|ui|ui.horizontal(|ui|{
+                                ui.push_id(("unified_media",self.media_unified_rows[i]),|ui|ui.horizontal(|ui|{
                                     match self.media_unified_rows[i]{
                                         LibraryTreeRow::Root(group)=>{
                                             if ui.small_button(if self.media_library_collapsed.contains(&group){">"}else{"v"}).clicked(){if !self.media_library_collapsed.remove(&group){self.media_library_collapsed.insert(group);}rebuild=true;}
                                             if let Some(root)=library.roots.get(group){
-                                                let mut checked=self.media_scope_roots.lines().any(|p|p.trim()==root);
-                                                let response=ui.add_enabled(!restricted,egui::Checkbox::new(&mut checked,root));
+                                                let mut checked=self.media_scope_roots.lines().any(|p|same_media_path(p.trim(),root));
+                                                let root_count=self.media_scope_roots.lines().filter(|p|!p.trim().is_empty()).count();
+                                                let id_count=self.media_scope_ids.split(',').filter(|p|!p.trim().is_empty()).count();
+                                                let response=ui.add_enabled(library_filter_toggle_allowed(restricted,checked,root_count,id_count),egui::Checkbox::new(&mut checked,root));
                                                 if response.changed(){
                                                     self.media_scope_all=false;
-                                                    let mut values:Vec<String>=self.media_scope_roots.lines().filter(|p|p.trim()!=root).map(str::to_owned).collect();
+                                                    let mut values:Vec<String>=self.media_scope_roots.lines().filter(|p|!same_media_path(p.trim(),root)).map(str::to_owned).collect();
                                                     if checked{values.push(root.clone());}
                                                     values.sort();self.media_scope_roots=values.join("\n");changed=true;
                                                 }
@@ -2205,14 +2215,20 @@ impl Studio{
                                             ui.add_space(20.);
                                             if ui.small_button(if self.media_parent_collapsed.contains(&item.id){">"}else{"v"}).clicked(){if !self.media_parent_collapsed.remove(&item.id){self.media_parent_collapsed.insert(item.id);}rebuild=true;}
                                             let mut checked=self.media_scope_ids.split(',').any(|v|v.trim()==id);
-                                            let response=ui.add_enabled(!restricted,egui::Checkbox::new(&mut checked,&item.title));
+                                            let root_count=self.media_scope_roots.lines().filter(|p|!p.trim().is_empty()).count();
+                                            let id_count=self.media_scope_ids.split(',').filter(|p|!p.trim().is_empty()).count();
+                                            let response=ui.add_enabled(library_filter_toggle_allowed(restricted,checked,id_count,root_count),egui::Checkbox::new(&mut checked,&item.title));
                                             if response.changed(){
                                                 self.media_scope_all=false;
                                                 let mut values:Vec<String>=self.media_scope_ids.split(',').map(str::trim).filter(|v|!v.is_empty()&&*v!=id.as_str()).map(str::to_owned).collect();
                                                 if checked{values.push(id);}
                                                 self.media_scope_ids=values.join(", ");changed=true;
                                             }
-                                            response.context_menu(|ui|{if ui.button("Copy library path").clicked(){ui.ctx().copy_text(item.path.clone().unwrap_or_default());ui.close_menu();}});
+                                            response.context_menu(|ui|{
+                                                if ui.button("Copy library title").clicked(){ui.ctx().copy_text(item.title.clone());ui.close_menu();}
+                                                if ui.button("Copy library ID").clicked(){ui.ctx().copy_text(item.id.to_string());ui.close_menu();}
+                                                if ui.add_enabled(item.path.is_some(),egui::Button::new("Copy library path")).clicked(){ui.ctx().copy_text(item.path.clone().unwrap_or_default());ui.close_menu();}
+                                            });
                                         }
                                         LibraryTreeRow::Path{parent,row,depth}=>{
                                             let (path,directory)=&self.media_parent_trees[&parent][row];
@@ -2220,9 +2236,9 @@ impl Studio{
                                             if *directory{
                                                 if ui.small_button(if self.media_tree_collapsed.contains(path){">"}else{"v"}).clicked(){if !self.media_tree_collapsed.remove(path){self.media_tree_collapsed.insert(path.clone());}rebuild=true;}
                                             }else{ui.add_space(20.);}
-                                            let checked=self.media_scope_paths.contains(path);
-                                            let inherited=self.media_scope_paths.iter().any(|p|p!=path&&disc_archive::media::path_within(path,p).unwrap_or(false));
-                                            let partial=self.media_scope_paths.iter().chain(self.media_scope_excluded.iter()).any(|p|p!=path&&disc_archive::media::path_within(p,path).unwrap_or(false));
+                                            let checked=self.media_scope_paths.iter().any(|p|same_media_path(p,path));
+                                            let inherited=self.media_scope_paths.iter().any(|p|!same_media_path(p,path)&&disc_archive::media::path_within(path,p).unwrap_or(false));
+                                            let partial=self.media_scope_paths.iter().chain(self.media_scope_excluded.iter()).any(|p|!same_media_path(p,path)&&disc_archive::media::path_within(p,path).unwrap_or(false));
                                             let within=(!self.media_scope_roots.is_empty()||!self.media_scope_ids.is_empty())&&(self.media_scope_roots.is_empty()||self.media_scope_roots.lines().any(|root|disc_archive::media::path_within(path,root).unwrap_or(false)));
                                             let mut effective=media_rule_selected(path,&self.media_scope_paths,&self.media_scope_excluded);
                                             let name=path.rsplit('/').next().unwrap_or(path);
@@ -3340,4 +3356,20 @@ fn unified_tree_keeps_outside_parent_paths_visible(){
     let paths:Vec<&str>=rows.iter().filter_map(|r|match r{LibraryTreeRow::Path{parent,row,..}=>Some(trees[parent][*row].0.as_str()),_=>None}).collect();
     assert!(paths.contains(&"Z:/tv/Show/Season 1/one.mkv"));
     assert!(paths.contains(&"Z:/tv/Other/two.mkv"));
+}
+
+#[cfg(test)]
+#[test]
+fn intersection_filter_removal_requires_explicit_reset_and_path_identity_matches_backend(){
+    assert!(!library_filter_toggle_allowed(false,true,1,1));
+    assert!(!library_filter_toggle_allowed(false,true,1,20));
+    assert!(library_filter_toggle_allowed(false,true,2,1));
+    assert!(library_filter_toggle_allowed(false,true,1,0));
+    assert!(library_filter_toggle_allowed(false,false,1,1));
+    assert!(!library_filter_toggle_allowed(true,false,0,0));
+    assert!(same_media_path("Z:/TV/Show/","z:\\tv\\show"));
+    assert!(same_media_path("//SERVER/Share/TV","//server/share/tv/"));
+    assert!(!same_media_path("/TV/Show","/tv/show"));
+    assert!(!same_media_path("Z:/TV/Show","Z:/TV/Show2"));
+    assert!(!same_media_path("relative","relative"));
 }
