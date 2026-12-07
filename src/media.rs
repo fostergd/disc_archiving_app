@@ -31,6 +31,35 @@ pub fn validate_http_trust(rows:&[HttpTrust],connections:&[ConnectionSettings])-
     }
     Ok(())
 }
+/// Reusable service configuration, independent of project selection and trust.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceProfile{version:u32,pub instance:String,pub service:Service,pub base_url:String,pub mappings:Vec<Mapping>}
+impl ServiceProfile{
+    pub fn from_connection(c:&ConnectionSettings)->Self{Self{version:1,instance:c.instance.clone(),service:c.service,base_url:c.base_url.clone(),mappings:c.mappings.clone()}}
+    pub fn connection(&self)->Result<ConnectionSettings>{
+        if self.version!=1{bail!("Unsupported media service profile version");}
+        let c=ConnectionSettings{instance:self.instance.clone(),service:self.service,base_url:self.base_url.clone(),mappings:self.mappings.clone(),scope:Scope::All};
+        c.validate()?;Ok(c)
+    }
+    pub fn load(path:&Path)->Result<Self>{
+        let m=std::fs::symlink_metadata(path)?;
+        if redirected(&m)||!m.is_file()||m.len()>1024*1024{bail!("Invalid service profile file");}
+        let file=File::open(path)?;
+        let mut bytes=Vec::new();file.take(1024*1024+1).read_to_end(&mut bytes)?;
+        if bytes.len()>1024*1024{bail!("Service profile exceeds size limit");}
+        let profile:Self=serde_json::from_slice(&bytes)?;
+        profile.connection()?;Ok(profile)
+    }
+    pub fn save_new(&self,path:&Path)->Result<()>{
+        use std::io::Write;
+        self.connection()?;
+        let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut temp=tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(&serde_json::to_vec_pretty(self)?)?;temp.as_file().sync_all()?;
+        temp.persist_noclobber(path).map_err(|e|e.error)?;Ok(())
+    }
+}
 fn valid_component(c:&str)->bool{
     if c.is_empty()||c=="."||c==".."||c.ends_with('.')||c.ends_with(' ')||
         c.chars().any(|x|x.is_control()||"<>:\"\\|?*".contains(x)){return false;}
@@ -198,4 +227,17 @@ fn http_authorization_is_endpoint_bound_not_scope_bound(){
     c.service=Service::Radarr;assert!(!trust.matches(&c));
     c.service=Service::Sonarr;c.base_url="http://example.invalid:7878".into();assert!(!trust.matches(&c));
     assert!(validate_http_trust(&[trust],&[c]).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn service_profile_is_scope_free_and_non_overwriting(){
+    let t=tempfile::tempdir().unwrap();
+    let c=ConnectionSettings{instance:"test".into(),service:Service::Sonarr,base_url:"http://example.invalid".into(),mappings:vec![],scope:Scope::Selected{roots:vec![],parent_ids:vec![7]}};
+    let profile=ServiceProfile::from_connection(&c);let path=t.path().join("service.json");
+    profile.save_new(&path).unwrap();
+    let raw=std::fs::read_to_string(&path).unwrap();assert!(!raw.contains("scope"));assert!(!raw.contains("trust"));assert!(!raw.contains("key"));
+    let restored=ServiceProfile::load(&path).unwrap().connection().unwrap();
+    assert_eq!(restored.scope,Scope::All);assert_eq!(restored.base_url,c.base_url);
+    assert!(profile.save_new(&path).is_err());assert_eq!(std::fs::read_to_string(&path).unwrap(),raw);
 }

@@ -117,10 +117,10 @@ fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->Result<(Option<PathBuf>,Fi
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
                 // Windows network failures are not evidence that a media file vanished.
                 #[cfg(windows)]
-                if matches!(e.raw_os_error(),Some(53|64|67|121|1203|1231|1232|2250)){bail!("Network storage unavailable (OS error {:?}); retain previous observation",e.raw_os_error());}
+                if transient_network(&e){return Err(anyhow::Error::new(e).context("Network storage unavailable; retain previous observation"));}
                 return Ok((Some(local.clone()),FileState::Unavailable,None));
             }
-            Err(e)=>bail!("Mapped path metadata failed ({:?}, OS error {:?}); retain previous observation",e.kind(),e.raw_os_error()),
+            Err(e)=>{let detail=format!("Mapped path metadata failed ({:?}, OS error {:?}); retain previous observation",e.kind(),e.raw_os_error());return Err(anyhow::Error::new(e).context(detail));},
         };
         if redirected(&m){return Ok((Some(local.clone()),FileState::Unsafe,None));}
         if p==local{
@@ -130,6 +130,28 @@ fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->Result<(Option<PathBuf>,Fi
         }else if !m.is_dir(){return Ok((Some(local.clone()),FileState::Unsafe,None));}
     }
     Ok((Some(local),FileState::Ready,modified))
+}
+fn transient_network(e:&std::io::Error)->bool{
+    matches!(e.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::Interrupted|std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::ConnectionAborted|std::io::ErrorKind::NotConnected)
+    ||matches!(e.raw_os_error(),Some(53|54|59|64|67|121|1203|1222|1231|1232|1236|2250))
+}
+/// A cumulative retry budget for one mapped root, not a fresh budget per file.
+fn retry_transient<T>(remaining:&mut std::time::Duration,mut operation:impl FnMut()->Result<T>)->Result<T>{
+    loop{
+        progress::checkpoint()?;
+        let start=std::time::Instant::now();
+        match operation(){
+            Ok(v)=>return Ok(v),
+            Err(e)=>{
+                if !e.downcast_ref::<std::io::Error>().is_some_and(transient_network)||remaining.is_zero(){return Err(e);}
+                *remaining=remaining.saturating_sub(start.elapsed());
+                if remaining.is_zero(){return Err(e);}
+                progress::stage("Recovering mapped network storage");
+                let delay=std::time::Duration::from_millis(500).min(*remaining);
+                std::thread::sleep(delay);*remaining=remaining.saturating_sub(delay);
+            }
+        }
+    }
 }
 /// Retry a transient mapping-root failure once per used root, never once per file.
 /// The retry budget bounds sleeps and new attempts; native filesystem calls
@@ -213,7 +235,7 @@ fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:
         selected.push((id,p));
     }
     if !requested.is_subset(&seen_parents){bail!("Selected library ID no longer present; retain previous observation");}
-    #[cfg(windows)] let mut checked_roots=HashSet::new();
+    #[cfg(windows)] let mut checked_roots:HashMap<PathBuf,Option<std::time::Duration>>=HashMap::new();
     let mut seen_files=HashSet::new();let mut files=vec![];let mut fetched_rows=0usize;let total=selected.len() as u64;
     for (index,(id,p)) in selected.into_iter().enumerate(){progress::checkpoint()?;
         progress::report(if check_storage{"Reviewing selected media libraries (count = libraries)"}else{"Browsing media file paths (count = libraries)"},index as u64,Some(total),progress::Unit::Files);
@@ -234,15 +256,21 @@ fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:
             };
             if !c.allows_parent_file(id,&path)?{bail!("Media file outside selected scope; retain previous observation");}
             if !c.allows_file(id,&path)?{continue;}
-            #[cfg(windows)]
-            if check_storage {if let Ok(local)=c.map_path_validated(&path){
-                if let Some(mapping)=c.mappings.iter().filter(|m|local.starts_with(&m.local_root)).max_by_key(|m|m.local_root.components().count()){
-                    if checked_roots.insert(mapping.local_root.clone())&&network_root(&mapping.local_root){
-                        preflight_root(&mapping.local_root,retry_seconds)?;
-                    }
+            let (local_path,state,modified)=if check_storage{
+                #[cfg(windows)]
+                {
+                    let root=c.map_path_validated(&path).ok().and_then(|local|c.mappings.iter().filter(|m|local.starts_with(&m.local_root)).max_by_key(|m|m.local_root.components().count()).map(|m|m.local_root.clone()));
+                    if let Some(root)=root{
+                        if !checked_roots.contains_key(&root){
+                            let budget=if network_root(&root){preflight_root(&root,retry_seconds)?;Some(std::time::Duration::from_secs(retry_seconds.into()))}else{None};
+                            checked_roots.insert(root.clone(),budget);
+                        }
+                        if let Some(budget)=checked_roots.get_mut(&root).and_then(Option::as_mut){retry_transient(budget,||mapped(c,&path,bytes))?}else{mapped(c,&path,bytes)?}
+                    }else{mapped(c,&path,bytes)?}
                 }
-            }}
-            let (local_path,state,modified)=if check_storage{mapped(c,&path,bytes)?}else{(None,FileState::Unmapped,None)};
+                #[cfg(not(windows))]
+                {mapped(c,&path,bytes)?}
+            }else{(None,FileState::Unmapped,None)};
             files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:id,file_id,remote_path:path,bytes,local_path,state,modified});
         }
     }
@@ -409,4 +437,14 @@ fn scoped_paths_select_only_component_boundary(){
     assert!(!c.allows_file(7,"/tv/show/season10/one.mkv").unwrap());
     assert!(!c.allows_file(8,"/tv/show/season1/one.mkv").unwrap());
     assert!(c.allows_parent_file(7,"/tv/show/season10/one.mkv").unwrap());
+}
+
+#[cfg(test)]
+#[test]
+fn transient_retry_budget_and_permission_refusal(){
+    let mut budget=std::time::Duration::from_millis(2);let mut attempts=0;
+    let value=retry_transient(&mut budget,||{attempts+=1;if attempts==1{Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())}else{Ok(7)}}).unwrap();
+    assert_eq!(value,7);assert_eq!(attempts,2);assert!(budget.is_zero());
+    let mut attempts=0;let failure=retry_transient::<()>(&mut std::time::Duration::from_secs(30),||{attempts+=1;Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())});
+    assert!(failure.is_err());assert_eq!(attempts,1);
 }

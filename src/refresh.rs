@@ -35,6 +35,32 @@ pub fn validate_policies(sources:&[PathBuf],rules:&[SubtreePolicy])->Result<()>{
     }
     Ok(())
 }
+/// Explicit folder-policy discovery only, not a refresh or inventory observation.
+pub fn browse_subfolders(source:&Path)->Result<Vec<PathBuf>>{
+    let metadata=std::fs::symlink_metadata(source)?;
+    if redirected(&metadata)||!metadata.is_dir(){bail!("Select a regular directory source");}
+    let root=source.canonicalize()?;
+    let mut rows=Vec::new();
+    let mut walk=WalkDir::new(&root).follow_links(false).sort_by_file_name().into_iter();
+    while let Some(item)=walk.next(){
+        progress::checkpoint()?;
+        let item=item?;
+        if !item.file_type().is_dir(){continue;}
+        let metadata=std::fs::symlink_metadata(item.path())?;
+        if redirected(&metadata){walk.skip_current_dir();continue;}
+        if item.depth()==0{continue;}
+        if rows.len()>=100_000{bail!("Folder browser exceeds 100000 directories; select a smaller source");}
+        rows.push(item.path().strip_prefix(&root)?.to_owned());
+        progress::report("Browsing source directories",rows.len() as u64,None,progress::Unit::Files);
+    }
+    if source.canonicalize()?!=root||redirected(&std::fs::symlink_metadata(source)?){bail!("Source identity changed during browsing");}
+    Ok(rows)
+}
+pub fn folder_refresh_state(source:&Path,relative:&Path,default:bool,rules:&[SubtreePolicy])->bool{
+    let relative=PathBuf::from(key(relative));
+    rules.iter().filter(|r|r.source==source&&relative.starts_with(PathBuf::from(key(&r.relative))))
+        .max_by_key(|r|r.relative.components().count()).map(|r|r.refresh).unwrap_or(default)
+}
 struct PolicyIndex{default:bool,rules:HashMap<PathBuf,bool>,spines:HashSet<PathBuf>}
 impl PolicyIndex{
     fn new(p:&Project,source:&Path)->Self{
@@ -449,4 +475,17 @@ fn nested_policy_preserves_archive_names_and_static_siblings(){
     let missing=inspect(&p).unwrap();assert_eq!(missing.count(Kind::Missing),0);assert!(!missing.warnings.is_empty());
     p.subtree_refresh.push(SubtreePolicy{source:root,relative:"../escape".into(),refresh:true});
     assert!(p.validate().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn folder_browse_and_policy_inheritance(){
+    let t=tempfile::tempdir().unwrap();let root=t.path();
+    for dir in ["show/s1","show/s10","other"]{std::fs::create_dir_all(root.join(dir)).unwrap();}
+    std::fs::write(root.join("show/s1/file.txt"),b"x").unwrap();
+    let rows=browse_subfolders(root).unwrap();assert_eq!(rows.len(),4);
+    let rules=vec![SubtreePolicy{source:root.into(),relative:"show".into(),refresh:true},SubtreePolicy{source:root.into(),relative:"show/s1".into(),refresh:false}];
+    assert!(!folder_refresh_state(root,Path::new("show/s1/file.txt"),false,&rules));
+    assert!(folder_refresh_state(root,Path::new("show/s10/file.txt"),false,&rules));
+    assert!(!folder_refresh_state(root,Path::new("other"),false,&rules));
 }

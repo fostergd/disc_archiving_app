@@ -35,3 +35,7 @@ Development CI 47712118782 at 28cc2bff691a726f805820903b74bf213b1f7a2e passed 11
 ### Development 7c3cec3 follow-on
 
 CI 47725272276 actual logs: 115 core and 21 GUI tests passed, MEDIA_TREE_MEASUREMENT 40001 rows/44 ms, scope lookup 100000/846 ms, 350 notices; publication denied. Next increment adds API-only path browsing of an unsaved selection using an exact saved endpoint, separate from durable observations, explicit path exclusions and deeper reinclusion, mapped-drive preflight. No real media data in CI. Remaining unified selection UX, reusable cross-project settings, nested folder browser, context menus and mid-review network recovery require further work. No manual acceptance yet.
+
+### Reusable service profile and local folder browser increment
+
+Explicit profile import/export carries only versioned non-secret connection data, no scope, key, HTTP trust or observation. Import fills a draft; explicit project save remains mandatory. Existing per-project observation identity is unchanged. Folder policy browser enumerates directories on explicit request, with cancellation and a 100000-directory refusal limit; no payload reads or refresh observation. Mid-review transient network failures now retry against a cumulative per-root recovery budget; permission and ordinary missing-file results are not retried. Initialization and recovery each have the configured budget; native calls can exceed either. Full unified API root/parent/path tree and final UX validation remain open. CI required for this increment.
