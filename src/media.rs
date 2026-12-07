@@ -89,6 +89,103 @@ impl ServiceProfile{
         temp.persist_noclobber(path).map_err(|e|e.error)?;Ok(())
     }
 }
+/// Application-wide configuration. Project connections remain immutable snapshots
+/// until the owner explicitly changes the project's selection.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredService{pub profile:ServiceProfile,pub http_trust:Option<HttpTrust>}
+impl RegisteredService{
+    pub fn from_connection(c:&ConnectionSettings)->Self{Self{profile:ServiceProfile::from_connection(c),http_trust:None}}
+    pub fn connection(&self)->Result<ConnectionSettings>{
+        let c=self.profile.connection()?;
+        if self.http_trust.as_ref().is_some_and(|t|!t.matches(&c)){bail!("Registry HTTP authorization does not match endpoint");}
+        Ok(c)
+    }
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceRegistry{version:u32,pub services:Vec<RegisteredService>}
+impl Default for ServiceRegistry{fn default()->Self{Self{version:1,services:vec![]}}}
+impl ServiceRegistry{
+    pub fn validate(&self)->Result<()>{
+        if self.version!=1||self.services.len()>256{bail!("Unsupported service registry version or size");}
+        validate_connections(&self.services.iter().map(RegisteredService::connection).collect::<Result<Vec<_>>>()?)
+    }
+    pub fn upsert(&mut self,entry:RegisteredService,replace:bool)->Result<()>{
+        let c=entry.connection()?;
+        let mut next=self.clone();
+        if let Some(i)=next.services.iter().position(|e|e.profile.instance.eq_ignore_ascii_case(&c.instance)){
+            if next.services[i]==entry{return Ok(());}
+            if !replace{bail!("Service ID already configured; edit that connection explicitly");}
+            next.services[i]=entry;
+        }else{next.services.push(entry);}
+        next.services.sort_by_key(|e|e.profile.instance.to_ascii_lowercase());next.validate()?;*self=next;Ok(())
+    }
+    // Local-only read; a missing registry is empty, not an instruction to create it.
+    pub fn load(base:&Path)->Result<Self>{
+        let Some(dir)=registry_dir(base,false)? else{return Ok(Self::default());};
+        let path=dir.join("services.json");
+        match std::fs::symlink_metadata(&path){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Self::default()),
+            Ok(m) if m.is_file()&&!redirected(&m)&&m.len()<=1024*1024=>{},
+            Err(e)=>return Err(e.into()),_=>bail!("Invalid service registry file"),
+        }
+        let mut bytes=Vec::new();File::open(path)?.take(1024*1024+1).read_to_end(&mut bytes)?;
+        if bytes.len()>1024*1024{bail!("Service registry exceeds size limit");}
+        let value:Self=serde_json::from_slice(&bytes)?;value.validate()?;Ok(value)
+    }
+    pub fn save(base:&Path,expected:&Self,next:&Self)->Result<()>{
+        use std::io::Write;
+        next.validate()?;
+        let bytes=serde_json::to_vec_pretty(next)?;
+        if bytes.len()>1024*1024{bail!("Service registry exceeds size limit");}
+        let dir=registry_dir(base,true)?.context("Service registry directory missing")?;
+        let lock=dir.join("services.lock");
+        let file=std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).context("Service registry is locked; inspect before retrying")?;
+        struct Lock(PathBuf,Option<File>);
+        impl Drop for Lock{fn drop(&mut self){drop(self.1.take());let _=std::fs::remove_file(&self.0);}}
+        let _guard=Lock(lock,Some(file));
+        if Self::load(base)?!=*expected{bail!("Service registry changed; reload before saving");}
+        let path=dir.join("services.json");
+        let mut temp=tempfile::NamedTempFile::new_in(&dir)?;
+        temp.write_all(&bytes)?;temp.as_file().sync_all()?;
+        temp.persist(path).map_err(|e|e.error)?;Ok(())
+    }
+}
+fn registry_dir(base:&Path,create:bool)->Result<Option<PathBuf>>{
+    if !base.is_absolute(){bail!("Local application data directory must be absolute");}
+    let meta=std::fs::symlink_metadata(base)?;
+    if redirected(&meta)||!meta.is_dir(){bail!("Invalid local application data directory");}
+    let dir=base.join("DiscArchiveStudio");
+    match std::fs::symlink_metadata(&dir){
+        Ok(m) if m.is_dir()&&!redirected(&m)=>{},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+            if !create{return Ok(None);}
+            match std::fs::create_dir(&dir){Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into())}
+            let m=std::fs::symlink_metadata(&dir)?;if redirected(&m)||!m.is_dir(){bail!("Invalid registry directory");}
+        },
+        Err(e)=>return Err(e.into()),_=>bail!("Invalid registry directory"),
+    }
+    Ok(Some(dir))
+}
+/// Resolve a set of explicitly chosen global providers without rewriting a
+/// matching legacy project connection or widening its scope. Conflicts fail
+/// atomically. New providers are whole-service scopes; existing selections
+/// and existing project trust are untouched.
+pub fn attach_services(existing:&[ConnectionSettings],trust:&[HttpTrust],selected:&[RegisteredService])->Result<(Vec<ConnectionSettings>,Vec<HttpTrust>)>{
+    let mut connections=existing.to_vec();let mut authorizations=trust.to_vec();
+    for entry in selected{
+        let c=entry.connection()?;
+        if let Some(old)=connections.iter().find(|v|v.instance.eq_ignore_ascii_case(&c.instance)){
+            if ServiceProfile::from_connection(old)!=entry.profile{bail!("Configured service conflicts with saved project connection; inspect explicitly");}
+            continue;
+        }
+        if let Some(t)=&entry.http_trust{authorizations.push(t.clone());}
+        connections.push(c);
+    }
+    validate_connections(&connections)?;validate_http_trust(&authorizations,&connections)?;
+    Ok((connections,authorizations))
+}
 fn valid_component(c:&str)->bool{
     if c.is_empty()||c=="."||c==".."||c.ends_with('.')||c.ends_with(' ')||
         c.chars().any(|x|x.is_control()||"<>:\"\\|?*".contains(x)){return false;}
@@ -349,4 +446,26 @@ fn per_user_service_profile_library_is_explicit_and_non_overwriting(){
     assert!(service_profile_library(blocked.path(),true).is_err());
     assert_eq!(std::fs::read(blocked.path().join("DiscArchiveStudio")).unwrap(),b"existing");
     assert!(service_profile_library(Path::new("relative"),true).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn application_registry_is_scope_free_revision_guarded_and_conflict_safe(){
+    let t=tempfile::tempdir().unwrap();let base=t.path();
+    let old=ServiceRegistry::load(base).unwrap();assert!(old.services.is_empty());
+    assert!(!base.join("DiscArchiveStudio").exists());
+    let c=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"http://example.invalid".into(),mappings:vec![],scope:Scope::Selected{roots:vec!["/music".into()],parent_ids:vec![7]}};
+    let mut entry=RegisteredService::from_connection(&c);entry.http_trust=Some(HttpTrust::for_connection(&c));
+    let mut next=old.clone();next.upsert(entry.clone(),false).unwrap();
+    ServiceRegistry::save(base,&old,&next).unwrap();assert_eq!(ServiceRegistry::load(base).unwrap(),next);
+    assert!(ServiceRegistry::save(base,&old,&old).is_err());
+    let (attached,trust)=attach_services(&[],&[],&next.services).unwrap();assert!(attached[0].scope.is_all());assert_eq!(trust.len(),1);
+    let (attached,trust)=attach_services(&[c.clone()],&[],&next.services).unwrap();assert_eq!(attached,vec![c.clone()]);assert!(trust.is_empty());
+    let mut changed=entry.clone();changed.profile.base_url="http://other.invalid".into();
+    assert!(changed.connection().is_err());changed.http_trust=None;
+    assert!(next.upsert(changed.clone(),false).is_err());
+    assert!(attach_services(&[c],&[],&[changed.clone()]).is_err());
+    next.upsert(changed,true).unwrap();assert!(next.services[0].http_trust.is_none());
+    let json=std::fs::read_to_string(base.join("DiscArchiveStudio/services.json")).unwrap();
+    assert!(!json.contains("parent_ids")&&!json.contains("api_key")&&!json.contains("scope"));
 }
