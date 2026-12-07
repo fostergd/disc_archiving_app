@@ -121,6 +121,9 @@ fn copyable_label(ui:&mut egui::Ui,text:String){
         if ui.button("Copy text").clicked(){ui.ctx().copy_text(text.clone());ui.close_menu();}
     });
 }
+fn media_filter_changes_allowed(included:&std::collections::BTreeSet<String>,excluded:&std::collections::BTreeSet<String>,empty:bool)->bool{
+    included.is_empty()&&excluded.is_empty()&&!empty
+}
 fn media_rule_selected(path:&str,included:&std::collections::BTreeSet<String>,excluded:&std::collections::BTreeSet<String>)->bool{
     let depth=|p:&str|p.replace('\\',"/").split('/').filter(|x|!x.is_empty()).count()+1;
     let best=included.iter().filter(|p|disc_archive::media::path_within(path,p).unwrap_or(false)).map(|p|depth(p)).max().unwrap_or(0);
@@ -2148,18 +2151,19 @@ impl Studio{
                 egui::Window::new("Select media libraries").id(egui::Id::new("media_scope_window")).open(&mut open).default_size([720.,520.]).resizable(true).show(ui.ctx(),|ui|{
                     ui.label("Select roots and library items, then browse their subfolders and files. Roots and explicit items together mean intersection.");
                     if ui.add_enabled(!self.dirty&&self.worker.is_none(),egui::Button::new("Discover / refresh library tree")).clicked(){discover_request=true;}
-                    if ui.checkbox(&mut self.media_scope_all,"All libraries").changed(){
+                    let filters_allowed=media_filter_changes_allowed(&self.media_scope_paths,&self.media_scope_excluded,self.media_scope_empty);
+                    if ui.add_enabled(filters_allowed,egui::Checkbox::new(&mut self.media_scope_all,"All libraries")).changed(){
                         self.media_scope_roots.clear();self.media_scope_ids.clear();self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;self.media_tree_rows.clear();self.media_tree_visible.clear();self.media_tree_collapsed.clear();self.media_parent_trees.clear();self.media_parent_collapsed.clear();self.rebuild_media_tree();
                     }
-                    if ui.button("Clear selection").clicked(){self.media_scope_all=false;self.media_scope_roots.clear();self.media_scope_ids.clear();self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;self.media_tree_rows.clear();self.media_tree_visible.clear();self.media_tree_collapsed.clear();self.media_parent_trees.clear();self.media_parent_collapsed.clear();self.rebuild_media_tree();}
+                    if ui.add_enabled(filters_allowed,egui::Button::new("Clear selection")).clicked(){self.media_scope_all=false;self.media_scope_roots.clear();self.media_scope_ids.clear();self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;self.media_tree_rows.clear();self.media_tree_visible.clear();self.media_tree_collapsed.clear();self.media_parent_trees.clear();self.media_parent_collapsed.clear();self.rebuild_media_tree();}
                     ui.horizontal_wrapped(|ui|{
                         if ui.add_enabled(!self.dirty&&self.worker.is_none()&&self.media_library.is_some(),egui::Button::new("Load subfolders and files")).clicked(){browse_request=true;}
-                        if ui.add_enabled(!self.media_scope_paths.is_empty()||self.media_scope_empty,egui::Button::new("Clear path restriction (whole libraries)")).clicked(){self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;}
+                        if ui.add_enabled(!media_filter_changes_allowed(&self.media_scope_paths,&self.media_scope_excluded,self.media_scope_empty),egui::Button::new("Clear path restriction (whole libraries)")).clicked(){self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;}
                     });
                     ui.weak("Root and library checkboxes define the browse scope. Checking a folder or file narrows that scope. Clear the path restriction explicitly before changing root/library filters.");
                     if let Some(library)=&self.media_library{
                         let mut changed=false;let mut rebuild=false;
-                        let restricted=!self.media_scope_paths.is_empty()||self.media_scope_empty;
+                        let restricted=!media_filter_changes_allowed(&self.media_scope_paths,&self.media_scope_excluded,self.media_scope_empty);
                         egui::ScrollArea::vertical().id_salt("unified_media_tree").max_height(430.).show_rows(ui,26.,self.media_unified_rows.len(),|ui,range|{
                             for i in range{
                                 ui.push_id(("unified_media",i),|ui|ui.horizontal(|ui|{
@@ -3256,4 +3260,38 @@ fn unified_tree_preserves_parent_ownership_and_expansion(){
     assert!(matches!(rows[4],LibraryTreeRow::Parent(1)));
     let collapsed=std::collections::BTreeSet::from([1u64]);
     assert_eq!(unified_library_rows(&library,&groups,&trees,&Default::default(),&collapsed,&Default::default()).len(),5);
+}
+
+#[cfg(test)]
+#[test]
+fn library_filter_controls_require_explicit_clear_of_path_restrictions(){
+    use std::collections::BTreeSet;
+    let empty=BTreeSet::new();
+    let includes=BTreeSet::from(["/tv/Show/Season 1".to_owned()]);
+    let excludes=BTreeSet::from(["/tv/Show/Season 1/extra.mkv".to_owned()]);
+    assert!(media_filter_changes_allowed(&empty,&empty,false));
+    assert!(!media_filter_changes_allowed(&includes,&empty,false));
+    assert!(!media_filter_changes_allowed(&includes,&excludes,false));
+    assert!(!media_filter_changes_allowed(&empty,&excludes,false));
+    assert!(!media_filter_changes_allowed(&empty,&empty,true));
+}
+
+#[cfg(test)]
+#[test]
+fn unified_library_tree_large_synthetic_hierarchy(){
+    use disc_archive::media_api::{LibraryDiscovery,LibraryItem,Version};
+    let count=10_000usize;
+    let library=LibraryDiscovery{version:Version{application:"Sonarr".into(),version:"4.0.0".into(),api:"v3".into()},roots:vec!["/tv".into()],parents:(0..count).map(|i|LibraryItem{id:i as u64+1,path:Some(format!("/tv/Show {i}")),title:format!("Show {i}")}).collect()};
+    let records=(0..count).flat_map(|i|[(i as u64+1,format!("/tv/Show {i}/Season 1/a.mkv")),(i as u64+1,format!("/tv/Show {i}/Season 1/b.mkv"))]).collect();
+    let start=std::time::Instant::now();
+    let trees=build_parent_trees(records).unwrap();
+    let build_ms=start.elapsed().as_millis();
+    let groups=vec![(0..count).collect(),vec![]];
+    let start=std::time::Instant::now();
+    let rows=unified_library_rows(&library,&groups,&trees,&Default::default(),&Default::default(),&Default::default());
+    assert_eq!(rows.len(),1+count*4);
+    let expand_ms=start.elapsed().as_millis();
+    let collapsed=std::collections::BTreeSet::from([0usize]);
+    assert_eq!(unified_library_rows(&library,&groups,&trees,&collapsed,&Default::default(),&Default::default()).len(),1);
+    println!("UNIFIED_TREE_MEASUREMENT parents={} files={} rows={} build_ms={} expand_ms={}",count,count*2,rows.len(),build_ms,expand_ms);
 }
