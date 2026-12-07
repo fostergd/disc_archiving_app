@@ -153,7 +153,7 @@ fn retry_transient<T>(remaining:&mut std::time::Duration,mut operation:impl FnMu
         }
     }
 }
-/// Retry a transient mapping-root failure once per used root, never once per file.
+/// Identify network-backed paths; mapped drives may be disconnected.
 /// The retry budget bounds sleeps and new attempts; native filesystem calls
 /// can themselves block beyond it. No detached filesystem workers are created.
 #[cfg(windows)]
@@ -177,20 +177,11 @@ fn network_root(path:&Path)->bool{
     }
 }
 #[cfg(windows)]
-fn preflight_root(path:&Path,seconds:u16)->Result<()>{
-    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(seconds.into());
-    loop{
-        progress::checkpoint()?;
-        match std::fs::symlink_metadata(path){
-            Ok(m) if m.is_dir()&&!redirected(&m)=>return Ok(()),
-            Ok(_)=>bail!("Mapped network root is not a regular directory"),
-            Err(e) if e.kind()==std::io::ErrorKind::PermissionDenied||matches!(e.raw_os_error(),Some(5|86|1326))=>bail!("Mapped network root access denied (OS error {:?})",e.raw_os_error()),
-            Err(e)=>{
-                if std::time::Instant::now()>=deadline{bail!("Mapped network root unavailable (OS error {:?}); retain previous observation",e.raw_os_error());}
-                progress::stage("Waiting for mapped network storage");
-                std::thread::sleep(std::time::Duration::from_millis(500).min(deadline.saturating_duration_since(std::time::Instant::now())));
-            }
-        }
+fn root_metadata(path:&Path)->Result<()>{
+    match std::fs::symlink_metadata(path){
+        Ok(m) if m.is_dir()&&!redirected(&m)=>Ok(()),
+        Ok(_)=>bail!("Mapped network root is not a regular directory"),
+        Err(e)=>{let detail=format!("Mapped network root inaccessible ({:?}, OS error {:?}); retain previous observation",e.kind(),e.raw_os_error());Err(anyhow::Error::new(e).context(detail))}
     }
 }
 /// Only existing file resources, not wanted episodes, queue or download records.
@@ -262,10 +253,16 @@ fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:
                     let root=c.map_path_validated(&path).ok().and_then(|local|c.mappings.iter().filter(|m|local.starts_with(&m.local_root)).max_by_key(|m|m.local_root.components().count()).map(|m|m.local_root.clone()));
                     if let Some(root)=root{
                         if !checked_roots.contains_key(&root){
-                            let budget=if network_root(&root){preflight_root(&root,retry_seconds)?;Some(std::time::Duration::from_secs(retry_seconds.into()))}else{None};
+                            let budget=if network_root(&root){let mut budget=std::time::Duration::from_secs(retry_seconds.into());retry_transient(&mut budget,||root_metadata(&root))?;Some(budget)}else{None};
                             checked_roots.insert(root.clone(),budget);
                         }
-                        if let Some(budget)=checked_roots.get_mut(&root).and_then(Option::as_mut){retry_transient(budget,||mapped(c,&path,bytes))?}else{mapped(c,&path,bytes)?}
+                        if let Some(budget)=checked_roots.get_mut(&root).and_then(Option::as_mut){
+                            retry_transient(budget,||{
+                                let result=mapped(c,&path,bytes)?;
+                                if result.1==FileState::Unavailable{root_metadata(&root)?;}
+                                Ok(result)
+                            })?
+                        }else{mapped(c,&path,bytes)?}
                     }else{mapped(c,&path,bytes)?}
                 }
                 #[cfg(not(windows))]
@@ -442,7 +439,7 @@ fn scoped_paths_select_only_component_boundary(){
 #[cfg(test)]
 #[test]
 fn transient_retry_budget_and_permission_refusal(){
-    let mut budget=std::time::Duration::from_millis(2);let mut attempts=0;
+    let mut budget=std::time::Duration::from_millis(100);let mut attempts=0;
     let value=retry_transient(&mut budget,||{attempts+=1;if attempts==1{Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())}else{Ok(7)}}).unwrap();
     assert_eq!(value,7);assert_eq!(attempts,2);assert!(budget.is_zero());
     let mut attempts=0;let failure=retry_transient::<()>(&mut std::time::Duration::from_secs(30),||{attempts+=1;Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())});

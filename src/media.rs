@@ -86,6 +86,23 @@ pub fn path_within(path:&str,root:&str)->Result<bool>{
     let(p,a,fold)=remote(path)?;let(q,b,other)=remote(root)?;
     Ok(p==q&&fold==other&&b.len()<=a.len()&&b.iter().zip(&a).all(|(x,y)|equal(x,y,fold)))
 }
+/// Index advertised roots by normalized component sequence; longest matching root wins.
+pub fn library_root_indices(roots:&[String],paths:&[Option<String>])->Result<Vec<Option<usize>>>{
+    let mut index=HashMap::new();
+    for (i,root) in roots.iter().enumerate(){
+        let (prefix,mut parts,fold)=remote(root)?;
+        if fold{for part in &mut parts{*part=part.to_lowercase();}}
+        if index.insert((prefix,parts),i).is_some(){bail!("Duplicate advertised root");}
+    }
+    Ok(paths.iter().map(|path|{
+        let (prefix,mut parts,fold)=remote(path.as_deref()?).ok()?;
+        if fold{for part in &mut parts{*part=part.to_lowercase();}}
+        loop{
+            if let Some(i)=index.get(&(prefix.clone(),parts.clone())){return Some(*i);}
+            if parts.pop().is_none(){return None;}
+        }
+    }).collect())
+}
 pub(crate) fn same_root(a:&str,b:&str)->Result<bool>{Ok(path_within(a,b)?&&path_within(b,a)?)}
 pub(crate) fn relative_file_path(parent:&str,relative:&str)->Result<String>{
     remote(parent)?;
@@ -240,4 +257,12 @@ fn service_profile_is_scope_free_and_non_overwriting(){
     let restored=ServiceProfile::load(&path).unwrap().connection().unwrap();
     assert_eq!(restored.scope,Scope::All);assert_eq!(restored.base_url,c.base_url);
     assert!(profile.save_new(&path).is_err());assert_eq!(std::fs::read_to_string(&path).unwrap(),raw);
+}
+
+#[cfg(test)]
+#[test]
+fn discovery_root_grouping_is_component_aware(){
+    let roots=vec!["Z:/tv".into(),"Z:/tv/special".into(),"/music".into()];
+    let paths=vec![Some("z:/TV/show".into()),Some("Z:/tv/special/show".into()),Some("Z:/tv2/show".into()),Some("/Music/artist".into()),None];
+    assert_eq!(library_root_indices(&roots,&paths).unwrap(),vec![Some(0),Some(1),None,None,None]);
 }
