@@ -136,19 +136,34 @@ fn transient_network(e:&std::io::Error)->bool{
     ||matches!(e.raw_os_error(),Some(53|54|59|64|67|121|1203|1222|1231|1232|1236|2250))
 }
 /// A cumulative retry budget for one mapped root, not a fresh budget per file.
-fn retry_transient<T>(remaining:&mut std::time::Duration,mut operation:impl FnMut()->Result<T>)->Result<T>{
+fn retry_transient<T>(remaining:&mut std::time::Duration,operation:impl FnMut()->Result<T>)->Result<T>{
+    retry_transient_with(remaining,operation,std::time::Instant::now,std::thread::sleep)
+}
+// Inject time/wait for deterministic budget tests. Only failed initial calls
+// and recovery attempts consume the shared recovery allowance, not ordinary
+// successful probes. An in-flight native call cannot be forcibly interrupted.
+fn retry_transient_with<T>(remaining:&mut std::time::Duration,mut operation:impl FnMut()->Result<T>,mut now:impl FnMut()->std::time::Instant,mut wait:impl FnMut(std::time::Duration))->Result<T>{
+    let mut recovering=false;
     loop{
         progress::checkpoint()?;
-        let start=std::time::Instant::now();
-        match operation(){
+        let start=now();
+        let result=operation();
+        if recovering||result.is_err(){*remaining=remaining.saturating_sub(now().saturating_duration_since(start));}
+        progress::checkpoint()?;
+        match result{
             Ok(v)=>return Ok(v),
             Err(e)=>{
                 if !e.downcast_ref::<std::io::Error>().is_some_and(transient_network)||remaining.is_zero(){return Err(e);}
-                *remaining=remaining.saturating_sub(start.elapsed());
-                if remaining.is_zero(){return Err(e);}
                 progress::stage("Recovering mapped network storage");
-                let delay=std::time::Duration::from_millis(500).min(*remaining);
-                std::thread::sleep(delay);*remaining=remaining.saturating_sub(delay);
+                // Leave part of a small remaining budget for the next attempt.
+                let delay=std::time::Duration::from_millis(500).min(*remaining/2);
+                if delay.is_zero(){return Err(e);}
+                let before=now();
+                wait(delay);
+                *remaining=remaining.saturating_sub(now().saturating_duration_since(before));
+                progress::checkpoint()?;
+                if remaining.is_zero(){return Err(e);}
+                recovering=true;
             }
         }
     }
@@ -275,7 +290,17 @@ fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:
             files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:id,file_id,remote_path:path,bytes,local_path,state,modified});
         }
     }
+    // A last-file failure or cancellation must not turn into a completed
+    // observation. Recheck every network root actually used by this review.
+    #[cfg(windows)]
+    if check_storage{
+        for (root,budget) in &mut checked_roots{
+            if let Some(budget)=budget{retry_transient(budget,||root_metadata(root))?;}
+        }
+    }
+    progress::checkpoint()?;
     progress::report(if check_storage{"Reviewing selected media libraries (count = libraries)"}else{"Browsing media file paths (count = libraries)"},total,Some(total),progress::Unit::Files);
+    progress::checkpoint()?;
     Ok(Review{version,files})
 }
 
@@ -443,9 +468,26 @@ fn scoped_paths_select_only_component_boundary(){
 #[cfg(test)]
 #[test]
 fn transient_retry_budget_and_permission_refusal(){
-    let mut budget=std::time::Duration::from_millis(100);let mut attempts=0;
-    let value=retry_transient(&mut budget,||{attempts+=1;if attempts==1{Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())}else{Ok(7)}}).unwrap();
-    assert_eq!(value,7);assert_eq!(attempts,2);assert!(budget.is_zero());
+    use std::{cell::Cell,time::{Duration,Instant}};
+    let time=Cell::new(Instant::now());
+    let mut budget=Duration::from_millis(100);let mut attempts=0;
+    let value=retry_transient_with(&mut budget,||{attempts+=1;time.set(time.get()+Duration::from_millis(10));if attempts==1{Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())}else{Ok(7)}},||time.get(),|delay|time.set(time.get()+delay)).unwrap();
+    assert_eq!(value,7);assert_eq!(attempts,2);assert_eq!(budget,Duration::from_millis(35));
     let mut attempts=0;let failure=retry_transient::<()>(&mut std::time::Duration::from_secs(30),||{attempts+=1;Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())});
     assert!(failure.is_err());assert_eq!(attempts,1);
+}
+
+#[cfg(test)]
+#[test]
+fn retry_budget_expiry_and_cancellation_never_start_extra_attempt(){
+    use std::{cell::Cell,time::{Duration,Instant},sync::{Arc,atomic::{AtomicBool,Ordering}}};
+    let time=Cell::new(Instant::now());let mut attempts=0;let mut budget=Duration::from_millis(100);
+    let result=retry_transient_with::<()>(&mut budget,||{attempts+=1;Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())},||time.get(),|delay|time.set(time.get()+delay+Duration::from_millis(100)));
+    assert!(result.is_err());assert_eq!(attempts,1);assert!(budget.is_zero());
+    let mut attempts=0;let mut zero=Duration::ZERO;
+    let result=retry_transient::<()>(&mut zero,||{attempts+=1;Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())});
+    assert!(result.is_err());assert_eq!(attempts,1);
+    let flag=Arc::new(AtomicBool::new(false));
+    let result=progress::cancellable(flag.clone(),||retry_transient(&mut Duration::from_secs(1),||{flag.store(true,Ordering::Relaxed);Ok(7)}));
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
 }

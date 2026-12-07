@@ -111,13 +111,15 @@ fn local_service_profile_library(create:bool)->anyhow::Result<PathBuf>{
     let base=std::env::var_os("LOCALAPPDATA").ok_or_else(||anyhow::anyhow!("LOCALAPPDATA is unavailable; use portable service profile import/export"))?;
     disc_archive::media::service_profile_library(&PathBuf::from(base),create)
 }
-fn editable_field(ui:&mut egui::Ui,value:&mut String,hint:&str){
+fn editable_field(ui:&mut egui::Ui,value:&mut String,hint:&str)->bool{
     let response=ui.add(egui::TextEdit::singleline(value).hint_text(hint));
+    let mut changed=response.changed();
     response.context_menu(|ui|{
         if ui.button("Copy entire field").clicked(){ui.ctx().copy_text(value.clone());ui.close_menu();}
-        if ui.button("Clear field").clicked(){value.clear();ui.close_menu();}
+        if ui.add_enabled(!value.is_empty(),egui::Button::new("Clear field")).clicked(){value.clear();changed=true;ui.close_menu();}
         ui.weak("Ctrl+C / Ctrl+X / Ctrl+V for selected text");
     });
+    changed
 }
 fn copyable_label(ui:&mut egui::Ui,text:String){
     ui.label(&text).context_menu(|ui|{
@@ -1430,8 +1432,8 @@ impl Studio{
         ui.collapsing("Mark files already archived elsewhere",|ui|{
             ui.label("Owner declarations are not app recordings or verified disc evidence. Fingerprint selected files once; matching versions are excluded from future planning.");
             let can=self.project_path.is_some()&&self.project_revision.is_some()&&!self.dirty&&!self.inventory_stale&&self.worker.is_none()&&self.burn_requests.is_empty();
-            if ui.add(egui::TextEdit::singleline(&mut self.manual_filter).hint_text("Filter file or folder name")).changed(){self.manual_confirm=false;}
-            if ui.add(egui::TextEdit::singleline(&mut self.manual_note).hint_text("Optional disc/location/reference")).changed(){self.manual_confirm=false;}
+            if editable_field(ui,&mut self.manual_filter,"Filter file or folder name"){self.manual_confirm=false;}
+            if editable_field(ui,&mut self.manual_note,"Optional disc/location/reference"){self.manual_confirm=false;}
             let filter=self.manual_filter.trim().to_lowercase();
             let available:Vec<&disc_archive::Entry>=if self.plan.is_none(){
                 self.inventory.iter().flat_map(|i|&i.files).collect()
@@ -2424,7 +2426,7 @@ impl Studio{
                         let states=[FileState::Ready,FileState::Unmapped,FileState::Unavailable,FileState::SizeMismatch,FileState::Unsafe];
                         let counts=states.map(|state|review.files.iter().filter(|f|f.state==state).count());
                         ui.label(format!("Ready {} | Unmapped {} | Unavailable {} | Size mismatch {} | Unsafe {}",counts[0],counts[1],counts[2],counts[3],counts[4]));
-                        if ui.add(egui::TextEdit::singleline(&mut self.media_result_filter).hint_text("Filter remote paths")).changed(){self.media_result_page=0;}
+                        if editable_field(ui,&mut self.media_result_filter,"Filter remote paths"){self.media_result_page=0;}
                         let term=self.media_result_filter.to_lowercase();
                         let mut matches=review.files.iter().filter(|f|term.is_empty()||f.remote_path.to_lowercase().contains(&term));
                         let total=matches.clone().count();
