@@ -237,7 +237,7 @@ fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:
             #[cfg(windows)]
             if check_storage {if let Ok(local)=c.map_path_validated(&path){
                 if let Some(mapping)=c.mappings.iter().filter(|m|local.starts_with(&m.local_root)).max_by_key(|m|m.local_root.components().count()){
-                    if network_root(&mapping.local_root)&&checked_roots.insert(mapping.local_root.clone()){
+                    if checked_roots.insert(mapping.local_root.clone())&&network_root(&mapping.local_root){
                         preflight_root(&mapping.local_root,retry_seconds)?;
                     }
                 }

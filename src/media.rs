@@ -93,15 +93,21 @@ impl ConnectionSettings{
         }
         if let Scope::Paths{roots,paths,..}|Scope::PathRules{roots,paths,..}=&self.scope{
             if paths.is_empty()||paths.len()>256||paths.windows(2).any(|p|p[0]>=p[1]){bail!("Choose distinct sorted media paths within scope limits");}
+            let mut keys=HashSet::new();
             for path in paths{
-                remote(path)?;
+                let (prefix,parts,fold)=remote(path)?;
+                let key=if fold{format!("{prefix}/{}",parts.join("/").to_lowercase())}else{format!("{prefix}/{}",parts.join("/"))};
+                if !keys.insert(key){bail!("Duplicate included path identity");}
                 if !roots.is_empty()&&!roots.iter().any(|r|path_within(path,r).unwrap_or(false)){bail!("Selected path outside selected roots");}
             }
         }
         if let Scope::PathRules{paths,excluded,..}=&self.scope{
             if excluded.is_empty()||excluded.len()>256||excluded.windows(2).any(|p|p[0]>=p[1]){bail!("Choose distinct sorted excluded paths");}
+            let mut keys=HashSet::new();
             for path in excluded{
-                remote(path)?;
+                let (prefix,parts,fold)=remote(path)?;
+                let key=if fold{format!("{prefix}/{}",parts.join("/").to_lowercase())}else{format!("{prefix}/{}",parts.join("/"))};
+                if !keys.insert(key){bail!("Duplicate excluded path identity");}
                 if !paths.iter().any(|p|path_within(path,p).unwrap_or(false)&&!same_root(path,p).unwrap_or(false)){
                     bail!("Excluded path must be strictly inside an included path");
                 }
