@@ -2761,12 +2761,12 @@ impl Studio{
 /// Convert a right press into egui's normal copy event *before* input
 /// processing can clear the selection. Swallow its matching release only.
 /// No clipboard writes are synthesized without a known text selection.
-fn copy_selected_on_right_click(input:&mut egui::RawInput,mut selected:bool,held:&mut bool){
+fn copy_selected_on_right_click(input:&mut egui::RawInput,mut selected:bool,held:&mut bool,over_editor:impl Fn(egui::Pos2)->bool){
     if !input.focused{*held=false;return;}
     let mut events=Vec::with_capacity(input.events.len());
     for event in std::mem::take(&mut input.events){
         match &event{
-            egui::Event::PointerButton{button:egui::PointerButton::Secondary,pressed:true,..} if selected=>{
+            egui::Event::PointerButton{button:egui::PointerButton::Secondary,pressed:true,pos,..} if selected&&over_editor(*pos)=>{
                 if !*held{events.push(egui::Event::Copy);}
                 *held=true;
             }
@@ -2787,7 +2787,12 @@ impl eframe::App for Studio{
         let edit_selected=focused.and_then(|id|egui::TextEdit::load_state(ctx,id))
             .is_some_and(|state|!state.cursor.is_empty());
         let selecting=ctx.input(|i|i.pointer.primary_down());
-        copy_selected_on_right_click(input,edit_selected&&!selecting,&mut self.copy_right_button_held);
+        // Only a hit on the focused visible editor can invoke the legacy
+        // copy shortcut. A selected field elsewhere must not steal a row menu.
+        let editor=focused.and_then(|id|ctx.read_response(id)).filter(|r|r.enabled());
+        copy_selected_on_right_click(input,edit_selected&&!selecting,&mut self.copy_right_button_held,|pos|{
+            editor.as_ref().is_some_and(|r|r.interact_rect.contains(pos)&&ctx.layer_id_at(pos)==Some(r.layer_id))
+        });
     }
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){self.render(ctx);}
 }
@@ -2801,20 +2806,34 @@ mod right_click_copy_tests{
     fn right_press_copies_without_delivering_selection_clearing_click(){
         let mut held=false;
         let mut input=egui::RawInput{focused:true,events:vec![pointer(egui::PointerButton::Secondary,true)],..Default::default()};
-        copy_selected_on_right_click(&mut input,true,&mut held);
+        copy_selected_on_right_click(&mut input,true,&mut held,|_|true);
         assert!(held&&matches!(input.events.as_slice(),[egui::Event::Copy]));
         input.events=vec![pointer(egui::PointerButton::Secondary,false)];
-        copy_selected_on_right_click(&mut input,false,&mut held);
+        copy_selected_on_right_click(&mut input,false,&mut held,|_|true);
+        assert!(!held&&input.events.is_empty());
+    }
+    #[test]
+    fn selected_text_does_not_steal_right_click_outside_editor(){
+        let mut held=false;
+        let mut input=egui::RawInput{focused:true,events:vec![pointer(egui::PointerButton::Secondary,true),pointer(egui::PointerButton::Secondary,false)],..Default::default()};
+        copy_selected_on_right_click(&mut input,true,&mut held,|_|false);
+        assert!(!held&&input.events.len()==2);
+        assert!(!input.events.iter().any(|e|matches!(e,egui::Event::Copy)));
+        input.events=vec![pointer(egui::PointerButton::Secondary,true)];
+        copy_selected_on_right_click(&mut input,true,&mut held,|_|true);
+        assert!(held&&matches!(input.events.as_slice(),[egui::Event::Copy]));
+        input.events=vec![pointer(egui::PointerButton::Secondary,false)];
+        copy_selected_on_right_click(&mut input,false,&mut held,|_|false);
         assert!(!held&&input.events.is_empty());
     }
     #[test]
     fn no_selection_and_new_primary_click_preserve_normal_input(){
         let mut held=false;
         let mut input=egui::RawInput{focused:true,events:vec![pointer(egui::PointerButton::Secondary,true),pointer(egui::PointerButton::Secondary,false)],..Default::default()};
-        copy_selected_on_right_click(&mut input,false,&mut held);
+        copy_selected_on_right_click(&mut input,false,&mut held,|_|true);
         assert!(!held&&input.events.len()==2);
         input.events.insert(0,pointer(egui::PointerButton::Primary,true));
-        copy_selected_on_right_click(&mut input,true,&mut held);
+        copy_selected_on_right_click(&mut input,true,&mut held,|_|true);
         assert!(!held&&input.events.len()==3);
         assert!(!input.events.iter().any(|e|matches!(e,egui::Event::Copy)));
     }
