@@ -86,6 +86,17 @@ pub fn path_within(path:&str,root:&str)->Result<bool>{
     let(p,a,fold)=remote(path)?;let(q,b,other)=remote(root)?;
     Ok(p==q&&fold==other&&b.len()<=a.len()&&b.iter().zip(&a).all(|(x,y)|equal(x,y,fold)))
 }
+/// Compute component-relative depths using one parsed root for a batch of GUI paths.
+/// Invalid or unrelated paths have no relative depth; same-root paths have depth zero.
+pub fn relative_media_depths<'a>(root:&str,paths:impl IntoIterator<Item=&'a str>)->Result<Vec<Option<usize>>>{
+    let (prefix,root_parts,fold)=remote(root)?;
+    Ok(paths.into_iter().map(|path|{
+        let (p,parts,other)=remote(path).ok()?;
+        if prefix!=p||fold!=other||root_parts.len()>parts.len()||
+            !root_parts.iter().zip(&parts).all(|(a,b)|equal(a,b,fold)){return None;}
+        Some(parts.len()-root_parts.len())
+    }).collect())
+}
 /// Index advertised roots by normalized component sequence; longest matching root wins.
 pub fn library_root_indices(roots:&[String],paths:&[Option<String>])->Result<Vec<Option<usize>>>{
     let mut index=HashMap::new();
@@ -276,4 +287,16 @@ fn mapping_recovery_uses_actual_remote_prefix_not_local_overlap(){
     c.validate().unwrap();
     let (file,selected_root)=c.map_path_and_root_validated("/tv/show/episode.mkv").unwrap();
     assert_eq!(file,root.join("show/episode.mkv"));assert_eq!(selected_root,root);
+}
+
+#[cfg(test)]
+#[test]
+fn relative_media_depths_match_component_scope(){
+    let paths=["z:/TV/Show","Z:/tv/show/Season 1","Z:/tv/Show/Season 1/a.mkv","Z:/tv/Show2/a.mkv","Z:/tv/Show/../secret","/tv/Show/a"];
+    let depths=relative_media_depths("Z:/tv/Show",paths).unwrap();
+    assert_eq!(depths,vec![Some(0),Some(1),Some(2),None,None,None]);
+    for (path,depth) in paths.into_iter().zip(depths){assert_eq!(depth.is_some(),path_within(path,"Z:/tv/Show").unwrap_or(false));}
+    assert_eq!(relative_media_depths("/tv/Show",["/tv/show/a","/tv/Show/a"]).unwrap(),vec![None,Some(1)]);
+    assert_eq!(relative_media_depths("//SERVER/share",["//server/SHARE/a","//server/share2/a"]).unwrap(),vec![Some(1),None]);
+    assert!(relative_media_depths("relative",["/tv"]).is_err());
 }

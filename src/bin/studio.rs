@@ -90,16 +90,15 @@ fn unified_library_rows(library:&disc_archive::media_api::LibraryDiscovery,group
             if let Some(tree)=trees.get(&item.id){
                 // Suppress redundant ancestors above the API parent path. If a file
                 // is outside that path, preserve its full branch under its actual ID.
-                let parent_path=item.path.as_deref();
                 let visible=visible_media_rows(tree,path_collapsed);
-                let under_parent=parent_path.is_some_and(|p|tree.iter().all(|(path,is_dir)|*is_dir||disc_archive::media::path_within(path,p).unwrap_or(false)));
+                let depths=item.path.as_deref().and_then(|p|disc_archive::media::relative_media_depths(p,tree.iter().map(|(path,_)|path.as_str())).ok());
+                let under_parent=depths.as_ref().is_some_and(|depths|tree.iter().zip(depths).all(|((_,is_dir),depth)|*is_dir||depth.is_some()));
                 for (row,depth) in visible{
-                    let (path,_)=&tree[row];
                     let depth=if under_parent{
-                        let p=parent_path.unwrap();
-                        if !disc_archive::media::path_within(path,p).unwrap_or(false)||disc_archive::media::path_within(p,path).unwrap_or(false){continue;}
-                        let n=|v:&str|v.split(['/', '\\']).filter(|s|!s.is_empty()).count();
-                        n(path).saturating_sub(n(p)+1)
+                        match depths.as_ref().and_then(|v|v[row]){
+                            Some(n) if n>0=>n-1,
+                            _=>continue,
+                        }
                     }else{depth};
                     rows.push(LibraryTreeRow::Path{parent:item.id,row,depth});
                 }
@@ -2113,9 +2112,11 @@ impl Studio{
             if let Some(proposal)=&self.media_proposal{
                 egui::Window::new("Review proposed disc assignments").id(egui::Id::new("media_proposal_window")).resizable(true).show(ui.ctx(),|ui|{
                     ui.label(format!("Reviewed proposal: {} files; {} new discs",proposal.additions.len(),proposal.new_discs.len()));
-                    for a in &proposal.additions{ui.label(&a.entry.archive);}
-                    for d in &proposal.new_discs{ui.label(format!("{} | {} files",d.label,d.files.len()));}
-                    for e in &proposal.unassigned{ui.label(format!("Unassigned: {}",e.archive));}
+                    egui::ScrollArea::vertical().id_salt("media_proposal_details").max_height(300.).show(ui,|ui|{
+                        for a in &proposal.additions{copyable_label(ui,a.entry.archive.clone());}
+                        for d in &proposal.new_discs{copyable_label(ui,format!("{} | {} files",d.label,d.files.len()));}
+                        for e in &proposal.unassigned{copyable_label(ui,format!("Unassigned: {}",e.archive));}
+                    });
                     ui.checkbox(&mut self.media_apply_confirm,"Confirm reviewed append-only plan");
                     if ui.add_enabled(!self.dirty&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty(),egui::Button::new("Apply reviewed media proposal")).clicked(){apply_request=Some(proposal.clone());}
                 });
@@ -3294,4 +3295,21 @@ fn unified_library_tree_large_synthetic_hierarchy(){
     let collapsed=std::collections::BTreeSet::from([0usize]);
     assert_eq!(unified_library_rows(&library,&groups,&trees,&collapsed,&Default::default(),&Default::default()).len(),1);
     println!("UNIFIED_TREE_MEASUREMENT parents={} files={} rows={} build_ms={} expand_ms={}",count,count*2,rows.len(),build_ms,expand_ms);
+}
+
+#[cfg(test)]
+#[test]
+fn unified_tree_keeps_outside_parent_paths_visible(){
+    use disc_archive::media_api::{LibraryDiscovery,LibraryItem,Version};
+    let library=LibraryDiscovery{version:Version{application:"Sonarr".into(),version:"4.0.0".into(),api:"v3".into()},roots:vec!["Z:/tv".into()],parents:vec![LibraryItem{id:1,path:Some("Z:/tv/Show".into()),title:"Show".into()}]};
+    let groups=vec![vec![0],vec![]];
+    let trees=build_parent_trees(vec![(1,"z:/TV/show/Season 1/one.mkv".into())]).unwrap();
+    let rows=unified_library_rows(&library,&groups,&trees,&Default::default(),&Default::default(),&Default::default());
+    assert_eq!(rows.len(),4);
+    assert!(matches!(rows[2],LibraryTreeRow::Path{parent:1,depth:0,..}));
+    let trees=build_parent_trees(vec![(1,"Z:/tv/Show/Season 1/one.mkv".into()),(1,"Z:/tv/Other/two.mkv".into())]).unwrap();
+    let rows=unified_library_rows(&library,&groups,&trees,&Default::default(),&Default::default(),&Default::default());
+    let paths:Vec<&str>=rows.iter().filter_map(|r|match r{LibraryTreeRow::Path{parent,row,..}=>Some(trees[parent][*row].0.as_str()),_=>None}).collect();
+    assert!(paths.contains(&"Z:/tv/Show/Season 1/one.mkv"));
+    assert!(paths.contains(&"Z:/tv/Other/two.mkv"));
 }
