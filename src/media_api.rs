@@ -194,7 +194,11 @@ pub(crate) fn inventory_with_retry(c:&ConnectionSettings,t:&mut impl GetTranspor
 }
 /// API-only browse. No mapped storage access, observation writes or archive evidence.
 pub fn browse_files(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Vec<String>>{
-    Ok(enumerate_files(c,t,0,false)?.files.into_iter().map(|f|f.remote_path).collect())
+    Ok(browse_parent_files(c,t)?.into_iter().map(|(_,path)|path).collect())
+}
+/// Preserve API parent ownership for hierarchical display; no filesystem probing.
+pub fn browse_parent_files(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Vec<(u64,String)>>{
+    Ok(enumerate_files(c,t,0,false)?.files.into_iter().map(|f|(f.parent_id,f.remote_path)).collect())
 }
 fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:u16,check_storage:bool)->Result<Review>{
     if retry_seconds>120{bail!("Network retry budget must be 0 to 120 seconds");}
