@@ -3479,19 +3479,76 @@ impl Studio{
             }else{self.status="Application registry or project path unavailable.".into();self.status_error=true;}
         }
     }
+    /// Describe the exact membership draft without cloning provider scopes.
+    fn provider_membership_changes(&self)->Vec<(String,&'static str)>{
+        let existing:std::collections::BTreeMap<_,_>=self.media_connections.iter().map(|c|(c.instance.to_ascii_lowercase(),c)).collect();
+        let mut changes=Vec::new();
+        for (id,c) in &existing{
+            if !self.global_selected.contains(id){changes.push((id.clone(),"Remove from project"));}
+            else if self.global_whole.contains(id)&&!c.scope.is_all(){changes.push((id.clone(),"Select entire service"));}
+        }
+        for id in &self.global_selected{
+            if !existing.contains_key(id){changes.push((id.clone(),"Add entire service"));}
+        }
+        changes
+    }
+    fn reset_provider_membership(&mut self){
+        self.global_selected=self.media_connections.iter().map(|c|c.instance.to_ascii_lowercase()).collect();
+        self.global_whole=self.media_connections.iter().filter(|c|c.scope.is_all()).map(|c|c.instance.to_ascii_lowercase()).collect();
+        self.global_selection_dirty=false;
+    }
+    fn revert_provider_membership(&mut self,id:&str){
+        if let Some(c)=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(id)){
+            self.global_selected.insert(id.to_owned());
+            if c.scope.is_all(){self.global_whole.insert(id.to_owned());}else{self.global_whole.remove(id);}
+        }else{self.global_selected.remove(id);self.global_whole.remove(id);}
+        self.global_selection_dirty=!self.provider_membership_changes().is_empty();
+    }
+    fn apply_provider_membership(&mut self)->anyhow::Result<usize>{
+        use disc_archive::media::{reconcile_services,ConnectionSettings,Scope,Service,ServiceRegistry};
+        if self.worker.is_some()||!self.burn_requests.is_empty()||self.provider_scope_drafts_pending(){
+            anyhow::bail!("Finish pending work and apply or discard provider scopes before changing membership");
+        }
+        let changes=self.provider_membership_changes().len();
+        if changes==0{self.reset_provider_membership();return Ok(0);}
+        self.stash_inline_tree();
+        let mut protected:std::collections::BTreeSet<String>=self.media_provenance.iter().map(|v|v.settings.instance.to_ascii_lowercase()).collect();
+        protected.extend(self.media_relocations.iter().map(|v|v.observed.settings.instance.to_ascii_lowercase()));
+        if let Some(path)=&self.project_path{
+            for c in &self.media_connections{
+                let id=c.instance.to_ascii_lowercase();
+                if !self.global_selected.contains(&id)&&disc_archive::media_inventory::has_instance_history(path,&id)?{protected.insert(id);}
+            }
+        }
+        // A missing registry cannot supply a new service, but does not
+        // prevent retaining or refining an existing project snapshot.
+        let empty=ServiceRegistry::default();
+        let registry=self.global_registry.as_ref().unwrap_or(&empty);
+        let (connections,trust)=reconcile_services(&self.media_connections,&self.media_http_trust,registry,&self.global_selected,&self.global_whole,&protected)?;
+        if connections!=self.media_connections||trust!=self.media_http_trust{
+            let old_trust=&self.media_http_trust;
+            self.inline_cache.retain(|_,cache|connections.contains(&cache.saved)&&trust.iter().any(|t|t.matches(&cache.saved))==old_trust.iter().any(|t|t.matches(&cache.saved)));
+            self.inline_expanded.retain(|id|connections.iter().any(|c|c.instance.eq_ignore_ascii_case(id)));
+            self.media_connections=connections;self.media_http_trust=trust;self.dirty=true;
+            self.source_check=None;self.combined_hold=None;self.hold_exclude=None;self.hold_selected.clear();self.pending_mapping=None;self.physical_summary=None;self.scope_comparison=None;
+            self.refresh_report=None;self.refresh_proposal=None;self.readiness=None;
+            self.media_queue.clear();
+            self.select_saved_media(ConnectionSettings{instance:String::new(),service:Service::Sonarr,base_url:String::new(),mappings:vec![],scope:Scope::All});
+        }
+        self.reset_provider_membership();
+        self.status=format!("Applied {changes} provider membership change(s) to project draft. Browse now; save before inventory review.");self.status_error=false;
+        Ok(changes)
+    }
     fn unified_source_tree_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        use disc_archive::media::{reconcile_services,Scope,ServiceRegistry};
+        use disc_archive::media::{Scope,ServiceRegistry};
         if !self.global_registry_attempted{self.reload_global_registry();}
         if self.worker.is_none(){self.stash_inline_tree();}
         let registry=self.global_registry.clone().unwrap_or_else(ServiceRegistry::default);
         let mut providers=std::collections::BTreeMap::new();
         for entry in &registry.services{providers.insert(entry.profile.instance.to_ascii_lowercase(),(entry.profile.service,entry.profile.instance.clone()));}
         for c in &self.media_connections{providers.insert(c.instance.to_ascii_lowercase(),(c.service,c.instance.clone()));}
-        if !self.global_selection_dirty{
-            self.global_selected=self.media_connections.iter().map(|c|c.instance.to_ascii_lowercase()).collect();
-            self.global_whole=self.media_connections.iter().filter(|c|c.scope.is_all()).map(|c|c.instance.to_ascii_lowercase()).collect();
-        }
-        let membership_editable=self.worker.is_none()&&!self.provider_scope_drafts_pending();
+        if !self.global_selection_dirty{self.reset_provider_membership();}
+        let membership_editable=self.worker.is_none()&&self.burn_requests.is_empty()&&!self.provider_scope_drafts_pending();
         let can_adopt=!self.dirty&&!self.initial_source_drafts_pending()&&self.worker.is_none()&&self.burn_requests.is_empty()&&self.project_revision.is_some()&&self.project_path.is_some();
         ui.horizontal_wrapped(|ui|{
             if ui.button("Configure services").clicked(){self.tab=14;}
@@ -3683,44 +3740,24 @@ impl Studio{
             }
 
             if self.global_selection_dirty{
-                let current_selected:std::collections::BTreeSet<_>=self.media_connections.iter().map(|c|c.instance.to_ascii_lowercase()).collect();
-                let current_whole:std::collections::BTreeSet<_>=self.media_connections.iter().filter(|c|c.scope.is_all()).map(|c|c.instance.to_ascii_lowercase()).collect();
-                if self.global_selected==current_selected&&self.global_whole==current_whole{self.global_selection_dirty=false;}
-            }
-            if self.global_selection_dirty{
-                ui.weak("Review selection before saving. Checked providers include their entire service; partial providers retain their saved scope. Scope changes require a new explicit review. Observed or archived providers cannot be removed here.");
-                ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(self.global_registry.is_some()&&!self.provider_scope_drafts_pending(),egui::Button::new("Apply provider selection")).clicked(){
-                        let result=(||->anyhow::Result<_>{
-                            let mut protected:std::collections::BTreeSet<String>=self.media_provenance.iter().map(|v|v.settings.instance.to_ascii_lowercase()).collect();
-                            protected.extend(self.media_relocations.iter().map(|v|v.observed.settings.instance.to_ascii_lowercase()));
-                            if let Some(path)=&self.project_path{
-                                for c in &self.media_connections{
-                                    let id=c.instance.to_ascii_lowercase();
-                                    if !self.global_selected.contains(&id)&&disc_archive::media_inventory::has_instance_history(path,&id)?{protected.insert(id);}
-                                }
-                            }
-                            reconcile_services(&self.media_connections,&self.media_http_trust,&registry,&self.global_selected,&self.global_whole,&protected)
-                        })();
-                        match result{
-                            Ok((connections,trust))=>{
-                                if connections!=self.media_connections||trust!=self.media_http_trust{
-                                    let old_trust=&self.media_http_trust;
-                                    self.inline_cache.retain(|_,cache|connections.contains(&cache.saved)&&trust.iter().any(|t|t.matches(&cache.saved))==old_trust.iter().any(|t|t.matches(&cache.saved)));
-                                    self.inline_expanded.retain(|id|connections.iter().any(|c|c.instance.eq_ignore_ascii_case(id)));
-                                    self.media_connections=connections;self.media_http_trust=trust;self.dirty=true;
-                                    self.source_check=None;self.combined_hold=None;self.hold_exclude=None;self.hold_selected.clear();self.pending_mapping=None;self.physical_summary=None;
-                                    self.refresh_report=None;self.refresh_proposal=None;self.readiness=None;
-                                    self.media_queue.clear();
-                                    self.select_saved_media(disc_archive::media::ConnectionSettings{instance:String::new(),service:disc_archive::media::Service::Sonarr,base_url:String::new(),mappings:vec![],scope:Scope::All});
-                                }
-                                self.global_selection_dirty=false;self.status="Provider selection applied to project draft. Browse now; save project before inventory review.".into();
-                            },
-                            Err(e)=>{self.status=format!("Cannot change services: {e}");self.status_error=true;}
-                        }
+                let changes=self.provider_membership_changes();
+                if changes.is_empty(){self.reset_provider_membership();}
+                else{
+                    ui.separator();ui.strong(format!("{} provider selection change(s)",changes.len()));
+                    ui.weak("Unchecked providers are removed from the project only if unused; existing partial scopes are preserved unless explicitly changed to entire service. No network requests or archive changes.");
+                    for (id,action) in changes{
+                        ui.push_id(("membership_change",&id),|ui|ui.horizontal_wrapped(|ui|{
+                            ui.label(format!("{id}: {action}"));
+                            if ui.add_enabled(membership_editable,egui::Button::new("Revert").small()).clicked(){self.revert_provider_membership(&id);}
+                        }));
                     }
-                    if ui.button("Cancel selection changes").clicked(){self.global_selection_dirty=false;}
-                });
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.add_enabled(membership_editable&&self.global_selection_dirty,primary_button(ui,"Apply provider selection")).clicked(){
+                            if let Err(e)=self.apply_provider_membership(){self.status=format!("Cannot change services: {e}");self.status_error=true;}
+                        }
+                        if ui.button("Discard selection changes").clicked(){self.reset_provider_membership();}
+                    });
+                }
             }
 
         // One contextual toolbar, never a second nested tree.
@@ -3856,13 +3893,13 @@ impl Studio{
                 egui::ScrollArea::vertical().id_salt("legacy_scope_original").max_height(140.).show(ui,|ui|{ui.monospace(&text);});
                 if ui.button("Copy original scope").clicked(){ui.ctx().copy_text(text);}
             });
-            if let Some(converted)=HierarchyRules::from_legacy_parent_ids(&saved.scope){
-                ui.weak("This legacy selection contains only explicit API parent IDs. It can be converted without changing which parents and files are selected. Applying the new scope still requires an explicit source check.");
-                if ui.button("Convert parent IDs to hierarchical draft").clicked(){self.media_hierarchy=Some(converted);}
-            }
-            if let Some(converted)=HierarchyRules::from_legacy_parent_paths(&saved){
-                ui.weak("These path filters have explicit API parents and no advertised-root intersection. Convert the same included/excluded paths into a draft; applying still requires an explicit source check.");
-                if ui.button("Convert parent-bound path filters to hierarchical draft").clicked(){self.media_hierarchy=Some(converted);}
+            // Construct potentially large converted rule maps only after
+            // an explicit click, not on every render of the provider toolbar.
+            if ui.button("Try equivalent hierarchical conversion").on_hover_text("Supported: explicit parent IDs, or parent-bound path filters without advertised-root intersections. Other legacy selections remain unchanged.").clicked(){
+                match HierarchyRules::from_legacy_parent_ids(&saved.scope).or_else(||HierarchyRules::from_legacy_parent_paths(&saved)){
+                    Some(converted)=>{self.media_hierarchy=Some(converted);self.media_result_status="Equivalent draft prepared; apply explicitly and check sources again.".into();}
+                    None=>{self.media_result_status="No exact conversion available. Retain the legacy scope or explicitly create and compare a replacement draft.".into();}
+                }
             }
             if ui.button("Start replacement hierarchical draft").on_hover_text("This starts an empty replacement, not a conversion. Existing observations and archive assignments remain unchanged.").clicked(){self.media_hierarchy=Some(HierarchyRules::new(false));}
             if ui.button("Inspect legacy selection").clicked(){self.inline_expanded.remove(&id);self.inline_cache.remove(&id);self.library_inline_id=None;self.media_scope_open=true;self.tab=13;return;}
@@ -4767,6 +4804,46 @@ mod redesigned_workspace_smoke_tests{
         assert!(!s.global_http);assert!(s.global_edit_id.is_none());assert!(s.worker.is_none());assert!(!s.dirty);
         assert_eq!(s.media_connections,vec![old.clone()]);assert_eq!(s.media_http_trust,vec![HttpTrust::for_connection(&old)]);
         assert_eq!(s.tab,14);
+    }
+    #[test]
+    fn membership_draft_revert_and_apply_preserve_exact_saved_scope(){
+        use disc_archive::media::{ConnectionSettings,Scope,Service,HttpTrust,RegisteredService,ServiceRegistry};
+        let mut s=Studio::default();
+        let old=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"http://old.invalid".into(),scope:Scope::Selected{roots:vec![],parent_ids:vec![7]},mappings:vec![]};
+        let mut added=old.clone();added.instance="music".into();added.service=Service::Lidarr;added.base_url="https://new.invalid".into();added.scope=Scope::All;
+        let mut registry=ServiceRegistry::default();registry.upsert(RegisteredService::from_connection(&added),false).unwrap();
+        s.global_registry=Some(registry);
+        s.media_connections=vec![old.clone()];s.media_http_trust=vec![HttpTrust::for_connection(&old)];
+        s.activate_inline_tree(old.clone());s.stash_inline_tree();
+        s.reset_provider_membership();
+        s.global_whole.insert("tv".into());s.global_selected.insert("music".into());s.global_whole.insert("music".into());s.global_selection_dirty=true;
+        assert_eq!(s.provider_membership_changes(),vec![("tv".into(),"Select entire service"),("music".into(),"Add entire service")]);
+        s.revert_provider_membership("tv");
+        assert!(!s.global_whole.contains("tv"));assert!(s.global_selection_dirty);
+        assert_eq!(s.apply_provider_membership().unwrap(),1);
+        assert_eq!(s.media_connections,vec![old.clone(),added.clone()]);
+        assert_eq!(s.media_http_trust,vec![HttpTrust::for_connection(&old)]);assert_eq!(s.inline_cache["tv"].saved,old);
+        assert!(s.dirty);assert!(!s.global_selection_dirty);assert!(s.worker.is_none());
+        assert_eq!(s.apply_provider_membership().unwrap(),0);
+        s.global_registry=None;s.global_selected.remove("music");s.global_whole.remove("music");s.global_selection_dirty=true;
+        assert_eq!(s.apply_provider_membership().unwrap(),1);assert_eq!(s.media_connections,vec![old]);
+    }
+    #[test]
+    fn membership_draft_refuses_observed_provider_removal_atomically(){
+        use disc_archive::media::{ConnectionSettings,Scope,Service,ServiceRegistry};
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("membership.json.das");
+        let old=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://old.invalid".into(),scope:Scope::All,mappings:vec![]};
+        let mut p=disc_archive::project::Project::default();p.media_connections=vec![old.clone()];
+        disc_archive::project::create_managed(&path,&p).unwrap();
+        let (_,rev)=disc_archive::project::load_revision(&path).unwrap();
+        let _attempt=disc_archive::media_inventory::begin(&path,&rev,&old).unwrap();
+        let before=std::fs::read(&path).unwrap();
+        let mut s=Studio::default();s.media_connections=vec![old.clone()];s.global_registry=Some(ServiceRegistry::default());s.project_path=Some(path.clone());s.project_revision=Some(rev);
+        s.reset_provider_membership();s.global_selected.clear();s.global_whole.clear();s.global_selection_dirty=true;
+        assert!(s.apply_provider_membership().is_err());assert_eq!(s.media_connections,vec![old.clone()]);
+        assert!(!s.dirty);assert!(s.global_selection_dirty);assert_eq!(std::fs::read(&path).unwrap(),before);
+        assert!(disc_archive::media_inventory::has_instance_history(&path,"tv").unwrap());
+        s.revert_provider_membership("tv");assert!(!s.global_selection_dirty);assert_eq!(s.apply_provider_membership().unwrap(),0);
     }
     #[test]
     fn scope_drafts_apply_atomically_across_providers(){
