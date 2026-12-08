@@ -9,6 +9,26 @@ struct SourceCheckRow{instance:String,state:&'static str,counts:Option<disc_arch
 impl SourceCheckRow{
     fn complete(&self)->bool{self.state=="Complete"&&self.counts.as_ref().is_some_and(|c|c.blocked==0)}
 }
+// UI-only cache; invalidated on every inventory replacement, even if
+// the next inventory has the same length and search text.
+#[derive(Default)]
+struct InventoryFilter{
+    query:String,
+    rows:Vec<usize>,
+}
+impl InventoryFilter{
+    fn refresh(&mut self,files:&[disc_archive::Entry],query:&str){
+        let query=query.to_lowercase();
+        if self.query==query{return;}
+        self.rows.clear();
+        if !query.is_empty(){
+            self.rows.extend(files.iter().enumerate().filter_map(|(index,f)|f.archive.to_lowercase().contains(&query).then_some(index)));
+        }
+        self.query=query;
+    }
+    fn count(&self,len:usize)->usize{if self.query.is_empty(){len}else{self.rows.len()}}
+    fn index(&self,row:usize)->usize{if self.query.is_empty(){row}else{self.rows[row]}}
+}
 struct HistoryUpdate{
     snapshot:disc_archive::jobs::Snapshot,
     catalog:Result<disc_archive::catalog::RecordedSummary,String>,
@@ -325,7 +345,7 @@ struct Studio {
     burn_passes:std::collections::BTreeMap<String,Vec<disc_archive::progress::PassSample>>,
     burn_meters:std::collections::BTreeMap<String,disc_archive::progress::Snapshot>,
     pattern:String, move_path:String, destination:usize, search:String, planner_folder:Option<String>, tab:usize,
-    inventory_stale:bool, inventory_search:String, duplicate_groups:Vec<Vec<String>>, dirty:bool, close_prompt:bool, exit_authorized:bool,
+    inventory_stale:bool, inventory_search:String, inventory_filter:InventoryFilter, duplicate_groups:Vec<Vec<String>>, dirty:bool, close_prompt:bool, exit_authorized:bool,
     project_name:String, project_path:Option<PathBuf>, project_revision:Option<String>, autosave_due:Option<std::time::Instant>, autosave_blocked:bool, status_error:bool,
     prepared_images:Vec<PathBuf>, image_disc:usize, image_receipt:Option<disc_archive::image::ImageReceipt>, verify_receipt:Option<disc_archive::image::VerificationReceipt>, image_path:Option<PathBuf>, manifest_path:Option<PathBuf>,
     recorded_catalog:Option<Result<disc_archive::catalog::RecordedSummary,String>>, recorded_term:String, recorded_rows:Vec<disc_archive::catalog::RecordedFile>, recorded_query:Option<String>, recorded_offset:usize, recorded_next:bool,
@@ -335,7 +355,7 @@ struct Studio {
 impl Default for Studio {
     fn default()->Self{Self{picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),copy_right_button_held:false,source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
-        worker:None,activity:None,activity_started:None,media_cancel:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
+        worker:None,activity:None,activity_started:None,media_cancel:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),inventory_filter:InventoryFilter::default(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
 fn caps(text:&str)->anyhow::Result<Vec<u64>> {let v=text.split(',').map(|s|s.trim().parse::<u64>()).collect::<Result<Vec<_>,_>>()?;Ok(v)}
 fn save_new<T:serde::Serialize>(path:PathBuf,value:&T)->anyhow::Result<()>{
@@ -576,6 +596,21 @@ impl Studio{
             self.sources.push(p);self.source_changed();
         }
     }
+    fn replace_inventory(&mut self,inventory:Option<Inventory>){
+        self.inventory=inventory;
+        self.inventory_filter=InventoryFilter::default();
+    }
+    fn initial_review_ready(&self)->bool{
+        if self.plan.is_some()||self.media_connections.is_empty()||self.dirty||self.initial_source_drafts_pending()
+            ||self.project_path.is_none()||self.project_revision.is_none()||self.worker.is_some()
+            ||!self.burn_requests.is_empty()||!self.mixed_local_ready(){return false;}
+        let Some((revision,rows))=&self.source_check else{return false;};
+        if self.project_revision.as_ref()!=Some(revision)||rows.len()!=self.media_connections.len(){return false;}
+        // Exact provider membership, not just a matching number of rows.
+        // Complete observations with file issues are eligible for the
+        // explicit metadata review, which can produce an actionable hold.
+        self.media_connections.iter().all(|c|rows.iter().filter(|row|row.instance==c.instance&&row.state=="Complete"&&row.counts.is_some()).count()==1)
+    }
     fn inventory_ready(&self)->bool{
         !self.inventory_stale&&self.inventory.as_ref().is_some_and(|i|!i.files.is_empty()&&i.errors.is_empty())
     }
@@ -763,12 +798,12 @@ impl Studio{
                     self.apply_work(*opened);
                     self.apply_work(*checked);
                 }
-                Work::MixedInventory(i)=>{self.inventory=Some(i);self.inventory_stale=false;self.dirty=true;self.status="Mixed inventory reconstructed; existing plan and media entries retained".into();},
-                Work::Inventory(i)=>{if !self.media_appended.is_empty(){self.status="Folder-only inventory replacement is blocked while explicit media additions exist. Use refresh or reopen the saved project.".into();self.status_error=true;}else{self.status=format!("Scanned {} files; {} exclusions; {} errors",i.files.len(),i.excluded.len(),i.errors.len());self.inventory=Some(i);self.plan=None;self.comparison.clear();self.duplicate_groups.clear();self.inventory_stale=false;self.dirty=true;self.tab=0;}}
+                Work::MixedInventory(i)=>{self.replace_inventory(Some(i));self.inventory_stale=false;self.dirty=true;self.status="Mixed inventory reconstructed; existing plan and media entries retained".into();},
+                Work::Inventory(i)=>{if !self.media_appended.is_empty(){self.status="Folder-only inventory replacement is blocked while explicit media additions exist. Use refresh or reopen the saved project.".into();self.status_error=true;}else{self.status=format!("Scanned {} files; {} exclusions; {} errors",i.files.len(),i.excluded.len(),i.errors.len());self.replace_inventory(Some(i));self.plan=None;self.comparison.clear();self.duplicate_groups.clear();self.inventory_stale=false;self.dirty=true;self.tab=0;}}
                 Work::Plan(p)=>{self.status=format!("{} discs; {} unassigned files",p.discs.len(),p.oversized.len());self.selected=p.discs.first().map(|d|d.number);self.planner_folder=None;self.move_path.clear();self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.plan=Some(p);self.comparison.clear();self.dirty=true;self.tab=1;}
                 Work::Comparison(v)=>{self.comparison=v;self.status="Comparison complete".into();self.tab=2;}
                 Work::Duplicates(v)=>{self.status=format!("{} duplicate groups",v.len());self.duplicate_groups=v;self.tab=4;}
-                Work::Project(path,p,history,revision,catalog)=>{let mapping_repaired=matches!(self.status.as_str(),"Adopting project path mappings"|"Replacing unused provider endpoint");let endpoint_replaced=self.status=="Replacing unused provider endpoint";let preserve_browse=matches!(self.status.as_str(),"Creating managed project"|"Creating and checking selected sources")&&self.sources==p.sources&&self.source_selection==p.source_selection&&self.media_connections==p.media_connections&&self.media_http_trust==p.media_http_trust;self.source_check=None;self.combined_hold=None;self.hold_exclude=None;self.hold_selected.clear();self.pending_mapping=None;self.physical_summary=None;self.hold_filter.clear();self.readiness=None;self.diagnostic_file.clear();self.diagnostic_report=None;self.apply_planned_catalog(catalog);self.prepared_images=p.prepared_images.clone();self.recorded_catalog=None;self.recorded_rows.clear();self.recorded_query=None;self.recorded_offset=0;self.recorded_next=false;self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;self.image_receipt=None;self.verify_receipt=None;self.image_path=None;self.manifest_path=None;self.history_link=p.recording_history.clone();self.journal_path=None;self.jobs.clear();self.history_records.clear();self.history_error=None;self.burn_requests.clear();self.invalidate_burn_preview();match history{Ok(Some(snapshot))=>self.apply_history(snapshot),Ok(None)=>{},Err(e)=>self.history_error=Some(e)}self.project_path=Some(path);self.storage=p.storage;self.storage_report=None;self.planning_recorder=None;self.follow_media=false;self.auto_replan_media=false;self.media_checked=None;self.media_message.clear();self.project_name=p.name;self.sources=p.sources;self.refreshable_sources=p.refreshable_sources;self.subtree_refresh=p.subtree_refresh;self.source_selection=p.source_selection;self.folder_tree=None;self.folder_collapsed.clear();self.folder_visible.clear();self.manual_archive=p.manual_archive;self.media_connections=p.media_connections;self.library_inline_id=None;if !preserve_browse{self.picker_focus=None;self.inline_expanded.clear();self.inline_cache.clear();self.local_browser_roots.clear();self.local_browser_cache.clear();self.local_browser_open.clear();self.invalidate_local_picker();self.source_groups_collapsed.clear();}self.global_selected.clear();self.global_whole.clear();self.global_selection_dirty=false;self.media_http_trust=p.media_http_trust;self.media_retry_seconds=p.media_retry_seconds;self.media_config_open=false;self.media_remove_confirm=false;self.media_scope_open=false;self.media_hierarchy=None;self.media_appended=p.media_appended;self.media_provenance=p.media_provenance;self.media_relocations=p.media_relocations;self.media_version_instance_reset();self.media_instance.clear();self.media_url.clear();self.media_mappings.clear();self.media_scope_all=true;self.media_scope_roots.clear();self.media_scope_ids.clear();self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;self.media_tree_rows.clear();self.media_tree_visible.clear();self.media_tree_collapsed.clear();self.media_parent_trees.clear();self.media_parent_collapsed.clear();self.rebuild_media_tree();self.media_library=None;self.media_unified_rows.clear();self.media_library_page=0;self.media_preview.clear();self.media_http=false;self.media_delete=false;self.media_result=None;self.media_result_stale=false;self.media_result_status.clear();self.media_result_filter.clear();self.media_result_page=0;self.media_observation_id=None;self.media_unresolved.clear();self.media_history.clear();self.media_queue.clear();self.media_audit.clear();self.media_audit_page=0;self.media_version_review=None;self.media_version_proposal=None;self.media_version_confirm=false;self.media_selected.clear();self.media_show_ack=false;self.media_change_page=0;self.media_match=None;self.media_proposal=None;self.media_apply_confirm=false;self.media_ack_confirm=false;self.manual_confirm=false;self.refresh_report=None;self.refresh_proposal=None;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.inventory=p.inventory;self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if matches!(self.status.as_str(),"Recording external archive declarations"|"Undoing external archive declaration"|"Adopting project path mappings"|"Replacing unused provider endpoint"){0}else if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status=if let Some(error)=&self.history_error{self.status_error=true;format!("Project opened; linked recording history unavailable: {error}")}else if endpoint_replaced{"Unused provider endpoint replaced; review the new selection and explicitly check sources. No credential transferred.".into()}else if mapping_repaired{"Project mappings updated; prior evidence retained. Explicitly check the new mapping before reviewing.".into()}else{"Project opened".into()};}
+                Work::Project(path,p,history,revision,catalog)=>{let mapping_repaired=matches!(self.status.as_str(),"Adopting project path mappings"|"Replacing unused provider endpoint");let endpoint_replaced=self.status=="Replacing unused provider endpoint";let preserve_browse=matches!(self.status.as_str(),"Creating managed project"|"Creating and checking selected sources")&&self.sources==p.sources&&self.source_selection==p.source_selection&&self.media_connections==p.media_connections&&self.media_http_trust==p.media_http_trust;self.source_check=None;self.combined_hold=None;self.hold_exclude=None;self.hold_selected.clear();self.pending_mapping=None;self.physical_summary=None;self.hold_filter.clear();self.readiness=None;self.diagnostic_file.clear();self.diagnostic_report=None;self.apply_planned_catalog(catalog);self.prepared_images=p.prepared_images.clone();self.recorded_catalog=None;self.recorded_rows.clear();self.recorded_query=None;self.recorded_offset=0;self.recorded_next=false;self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;self.image_receipt=None;self.verify_receipt=None;self.image_path=None;self.manifest_path=None;self.history_link=p.recording_history.clone();self.journal_path=None;self.jobs.clear();self.history_records.clear();self.history_error=None;self.burn_requests.clear();self.invalidate_burn_preview();match history{Ok(Some(snapshot))=>self.apply_history(snapshot),Ok(None)=>{},Err(e)=>self.history_error=Some(e)}self.project_path=Some(path);self.storage=p.storage;self.storage_report=None;self.planning_recorder=None;self.follow_media=false;self.auto_replan_media=false;self.media_checked=None;self.media_message.clear();self.project_name=p.name;self.sources=p.sources;self.refreshable_sources=p.refreshable_sources;self.subtree_refresh=p.subtree_refresh;self.source_selection=p.source_selection;self.folder_tree=None;self.folder_collapsed.clear();self.folder_visible.clear();self.manual_archive=p.manual_archive;self.media_connections=p.media_connections;self.library_inline_id=None;if !preserve_browse{self.picker_focus=None;self.inline_expanded.clear();self.inline_cache.clear();self.local_browser_roots.clear();self.local_browser_cache.clear();self.local_browser_open.clear();self.invalidate_local_picker();self.source_groups_collapsed.clear();}self.global_selected.clear();self.global_whole.clear();self.global_selection_dirty=false;self.media_http_trust=p.media_http_trust;self.media_retry_seconds=p.media_retry_seconds;self.media_config_open=false;self.media_remove_confirm=false;self.media_scope_open=false;self.media_hierarchy=None;self.media_appended=p.media_appended;self.media_provenance=p.media_provenance;self.media_relocations=p.media_relocations;self.media_version_instance_reset();self.media_instance.clear();self.media_url.clear();self.media_mappings.clear();self.media_scope_all=true;self.media_scope_roots.clear();self.media_scope_ids.clear();self.media_scope_paths.clear();self.media_scope_excluded.clear();self.media_scope_empty=false;self.media_tree_rows.clear();self.media_tree_visible.clear();self.media_tree_collapsed.clear();self.media_parent_trees.clear();self.media_parent_collapsed.clear();self.rebuild_media_tree();self.media_library=None;self.media_unified_rows.clear();self.media_library_page=0;self.media_preview.clear();self.media_http=false;self.media_delete=false;self.media_result=None;self.media_result_stale=false;self.media_result_status.clear();self.media_result_filter.clear();self.media_result_page=0;self.media_observation_id=None;self.media_unresolved.clear();self.media_history.clear();self.media_queue.clear();self.media_audit.clear();self.media_audit_page=0;self.media_version_review=None;self.media_version_proposal=None;self.media_version_confirm=false;self.media_selected.clear();self.media_show_ack=false;self.media_change_page=0;self.media_match=None;self.media_proposal=None;self.media_apply_confirm=false;self.media_ack_confirm=false;self.manual_confirm=false;self.refresh_report=None;self.refresh_proposal=None;self.extensions=p.extensions.join(",");self.exclusions=p.exclusions.join("\n");self.hash=p.hash;self.capacities=p.capacities.iter().map(u64::to_string).collect::<Vec<_>>().join(",");self.reserve=p.reserve.to_string();self.strategy=p.strategy;self.pattern=p.naming_pattern;self.replace_inventory(p.inventory);self.plan=p.plan;self.selected=self.plan.as_ref().and_then(|p|p.discs.first()).map(|d|d.number);self.comparison.clear();self.duplicate_groups.clear();self.planner_folder=None;self.move_path.clear();self.tab=if matches!(self.status.as_str(),"Recording external archive declarations"|"Undoing external archive declaration"|"Adopting project path mappings"|"Replacing unused provider endpoint"){0}else if self.plan.is_some(){1}else{0};self.inventory_stale=false;self.dirty=false;self.status=if let Some(error)=&self.history_error{self.status_error=true;format!("Project opened; linked recording history unavailable: {error}")}else if endpoint_replaced{"Unused provider endpoint replaced; review the new selection and explicitly check sources. No credential transferred.".into()}else if mapping_repaired{"Project mappings updated; prior evidence retained. Explicitly check the new mapping before reviewing.".into()}else{"Project opened".into()};}
                 Work::Saved(path,revision,catalog)=>{self.source_check=None;self.combined_hold=None;self.hold_exclude=None;self.hold_selected.clear();self.pending_mapping=None;self.physical_summary=None;self.readiness=None;self.media_queue.clear();self.media_selected.clear();self.media_proposal=None;self.media_version_review=None;self.media_version_proposal=None;self.media_version_confirm=false;self.media_apply_confirm=false;self.media_ack_confirm=false;self.media_http=false;self.media_delete=false;self.media_result_stale=true;self.refresh_report=None;self.refresh_proposal=None;self.apply_planned_catalog(catalog);self.status=format!("Project saved: {}",path.display());self.project_path=Some(path);self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;self.dirty=false;}
                 Work::RefreshProposal(proposal)=>{self.status=format!("Reviewed additions: {} files, {} new discs; nothing saved",proposal.additions.len(),proposal.new_discs.len());self.refresh_proposal=Some(proposal);},
                 Work::FolderTree(root,rows)=>{if self.sources.contains(&root){
@@ -785,7 +820,7 @@ impl Studio{
                 }
                 Work::SourceChildren(root,children)=>{self.local_browser_cache.insert(root.clone(),children);self.local_browser_open.insert(root);self.invalidate_local_picker();self.status="Source branch inspected; archive sources unchanged".into();},
                 Work::InitialSourcesPrepared(revision,inventory,catalog,rows)=>{
-                    self.inventory=Some(inventory);self.inventory_stale=false;self.hash=true;self.dirty=false;
+                    self.replace_inventory(Some(inventory));self.inventory_stale=false;self.hash=true;self.dirty=false;
                     self.source_check=Some((revision.clone(),rows.clone()));
                     self.project_revision=Some(revision);self.autosave_due=None;self.autosave_blocked=false;
                     self.apply_planned_catalog(catalog);self.media_result_stale=true;self.media_queue.clear();self.media_selected.clear();
@@ -2117,8 +2152,7 @@ impl Studio{
         let ready=self.inventory_ready();
         if self.plan.is_none()&&!self.media_connections.is_empty(){
             let report=self.source_check.as_ref().filter(|(revision,_)|self.project_revision.as_ref()==Some(revision)).map(|(_,rows)|rows.clone());
-            let checks_ready=report.as_ref().is_some_and(|rows|rows.len()==self.media_connections.len()&&rows.iter().all(|row|row.state=="Complete"&&row.counts.is_some()));
-            let can_review=!self.dirty&&!self.initial_source_drafts_pending()&&self.project_path.is_some()&&self.project_revision.is_some()&&self.worker.is_none()&&self.burn_requests.is_empty()&&self.mixed_local_ready()&&checks_ready;
+            let can_review=self.initial_review_ready();
             ui.group(|ui|{
                 ui.strong("Initial mixed-source review");
                 let can_scan=self.project_path.is_some()&&self.project_revision.is_some()&&self.worker.is_none()&&self.burn_requests.is_empty()&&!self.initial_source_drafts_pending();
@@ -2208,14 +2242,11 @@ impl Studio{
             });
             if i.files.iter().any(|f|f.sha256.is_none()){ui.label("For duplicate review, scan with file checksums enabled.");}
             ui.add(egui::TextEdit::singleline(&mut self.inventory_search).hint_text("Search archive paths").desired_width(340.0));
-            let filter=self.inventory_search.to_lowercase();
-            // Unfiltered inventory is already indexed; do not allocate a
-            // full vector of references on every GUI frame just to show rows.
-            let visible=(!filter.is_empty()).then(||i.files.iter().filter(|f|f.archive.to_lowercase().contains(&filter)).collect::<Vec<_>>());
-            let count=visible.as_ref().map_or(i.files.len(),|rows|rows.len());
+            self.inventory_filter.refresh(&i.files,&self.inventory_search);
+            let count=self.inventory_filter.count(i.files.len());
             ui.label(format!("{count} matching files"));
             egui::ScrollArea::vertical().id_salt("inventory").max_height(350.).show_rows(ui,30.,count,|ui,range|{
-                for j in range{let f=visible.as_ref().map_or_else(||&i.files[j],|rows|rows[j]);copyable_label(ui,format!("{}  |  {}",f.archive,gb(f.bytes)));}
+                for j in range{let f=&i.files[self.inventory_filter.index(j)];copyable_label(ui,format!("{}  |  {}",f.archive,gb(f.bytes)));}
             });
             ui.collapsing("Excluded paths",|ui|{
                 egui::ScrollArea::vertical().id_salt("exclusions").max_height(180.).show_rows(ui,30.,i.excluded.len(),|ui,range|{for j in range{ui.label(&i.excluded[j]);}});
@@ -4711,6 +4742,40 @@ mod redesigned_workspace_smoke_tests{
         s.stash_inline_tree();
         assert!(s.inline_expanded.is_empty());assert!(s.provider_scope_drafts_pending());assert!(s.initial_source_drafts_pending());
         s.inline_cache.clear();assert!(!s.provider_scope_drafts_pending());
+    }
+    #[test]
+    fn inventory_filter_caches_query_and_invalidates_same_length_replacement(){
+        let mut s=Studio::default();
+        let entry=|name:&str|disc_archive::Entry{source:PathBuf::from(name),archive:name.into(),bytes:1,sha256:None};
+        let files=(0..20_000).map(|i|entry(&format!("Series/{i}.mkv"))).collect::<Vec<_>>();
+        s.replace_inventory(Some(Inventory{files,..Default::default()}));
+        let start=std::time::Instant::now();
+        s.inventory_filter.refresh(&s.inventory.as_ref().unwrap().files,"SERIES/19");
+        let first=start.elapsed();
+        assert_eq!(s.inventory_filter.count(20_000),1111);
+        let start=std::time::Instant::now();
+        for _ in 0..1000{s.inventory_filter.refresh(&s.inventory.as_ref().unwrap().files,"series/19");assert_eq!(s.inventory_filter.index(0),19);}
+        println!("INVENTORY_FILTER_MEASUREMENT rows=20000 first_us={} cached_1000_us={}",first.as_micros(),start.elapsed().as_micros());
+        s.replace_inventory(Some(Inventory{files:(0..20_000).map(|i|entry(&format!("Other/{i}.mkv"))).collect(),..Default::default()}));
+        s.inventory_filter.refresh(&s.inventory.as_ref().unwrap().files,"series/19");
+        assert_eq!(s.inventory_filter.count(20_000),0);
+        s.inventory_filter.refresh(&s.inventory.as_ref().unwrap().files,"");
+        assert_eq!(s.inventory_filter.count(20_000),20_000);assert_eq!(s.inventory_filter.index(19_999),19_999);
+    }
+    #[test]
+    fn initial_review_action_requires_exact_complete_saved_membership(){
+        let mut s=Studio::default();
+        let c=disc_archive::media::ConnectionSettings{instance:"tv".into(),service:disc_archive::media::Service::Sonarr,base_url:"https://example.invalid".into(),scope:disc_archive::media::Scope::All,mappings:vec![]};
+        s.media_connections=vec![c];s.project_path=Some("fixture.json.das".into());s.project_revision=Some("rev".into());
+        let row=SourceCheckRow{instance:"tv".into(),state:"Complete",counts:Some(disc_archive::media_inventory::SourceCounts{files:1,bytes:1,ready:0,blocked:1,changes:0}),detail:String::new()};
+        assert!(!s.initial_review_ready());
+        s.source_check=Some(("old".into(),vec![row.clone()]));assert!(!s.initial_review_ready());
+        s.source_check=Some(("rev".into(),vec![row.clone()]));assert!(s.initial_review_ready());
+        s.dirty=true;assert!(!s.initial_review_ready());s.dirty=false;
+        s.global_selection_dirty=true;assert!(!s.initial_review_ready());s.global_selection_dirty=false;
+        s.source_check.as_mut().unwrap().1[0].instance="other".into();assert!(!s.initial_review_ready());
+        s.source_check.as_mut().unwrap().1[0]=row;
+        s.source_check.as_mut().unwrap().1[0].state="Stale";assert!(!s.initial_review_ready());
     }
     #[test]
     fn choosing_browser_parent_consolidates_unprotected_descendants_only(){
