@@ -1117,7 +1117,53 @@ mod tests{
         assert_eq!(hold.rows.len(),1);assert_eq!(hold.rows[0].selection.file_id,total);
         assert!(hold.rows[0].evidence.is_none());assert_eq!(std::fs::read(&project).unwrap(),before);
     }
+    // Windows process counters are lifetime high-water marks, not allocator
+    // estimates. Isolate the existing synthetic test from the other parallel
+    // tests in a child of the same harness; run the workload only once.
+    #[cfg(windows)]
+    fn batch_memory_sample(stage:&str){
+        #[repr(C)]
+        struct Counters{
+            cb:u32,page_fault_count:u32,peak_working_set:usize,working_set:usize,
+            quota_peak_paged_pool:usize,quota_paged_pool:usize,
+            quota_peak_nonpaged_pool:usize,quota_nonpaged_pool:usize,
+            pagefile:usize,peak_pagefile:usize,
+        }
+        #[link(name="kernel32")]
+        extern "system"{fn GetCurrentProcess()->*mut std::ffi::c_void;}
+        #[link(name="psapi")]
+        extern "system"{fn GetProcessMemoryInfo(process:*mut std::ffi::c_void,counters:*mut Counters,size:u32)->i32;}
+        let mut counters=Counters{cb:std::mem::size_of::<Counters>() as u32,page_fault_count:0,
+            peak_working_set:0,working_set:0,quota_peak_paged_pool:0,quota_paged_pool:0,
+            quota_peak_nonpaged_pool:0,quota_nonpaged_pool:0,pagefile:0,peak_pagefile:0};
+        let size=counters.cb;
+        // The current-process pseudo-handle requires no CloseHandle.
+        let ok=unsafe{GetProcessMemoryInfo(GetCurrentProcess(),&mut counters,size)};
+        assert_ne!(ok,0,"Process memory query failed: {}",std::io::Error::last_os_error());
+        assert!(counters.working_set>0&&counters.peak_working_set>=counters.working_set);
+        println!("FULL_BATCH_MEMORY stage={stage} working_set_bytes={} lifetime_peak_working_set_bytes={} pagefile_bytes={} lifetime_peak_pagefile_bytes={}",
+            counters.working_set,counters.peak_working_set,counters.pagefile,counters.peak_pagefile);
+    }
+    #[cfg(not(windows))]
+    fn batch_memory_sample(_stage:&str){}
     #[test]fn full_batch_capacity_measurement(){
+        #[cfg(windows)]
+        {
+            const CHILD:&str="DAS_TEST_FULL_BATCH_MEMORY_CHILD";
+            if std::env::var_os(CHILD).is_none(){
+                let output=std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact","media_append::tests::full_batch_capacity_measurement","--nocapture","--test-threads=1"])
+                    .env(CHILD,"1").output().unwrap();
+                let stdout=String::from_utf8_lossy(&output.stdout);
+                println!("{stdout}");
+                eprintln!("{}",String::from_utf8_lossy(&output.stderr));
+                assert!(output.status.success(),"Isolated full-batch test failed");
+                assert!(stdout.contains("FULL_BATCH_MEMORY stage=after_apply_validation")&&stdout.contains("test result: ok. 1 passed"),
+                    "Isolated harness did not execute the expected test");
+                return;
+            }
+        }
+        batch_memory_sample("before_fixture");
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
         let media=root.join("media");std::fs::create_dir(&media).unwrap();
         let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
@@ -1131,8 +1177,10 @@ mod tests{
         let attempt=inv::begin(&project,&rev,&c).unwrap();
         inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
         let before=std::fs::read(&project).unwrap();
+        batch_memory_sample("before_proposal");
         let start=std::time::Instant::now();
         let CombinedReview::Ready(proposal)=review_all_saved_scopes(&project,&rev,None).unwrap() else{panic!("distinct full batch held");};
+        batch_memory_sample("after_proposal");
         assert_eq!(proposal.additions.len(),MAX_BATCH);
         println!("FULL_BATCH_MEASUREMENT candidates={} elapsed_ms={}",MAX_BATCH,start.elapsed().as_millis());
         assert_eq!(std::fs::read(&project).unwrap(),before);
@@ -1142,7 +1190,9 @@ mod tests{
         invalid.selections.push(invalid.selections[0].clone());
         assert!(apply(&project,&invalid).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
         drop(invalid);
+        batch_memory_sample("before_apply");
         let start=std::time::Instant::now();let next=apply(&project,&proposal).unwrap();
+        batch_memory_sample("after_apply");
         let saved=crate::project::load(&project).unwrap();
         assert_eq!(saved.media_appended.len(),MAX_BATCH);assert_eq!(saved.media_provenance,proposal.provenance);
         assert_eq!(saved.inventory.as_ref().unwrap().files.len(),MAX_BATCH);
@@ -1150,6 +1200,7 @@ mod tests{
         assert!(saved.recording_history.as_ref().unwrap().snapshot().unwrap().records.is_empty());
         assert_eq!(crate::project::load_revision(&project).unwrap().1,next);
         println!("FULL_BATCH_APPLY_MEASUREMENT candidates={} elapsed_ms={}",MAX_BATCH,start.elapsed().as_millis());
+        batch_memory_sample("after_apply_validation");
     }
     #[test]fn duplicate_across_old_batch_boundary_holds_both(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();

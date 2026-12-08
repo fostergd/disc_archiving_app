@@ -2122,7 +2122,8 @@ impl Studio{
             ui.group(|ui|{
                 ui.strong("Initial mixed-source review");
                 let can_scan=self.project_path.is_some()&&self.project_revision.is_some()&&self.worker.is_none()&&self.burn_requests.is_empty()&&!self.initial_source_drafts_pending();
-                if ui.add_enabled(can_scan,primary_button(ui,"Scan and check selected sources").min_size(egui::vec2(200.,36.))).clicked(){self.prepare_initial_sources(ctx);}
+                let scan_button=if can_review{egui::Button::new("Scan and check selected sources again")}else{primary_button(ui,"Scan and check selected sources")};
+                if ui.add_enabled(can_scan,scan_button.min_size(egui::vec2(200.,36.))).clicked(){self.prepare_initial_sources(ctx);}
                 ui.weak("Scans local selections, saves the project and explicitly checks each configured provider. No plan is applied.");
                 if self.initial_source_drafts_pending(){ui.weak("Apply or discard all provider selection drafts first.");}
                 if self.project_path.is_none(){ui.weak("A managed saved project is required for inventory observations and plan review. Browsing does not require a saved project.");}
@@ -2160,7 +2161,8 @@ impl Studio{
                     }
                 }
                 ui.weak(format!("Review all saved sources uses complete saved observations without contacting services or applying a plan. Metadata preflight supports up to {} files; checksum and plan transactions remain limited to {} candidates. File issues are listed before checksums; failed or stale checks must be repeated.",disc_archive::media_append::MAX_PREFLIGHT,disc_archive::media_append::MAX_BATCH));
-                if ui.add_enabled(can_review,egui::Button::new("Review all saved sources")).clicked(){
+                let review_button=if can_review{primary_button(ui,"Review all saved sources")}else{egui::Button::new("Review all saved sources")};
+                if ui.add_enabled(can_review,review_button).clicked(){
                     if let (Some(path),Some(rev))=(self.project_path.clone(),self.project_revision.clone()){
                         self.media_proposal=None;self.media_apply_confirm=false;self.combined_hold=None;self.hold_selected.clear();self.hold_exclude=None;
                         let shared=self.shared_history_path.clone();
@@ -2198,8 +2200,8 @@ impl Studio{
             if i.errors.len()>20{ui.label("Save inventory for the complete error report.");}
             ui.horizontal_wrapped(|ui|{
                 if self.plan.is_none()&&!self.media_connections.is_empty(){
-                    if ui.add_enabled(ready,egui::Button::new("Review local + media sources").min_size(egui::vec2(200.0,36.0))).clicked(){self.tab=13;}
-                    ui.weak("Save the local scan, then check media changes, select files and review the combined initial disc plan.");
+                    if ui.add_enabled(ready,egui::Button::new("Detailed media observations").min_size(egui::vec2(200.0,36.0))).clicked(){self.tab=13;}
+                    ui.weak("Use the initial mixed-source review above for the combined plan. Detailed observations remain available for individual media changes.");
                 }
                 if ui.add_enabled(ready,egui::Button::new(if self.plan.is_none()&&!self.media_connections.is_empty(){"Plan local files only"}else{"Continue to disc planner"}).min_size(egui::vec2(200.0,36.0))).clicked(){self.tab=1;}
                 if ui.add_enabled(ready&&i.files.iter().all(|f|f.sha256.is_some()),egui::Button::new("Review duplicate content")).clicked(){duplicates=Some(i.files.clone());}
@@ -2207,10 +2209,13 @@ impl Studio{
             if i.files.iter().any(|f|f.sha256.is_none()){ui.label("For duplicate review, scan with file checksums enabled.");}
             ui.add(egui::TextEdit::singleline(&mut self.inventory_search).hint_text("Search archive paths").desired_width(340.0));
             let filter=self.inventory_search.to_lowercase();
-            let visible:Vec<_>=i.files.iter().filter(|f|filter.is_empty()||f.archive.to_lowercase().contains(&filter)).collect();
-            ui.label(format!("{} matching files",visible.len()));
-            egui::ScrollArea::vertical().id_salt("inventory").max_height(350.).show_rows(ui,30.,visible.len(),|ui,range|{
-                for j in range{let f=visible[j];copyable_label(ui,format!("{}  |  {}",f.archive,gb(f.bytes)));}
+            // Unfiltered inventory is already indexed; do not allocate a
+            // full vector of references on every GUI frame just to show rows.
+            let visible=(!filter.is_empty()).then(||i.files.iter().filter(|f|f.archive.to_lowercase().contains(&filter)).collect::<Vec<_>>());
+            let count=visible.as_ref().map_or(i.files.len(),|rows|rows.len());
+            ui.label(format!("{count} matching files"));
+            egui::ScrollArea::vertical().id_salt("inventory").max_height(350.).show_rows(ui,30.,count,|ui,range|{
+                for j in range{let f=visible.as_ref().map_or_else(||&i.files[j],|rows|rows[j]);copyable_label(ui,format!("{}  |  {}",f.archive,gb(f.bytes)));}
             });
             ui.collapsing("Excluded paths",|ui|{
                 egui::ScrollArea::vertical().id_salt("exclusions").max_height(180.).show_rows(ui,30.,i.excluded.len(),|ui,range|{for j in range{ui.label(&i.excluded[j]);}});
