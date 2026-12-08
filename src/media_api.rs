@@ -58,8 +58,10 @@ pub struct Review{pub version:Version,pub files:Vec<MediaFile>}
 
 fn get_json(t:&mut impl GetTransport,r:Request)->Result<Value>{
     progress::checkpoint()?;
-    let b=t.get(r).map_err(|_|anyhow::anyhow!("Media API request failed; review connection, authorization and server availability"))?;
+    let response=t.get(r);
+    // Preserve cancellation rather than rewriting it as a connection failure.
     progress::checkpoint()?;
+    let b=response.map_err(|_|anyhow::anyhow!("Media API request failed; review connection, authorization and server availability"))?;
     if b.len()>MAX_BODY{bail!("Media API response exceeded size limit");}
     serde_json::from_slice(&b).map_err(|_|anyhow::anyhow!("Invalid media API JSON response"))
 }
@@ -215,6 +217,44 @@ pub fn browse_files(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Vec<
 pub fn browse_parent_files(c:&ConnectionSettings,t:&mut impl GetTransport)->Result<Vec<(u64,String)>>{
     Ok(enumerate_files(c,t,0,false)?.files.into_iter().map(|f|(f.parent_id,f.remote_path)).collect())
 }
+/// Metadata-only comparison of two explicit scopes on the same provider.
+/// Sequential API reads are not an atomic snapshot or proof of semantic equivalence.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ScopeComparison{
+    pub original:usize,pub replacement:usize,pub unchanged:usize,
+    pub added:usize,pub removed:usize,pub changed:usize,pub samples:Vec<String>,
+}
+pub fn compare_scope_metadata(original:&ConnectionSettings,replacement:&ConnectionSettings,t:&mut impl GetTransport)->Result<ScopeComparison>{
+    original.validate()?;replacement.validate()?;
+    if original.instance!=replacement.instance||original.service!=replacement.service||
+        original.base_url!=replacement.base_url||original.mappings!=replacement.mappings{
+        bail!("Scope comparison requires the same exact provider identity and mappings");
+    }
+    progress::checkpoint()?;
+    let before=enumerate_files(original,t,0,false)?;
+    let mut result=ScopeComparison{original:before.files.len(),replacement:0,unchanged:0,added:0,removed:0,changed:0,samples:vec![]};
+    // Move paths out of the first read; no duplicate full review is retained.
+    let mut remaining=std::collections::BTreeMap::new();
+    for f in before.files{progress::checkpoint()?;remaining.insert(f.file_id,(f.parent_id,f.remote_path,f.bytes));}
+    let after=enumerate_files(replacement,t,0,false)?;
+    if before.version!=after.version{bail!("Provider version changed between metadata reads; compare again");}
+    result.replacement=after.files.len();
+    for f in after.files{
+        progress::checkpoint()?;
+        let sample=match remaining.remove(&f.file_id){
+            Some((parent,path,bytes)) if parent==f.parent_id&&path==f.remote_path&&bytes==f.bytes=>{result.unchanged+=1;None},
+            Some((parent,path,bytes))=>{result.changed+=1;if result.samples.len()<20{Some(format!("Changed ID {}: parent {} | {} | {} bytes -> parent {} | {} | {} bytes",f.file_id,parent,path,bytes,f.parent_id,f.remote_path,f.bytes))}else{None}},
+            None=>{result.added+=1;if result.samples.len()<20{Some(format!("Added ID {}: parent {} | {} | {} bytes",f.file_id,f.parent_id,f.remote_path,f.bytes))}else{None}},
+        };
+        if let Some(s)=sample{result.samples.push(s);}
+    }
+    result.removed=remaining.len();
+    for (id,(parent,path,bytes)) in remaining.into_iter().take(20-result.samples.len()){
+        progress::checkpoint()?;result.samples.push(format!("Removed ID {id}: parent {parent} | {path} | {bytes} bytes"));
+    }
+    progress::checkpoint()?;
+    Ok(result)
+}
 fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:u16,check_storage:bool)->Result<Review>{
     if retry_seconds>120{bail!("Network retry budget must be 0 to 120 seconds");}
     let version=detect(c,t)?;
@@ -335,6 +375,43 @@ mod tests{
     fn config(s:Service,root:&Path)->ConnectionSettings{
         ConnectionSettings{instance:"synthetic".into(),service:s,base_url:"https://example.invalid/arr".into(),
             scope:Scope::All,mappings:vec![Mapping{remote_root:"/library".into(),local_root:root.into()}]}
+    }
+    #[test]fn legacy_root_intersection_comparison_reports_exact_metadata_changes(){
+        let t=tempfile::tempdir().unwrap();
+        let mut original=config(Service::Sonarr,&t.path().join("not-present"));
+        original.scope=Scope::Selected{roots:vec!["/library".into()],parent_ids:vec![7]};
+        let mut replacement=original.clone();
+        let mut rules=crate::media::HierarchyRules::new(false);rules.set_parent(7,None,true);rules.set_parent(8,None,true);
+        replacement.scope=rules.scope();
+        let status=json!({"appName":"Sonarr","version":"4.0.0"});
+        let parents=json!([{"id":7,"path":"/library/show"},{"id":8,"path":"/other/show"}]);
+        let mut mock=Mock{items:vec![
+            (Request::Status,status.clone()),(Request::Roots,json!([{"path":"/library"}])),(Request::Parents,parents.clone()),
+            (Request::Files(7),json!([{"id":1,"path":"/library/show/one.bin","size":3},{"id":2,"path":"/library/show/two.bin","size":3},{"id":3,"path":"/library/show/three.bin","size":3}])),
+            (Request::Status,status.clone()),(Request::Parents,parents),
+            (Request::Files(7),json!([{"id":1,"path":"/library/show/one.bin","size":3},{"id":3,"path":"/other/moved.bin","size":4}])),
+            (Request::Files(8),json!([{"id":4,"path":"/other/show/new.bin","size":3}]))
+        ].into()};
+        let comparison=compare_scope_metadata(&original,&replacement,&mut mock).unwrap();
+        assert_eq!((comparison.original,comparison.replacement,comparison.unchanged,comparison.added,comparison.removed,comparison.changed),(3,3,1,1,1,1));
+        assert_eq!(comparison.samples.len(),3);assert!(mock.items.is_empty());
+        // The old scope must fail closed if its requested parent moved.
+        let mut moved=Mock{items:vec![(Request::Status,status),(Request::Roots,json!([{"path":"/library"}])),(Request::Parents,json!([{"id":7,"path":"/other/show"}]))].into()};
+        assert!(compare_scope_metadata(&original,&replacement,&mut moved).is_err());assert!(moved.items.is_empty());
+        replacement.base_url="https://different.invalid".into();
+        let mut empty=Mock{items:Default::default()};
+        assert!(compare_scope_metadata(&original,&replacement,&mut empty).is_err());
+    }
+    #[test]fn transport_cancellation_is_not_reported_as_connection_failure(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        struct Cancel(Arc<AtomicBool>);
+        impl GetTransport for Cancel{
+            fn get(&mut self,_:Request)->Result<Vec<u8>>{self.0.store(true,Ordering::Relaxed);bail!("transport stopped")}
+        }
+        let flag=Arc::new(AtomicBool::new(false));
+        let mut transport=Cancel(flag.clone());
+        let error=progress::cancellable(flag,||get_json(&mut transport,Request::Status)).unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
     }
     #[test]fn parent_only_legacy_conversion_retains_api_selection_and_missing_id_refusal(){
         let t=tempfile::tempdir().unwrap();

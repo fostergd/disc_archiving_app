@@ -140,6 +140,7 @@ impl GetTransport for WindowsGet{
         if matches!(r,Request::Files(0)){bail!("Invalid file request");}
         if self.started.elapsed()>std::time::Duration::from_secs(300){bail!("Media API review exceeded time limit");}
         let connection=Internet::new(unsafe{WinHttpConnect(self.session.0,wide(&self.ep.host).as_ptr(),self.ep.port,0)})?;
+        crate::progress::checkpoint()?;
         let path=wide(&format!("{}{}",self.ep.base,r.path(self.service)));
         let request=Internet::new(unsafe{WinHttpOpenRequest(connection.0,wide("GET").as_ptr(),path.as_ptr(),null(),null(),null(),if self.ep.https{0x00800000}else{0})})?;
         // Disable cookies, automatic redirects and automatic authentication.
@@ -148,6 +149,7 @@ impl GetTransport for WindowsGet{
         success(unsafe{WinHttpSetOption(request.0,63,(&disable as *const u32).cast(),4)},"Could not disable HTTP redirection and ambient authentication")?;
         let high:u32=2;
         success(unsafe{WinHttpSetOption(request.0,77,(&high as *const u32).cast(),4)},"Could not disable automatic logon")?;
+        crate::progress::checkpoint()?;
         // Construct header directly in a single owned UTF-16 buffer.
         let mut headers:Vec<u16>=Vec::with_capacity(64+self.key.0.len());
         headers.extend("Accept: application/json\r\nX-Api-Key: ".encode_utf16());
@@ -160,6 +162,7 @@ impl GetTransport for WindowsGet{
         crate::progress::checkpoint()?;
         let mut status=0u32;let mut len=4u32;
         success(unsafe{WinHttpQueryHeaders(request.0,19|0x20000000,null(),(&mut status as *mut u32).cast(),&mut len,null_mut())},"Could not read media API status")?;
+        crate::progress::checkpoint()?;
         if status!=200{bail!("Media API returned HTTP {status}; redirects are not followed");}
         let mut body=vec![];let mut chunk=[0u8;8192];
         let started=std::time::Instant::now();
