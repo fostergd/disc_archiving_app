@@ -24,21 +24,108 @@ thread_local!{static CANCEL:RefCell<Option<std::sync::Arc<std::sync::atomic::Ato
 pub fn cancellable<T>(flag:std::sync::Arc<std::sync::atomic::AtomicBool>,work:impl FnOnce()->T)->T{
     struct Restore(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
     impl Drop for Restore{fn drop(&mut self){CANCEL.with(|s|*s.borrow_mut()=self.0.take());}}
-    let _restore=Restore(CANCEL.with(|s|s.replace(Some(flag))));work()
+    let _restore=Restore(CANCEL.with(|s|s.replace(Some(flag))));
+    #[cfg(windows)]
+    let _native_scope=native_io::Scope::new();
+    work()
 }
 #[cfg(windows)]
 pub(crate) fn cancellation_active()->bool{CANCEL.with(|s|s.borrow().is_some())}
 pub fn checkpoint()->anyhow::Result<()>{
     if CANCEL.with(|s|s.borrow().as_ref().is_some_and(|f|f.load(std::sync::atomic::Ordering::Relaxed))){anyhow::bail!("Media review cancelled");}Ok(())
 }
-// Observe cancellation before and immediately after a synchronous native
-// read-only I/O call. This cannot interrupt an in-flight open/metadata call.
-// Keep the original I/O error for callers that distinguish missing/unsafe paths.
-pub(crate) fn io_boundary<T>(operation:impl FnOnce()->std::io::Result<T>)->anyhow::Result<std::io::Result<T>>{
+// Only explicitly identified read-only operations may be armed. Never wrap
+// persistence, SQLite, recording, async WinHTTP or overlapped completion.
+pub(crate) fn native_read_boundary<T>(operation:impl FnOnce()->T)->anyhow::Result<T>{
+    checkpoint()?;
+    #[cfg(windows)]
+    let armed=native_io::arm()?;
     checkpoint()?;
     let result=operation();
+    #[cfg(windows)]
+    drop(armed);
     checkpoint()?;
     Ok(result)
+}
+// Preserve the original uncancelled I/O error and cancellation precedence.
+pub(crate) fn io_boundary<T>(operation:impl FnOnce()->std::io::Result<T>)->anyhow::Result<std::io::Result<T>>{
+    native_read_boundary(operation)
+}
+#[cfg(windows)]
+mod native_io{
+    use super::*;
+    use std::{ffi::c_void,io,os::windows::io::{AsRawHandle,FromRawHandle,OwnedHandle},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering},mpsc},thread};
+    #[link(name="kernel32")]
+    extern "system"{
+        fn GetCurrentThreadId()->u32;
+        fn OpenThread(access:u32,inherit:i32,id:u32)->*mut c_void;
+        fn CancelSynchronousIo(thread:*mut c_void)->i32;
+    }
+    // A single lazy watcher per cancellation scope, not one thread per file.
+    // The target handle is to this worker, not a reusable thread ID.
+    #[derive(Default)]
+    struct State{depth:usize,#[cfg(test)] successful:usize}
+    struct Watcher{state:Arc<Mutex<State>>,stop:mpsc::Sender<()>,join:Option<thread::JoinHandle<()>>}
+    impl Watcher{
+        fn new(flag:Arc<AtomicBool>)->anyhow::Result<Self>{
+            // THREAD_TERMINATE is the access right required by
+            // CancelSynchronousIo; no thread termination API is used.
+            let raw=unsafe{OpenThread(1,0,GetCurrentThreadId())};
+            if raw.is_null(){return Err(io::Error::last_os_error().into());}
+            let handle=unsafe{OwnedHandle::from_raw_handle(raw)};
+            let state=Arc::new(Mutex::new(State::default()));let shared=state.clone();
+            let (stop,rx)=mpsc::channel();
+            let join=thread::Builder::new().name("das-read-cancel".into()).spawn(move||{
+                while let Err(mpsc::RecvTimeoutError::Timeout)=rx.recv_timeout(Duration::from_millis(50)){
+                    if !flag.load(Ordering::Relaxed){continue;}
+                    // Serialize cancellation with disarming. No cancellation
+                    // call can race into a later unrelated worker operation.
+                    #[allow(unused_mut)]
+                    let mut state=shared.lock().unwrap_or_else(|e|e.into_inner());
+                    if state.depth!=0{
+                        let ok=unsafe{CancelSynchronousIo(handle.as_raw_handle())};
+                        #[cfg(test)]
+                        if ok!=0{state.successful+=1;}
+                        #[cfg(not(test))]
+                        let _=ok;
+                        // ERROR_NOT_FOUND is possible before the OS call starts;
+                        // retry only while the same read-only boundary is armed.
+                    }
+                }
+            })?;
+            Ok(Self{state,stop,join:Some(join)})
+        }
+    }
+    impl Drop for Watcher{
+        fn drop(&mut self){let _=self.stop.send(());if let Some(j)=self.join.take(){let _=j.join();}}
+    }
+    thread_local!{static WATCH:RefCell<Option<Watcher>>=const{RefCell::new(None)};}
+    pub(super) struct Scope(Option<Watcher>);
+    impl Scope{pub(super) fn new()->Self{Self(WATCH.with(|w|w.borrow_mut().take()))}}
+    impl Drop for Scope{
+        fn drop(&mut self){
+            let current=WATCH.with(|w|w.replace(self.0.take()));
+            drop(current); // join before the cancellation scope returns
+        }
+    }
+    pub(super) struct Arm(Arc<Mutex<State>>);
+    impl Drop for Arm{
+        fn drop(&mut self){let mut state=self.0.lock().unwrap_or_else(|e|e.into_inner());state.depth-=1;}
+    }
+    pub(super) fn arm()->anyhow::Result<Option<Arm>>{
+        let Some(flag)=CANCEL.with(|c|c.borrow().clone())else{return Ok(None);};
+        WATCH.with(|slot|{
+            let mut slot=slot.borrow_mut();
+            if slot.is_none(){*slot=Some(Watcher::new(flag)?);}
+            let state=slot.as_ref().unwrap().state.clone();
+            state.lock().unwrap_or_else(|e|e.into_inner()).depth+=1;
+            Ok(Some(Arm(state)))
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn successful()->usize{
+        WATCH.with(|w|w.borrow().as_ref().map_or(0,|w|w.state.lock().unwrap_or_else(|e|e.into_inner()).successful))
+    }
 }
 pub fn report(stage:&'static str,done:u64,total:Option<u64>,unit:Unit){
     if total.is_some_and(|n|done>n){return;}
@@ -143,6 +230,45 @@ mod tests{
         }
         assert_eq!(io_boundary(||Ok(7)).unwrap().unwrap(),7);
         assert_eq!(io_boundary::<()>(||Err(std::io::ErrorKind::NotFound.into())).unwrap().unwrap_err().kind(),std::io::ErrorKind::NotFound);
+    }
+    #[cfg(windows)]
+    #[test]fn armed_synchronous_native_read_cancels_without_closing_fixture(){
+        use std::{ffi::c_void,fs::{File,OpenOptions},io,os::windows::io::{AsRawHandle,FromRawHandle},ptr::{null,null_mut},sync::{Arc,atomic::{AtomicBool,Ordering},mpsc}};
+        #[link(name="kernel32")]
+        extern "system"{
+            fn CreateNamedPipeW(name:*const u16,mode:u32,pipe_mode:u32,max_instances:u32,out_size:u32,in_size:u32,timeout:u32,attributes:*const c_void)->*mut c_void;
+            fn ConnectNamedPipe(pipe:*mut c_void,overlapped:*mut c_void)->i32;
+            fn ReadFile(file:*mut c_void,buffer:*mut c_void,len:u32,read:*mut u32,overlapped:*mut c_void)->i32;
+        }
+        let name=format!(r"\\.\pipe\das-sync-cancel-{}",std::process::id());
+        let wide=name.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
+        let raw=unsafe{CreateNamedPipeW(wide.as_ptr(),2,0,1,4096,4096,0,null())};
+        assert_ne!(raw as isize,-1);let server=unsafe{File::from_raw_handle(raw)};
+        let client=OpenOptions::new().read(true).open(&name).unwrap();
+        if unsafe{ConnectNamedPipe(server.as_raw_handle(),null_mut())}==0{assert_eq!(io::Error::last_os_error().raw_os_error(),Some(535));}
+        let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();
+        let (entered,entry)=mpsc::channel();let (done,wait)=mpsc::channel();
+        let fixture=std::thread::spawn(move||{
+            entry.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(250));let at=Instant::now();
+            cancel.store(true,Ordering::Relaxed);
+            let returned=wait.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(server);(returned,at.elapsed())
+        });
+        let mut error=None;let mut buf=[0u8;64];
+        let (result,successful)=cancellable(flag,||{
+            let result=io_boundary(||{
+                entered.send(()).unwrap();let mut n=0;
+                if unsafe{ReadFile(client.as_raw_handle(),buf.as_mut_ptr().cast(),64,&mut n,null_mut())}==0{
+                    let e=io::Error::last_os_error();error=e.raw_os_error();Err(e)
+                }else{Ok(n)}
+            });
+            (result,native_io::successful())
+        });
+        let _=done.send(());let (returned,elapsed)=fixture.join().unwrap();
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(error,Some(995));assert!(successful>0);assert!(returned);
+        println!("NATIVE_SYNC_READ_CANCEL_MEASUREMENT elapsed_ms={} native_aborted=true",elapsed.as_millis());
     }
     #[test]fn estimates_are_stage_specific_and_expire(){
         let now=Instant::now();
