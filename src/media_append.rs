@@ -156,7 +156,7 @@ pub fn save_initial_scan(project:&Path,rev:&str,mut draft:crate::project::Projec
 #[derive(Clone)]
 pub struct ReviewHold{
     pub selection:Selection,pub parent_id:u64,pub remote_path:String,pub bytes:u64,
-    pub local_duplicates:usize,pub media_duplicates:usize,pub evidence:media_match::MatchReport,
+    pub local_duplicates:usize,pub media_duplicates:usize,pub evidence:Option<media_match::MatchReport>,
     pub scope_issue:Option<String>,
 }
 #[derive(Clone)]
@@ -210,7 +210,7 @@ pub fn exclude_held_files(project:&Path,rev:&str,rows:&[ReviewHold])->Result<Str
 pub fn propose_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Result<Proposal>{
     match review_all_saved_scopes(project,rev,shared)?{
         CombinedReview::Ready(p)=>Ok(p),
-        CombinedReview::Held(h)=>bail!("Combined review held: {} media candidates need duplicate or archive evidence review; no plan applied",h.rows.len()),
+        CombinedReview::Held(h)=>bail!("Combined review held: {} media candidates need source or archive evidence review; no plan applied",h.rows.len()),
     }
 }
 pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Result<CombinedReview>{
@@ -220,7 +220,10 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
     // Validate the local inventory before storing any checksum review.
     let prepared=planning_base(&p,&history)?;
     let mut selections=Vec::new();
-    let mut metadata=HashMap::new();
+    let mut metadata=HashMap::new();let mut preflight=Vec::new();
+    let mut glob=GlobSetBuilder::new();
+    for pat in &p.exclusions{glob.add(globset::GlobBuilder::new(&pat.replace('\\',"/")).case_insensitive(true).literal_separator(true).build()?);}
+    let glob=glob.build()?;
     for c in &p.media_connections{
         progress::checkpoint()?;
         let view=inv::load(project,rev,c)?;
@@ -229,20 +232,39 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
         let snapshot=view.snapshot.context("No complete saved media observation")?;
         for file in &snapshot.review.files{
             progress::checkpoint()?;
-            if file.state!=crate::media_api::FileState::Ready||file.modified.is_none(){bail!("Selected media contains unavailable or unsafe files; resolve inventory issues first");}
             if selections.len()>=MAX_BATCH{bail!("Initial mixed review exceeds {MAX_BATCH} media candidates; narrow the source selection. No candidates were silently omitted");}
-            let scope_issue=if view.historical.iter().any(|e|e.change.kind!=inv::Kind::AddedCandidate&&(e.change.before_id==Some(file.file_id)||e.change.after_id==Some(file.file_id))){
+            let selection=Selection{settings:c.clone(),observation_id:id,file_id:file.file_id};
+            let file_issue=match file.state{
+                crate::media_api::FileState::Unmapped=>Some("Unmapped: review provider path mappings"),
+                crate::media_api::FileState::Unavailable=>Some("Unavailable: restore file or network access"),
+                crate::media_api::FileState::SizeMismatch=>Some("Size mismatch: check server metadata and mapped file"),
+                crate::media_api::FileState::Unsafe=>Some("Unsafe mapped path: review mapping; do not bypass path checks"),
+                crate::media_api::FileState::Ready if file.modified.is_none()=>Some("Missing file timestamp: check source again"),
+                _=>None,
+            };
+            let scope_issue=if let Some(reason)=file_issue{Some(reason.into())}
+            else if view.historical.iter().any(|e|e.change.kind!=inv::Kind::AddedCandidate&&(e.change.before_id==Some(file.file_id)||e.change.after_id==Some(file.file_id))){
                 Some("Unresolved version or availability change; use version review or refine selection".to_owned())
             }else if !view.baseline_ids.contains(&file.file_id)&&!view.unresolved.iter().any(|e|e.change.kind==inv::Kind::AddedCandidate&&e.change.after_id==Some(file.file_id)&&e.change.after_path.as_deref()==Some(file.remote_path.as_str())){
                 Some("Not an eligible baseline or new-file candidate".into())
             }else if !p.extensions.is_empty()&&!file.local_path.as_ref().and_then(|path|path.extension()).and_then(|ext|ext.to_str()).is_some_and(|ext|p.extensions.iter().any(|e|e.trim_start_matches('.').eq_ignore_ascii_case(ext))){
                 Some("File extension does not match project filter".into())
-            }else{None};
-            metadata.insert((c.instance.to_ascii_lowercase(),file.file_id),(file.parent_id,file.remote_path.clone(),scope_issue));
-            selections.push(Selection{settings:c.clone(),observation_id:id,file_id:file.file_id});
+            }else if let Some(name)=file.local_path.as_ref().and_then(|path|path.file_name()).and_then(|name|name.to_str()){
+                let archive=format!("Media/{}/{}/{}/{}",c.instance,file.parent_id,file.file_id,name);
+                archive.split('/').scan(String::new(),|prefix,part|{if !prefix.is_empty(){prefix.push('/');}prefix.push_str(part);Some(prefix.clone())}).find(|part|glob.is_match(part)).map(|part|format!("Project exclusion matches archive path: {part}"))
+            }else{Some("Invalid mapped file name".into())};
+            if let Some(issue)=scope_issue{
+                preflight.push(ReviewHold{selection:selection.clone(),parent_id:file.parent_id,remote_path:file.remote_path.clone(),bytes:file.bytes,local_duplicates:0,media_duplicates:0,evidence:None,scope_issue:Some(issue)});
+            }
+            metadata.insert((c.instance.to_ascii_lowercase(),file.file_id),(file.parent_id,file.remote_path.clone()));
+            selections.push(selection);
         }
     }
     if selections.is_empty(){bail!("No selected media files in saved observations");}
+    if !preflight.is_empty(){
+        check_selections(project,rev,&selections)?;
+        return Ok(CombinedReview::Held(CombinedHold{revision:rev.into(),rows:preflight}));
+    }
     let reviewed=review_selections(project,rev,&selections,shared)?;
     selections.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     if reviewed.len()!=selections.len(){bail!("Incomplete combined review");}
@@ -256,9 +278,9 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
         let key=(bytes,evidence.sha256.to_ascii_lowercase());
         let local_duplicates=local_hashes.get(&key).copied().unwrap_or(0);
         let media_duplicates=media_hashes.get(&key).copied().unwrap_or(0).saturating_sub(1);
-        let (parent_id,remote_path,scope_issue)=metadata.remove(&(selection.settings.instance.to_ascii_lowercase(),selection.file_id)).context("Reviewed source missing")?;
-        if local_duplicates>0||media_duplicates>0||!eligible(&evidence)||scope_issue.is_some(){
-            rows.push(ReviewHold{selection:selection.clone(),parent_id,remote_path,bytes,local_duplicates,media_duplicates,evidence,scope_issue});
+        let (parent_id,remote_path)=metadata.remove(&(selection.settings.instance.to_ascii_lowercase(),selection.file_id)).context("Reviewed source missing")?;
+        if local_duplicates>0||media_duplicates>0||!eligible(&evidence){
+            rows.push(ReviewHold{selection:selection.clone(),parent_id,remote_path,bytes,local_duplicates,media_duplicates,evidence:Some(evidence),scope_issue:None});
         }
     }
     if !rows.is_empty(){return Ok(CombinedReview::Held(CombinedHold{revision:rev.into(),rows}));}
@@ -838,6 +860,33 @@ mod tests{
         assert!(saved.plan.is_none());assert!(media.join("1.bin").is_file());
         assert!(inv::load(&project,&next,&saved.media_connections[0]).unwrap().stale);
         assert!(exclude_held_file(&project,&rev,&hold.rows[1]).is_err());
+    }
+    #[test]fn blocked_and_glob_candidates_are_actionable_without_checksum_or_plan(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        let media=root.join("media");std::fs::create_dir(&media).unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
+        let project=root.join("blocked.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];p.exclusions=vec!["Media/**/skip.bin".into()];
+        crate::project::create_managed(&project,&p).unwrap();let (_,rev)=crate::project::load_revision(&project).unwrap();
+        let path=media.join("skip.bin");std::fs::write(&path,b"skip").unwrap();
+        let files=vec![
+            MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:1,remote_path:"/other/lost.bin".into(),bytes:4,local_path:None,state:FileState::Unmapped,modified:None},
+            MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:2,remote_path:"/tv/skip.bin".into(),bytes:4,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(&path).unwrap().modified().unwrap())},
+            MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:3,remote_path:"/tv/missing.bin".into(),bytes:4,local_path:Some(media.join("missing.bin")),state:FileState::Unavailable,modified:None},
+        ];
+        let attempt=inv::begin(&project,&rev,&c).unwrap();
+        inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
+        let before=std::fs::read(&project).unwrap();
+        let CombinedReview::Held(hold)=review_all_saved_scopes(&project,&rev,None).unwrap() else{panic!("Blocked review must hold");};
+        assert_eq!(hold.rows.len(),3);assert!(hold.rows.iter().all(|r|r.evidence.is_none()));
+        assert!(hold.rows[0].scope_issue.as_ref().unwrap().contains("Unmapped"));
+        assert!(hold.rows[1].scope_issue.as_ref().unwrap().contains("exclusion"));
+        assert!(hold.rows[2].scope_issue.as_ref().unwrap().contains("Unavailable"));
+        assert_eq!(std::fs::read(&project).unwrap(),before);
+        let next=exclude_held_files(&project,&rev,&hold.rows[..1]).unwrap();
+        let saved=crate::project::load(&project).unwrap();assert!(saved.plan.is_none());
+        assert!(!saved.media_connections[0].allows_file(1,"/other/lost.bin").unwrap());
+        assert!(saved.media_connections[0].allows_file(1,"/tv/skip.bin").unwrap());
+        assert!(path.is_file());assert!(inv::load(&project,&next,&saved.media_connections[0]).unwrap().stale);
     }
     #[test]fn full_batch_capacity_measurement(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();

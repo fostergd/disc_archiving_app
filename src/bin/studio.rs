@@ -1893,7 +1893,7 @@ impl Studio{
         let ready=self.inventory_ready();
         if self.plan.is_none()&&!self.media_connections.is_empty(){
             let report=self.source_check.as_ref().filter(|(revision,_)|self.project_revision.as_ref()==Some(revision)).map(|(_,rows)|rows.clone());
-            let checks_ready=report.as_ref().is_some_and(|rows|rows.len()==self.media_connections.len()&&rows.iter().all(SourceCheckRow::complete));
+            let checks_ready=report.as_ref().is_some_and(|rows|rows.len()==self.media_connections.len()&&rows.iter().all(|row|row.state=="Complete"&&row.counts.is_some()));
             let can_review=!self.dirty&&!self.inventory_stale&&!self.initial_source_drafts_pending()&&self.project_path.is_some()&&self.project_revision.is_some()&&self.worker.is_none()&&self.burn_requests.is_empty()&&(self.sources.is_empty()||ready)&&checks_ready;
             ui.group(|ui|{
                 ui.strong("Initial mixed-source review");
@@ -1934,15 +1934,15 @@ impl Studio{
                         });
                     }
                 }
-                ui.weak("Review all saved sources uses complete saved observations without contacting services or applying a plan.");
+                ui.weak("Review all saved sources uses complete saved observations without contacting services or applying a plan. File issues are listed before checksums; failed or stale checks must be repeated.");
                 if ui.add_enabled(can_review,egui::Button::new("Review all saved sources")).clicked(){
                     if let (Some(path),Some(rev))=(self.project_path.clone(),self.project_revision.clone()){
-                        self.media_proposal=None;self.media_apply_confirm=false;self.combined_hold=None;
+                        self.media_proposal=None;self.media_apply_confirm=false;self.combined_hold=None;self.hold_selected.clear();self.hold_exclude=None;
                         let shared=self.shared_history_path.clone();
                         self.spawn_media_review(ctx,"Reviewing saved mixed sources",move||Ok(Work::InitialMediaProposal(disc_archive::media_append::review_all_saved_scopes(&path,&rev,shared.as_deref())?)));
                     }
                 }
-                if !can_review{ui.weak("Save selections, resolve source check issues and load complete source status before reviewing.");}
+                if !can_review{ui.weak("Save selections and load complete source status before reviewing. Failed or stale checks need attention.");}
             });
         }
         self.combined_hold_ui(ui);
@@ -2037,7 +2037,7 @@ impl Studio{
         let mut open=None;let mut exclude=None;
         ui.group(|ui|{
             ui.strong(format!("Resolve {} held media candidates",hold.rows.len()));
-            ui.weak("Every matching candidate is listed, not an automatically chosen duplicate. Copy its path or open the provider selection to refine the archive. No source files are deleted.");
+            ui.weak("Resolve source and filter issues first, then review content matches. No automatic duplicate keeper is chosen and no source files are deleted.");
             if !current{ui.weak("Results refer to earlier saved selections; save and recheck before using them.");}
             ui.add(egui::TextEdit::singleline(&mut self.hold_filter).hint_text("Filter by service or path"));
             let term=self.hold_filter.to_lowercase();
@@ -2064,6 +2064,7 @@ impl Studio{
                             let name=row.remote_path.rsplit(|c|c=='/'||c=='\\').next().unwrap_or(&row.remote_path);
                             ui.menu_button("Actions",|ui|{
                                 if ui.button("Copy path").clicked(){ui.ctx().copy_text(row.remote_path.clone());ui.close_menu();}
+                                if ui.button("Configure media services").clicked(){self.tab=14;ui.close_menu();}
                                 if ui.add_enabled(current,egui::Button::new("Select sources")).clicked(){open=Some(row.selection.settings.clone());ui.close_menu();}
                                 if ui.add_enabled(current&&supported,egui::Button::new("Exclude this file")).clicked(){exclude=Some(row.clone());ui.close_menu();}
                             });
@@ -2072,13 +2073,15 @@ impl Studio{
                         let mut reasons=Vec::new();
                         if row.local_duplicates>0{reasons.push(format!("{} local content matches",row.local_duplicates));}
                         if row.media_duplicates>0{reasons.push(format!("{} other media content matches",row.media_duplicates));}
-                        if report.confirmed_readbacks>0{reasons.push(format!("{} verified archive matches",report.confirmed_readbacks));}
-                        if report.owner_declarations+report.imported_declarations>0{reasons.push("Archive declarations".into());}
-                        if report.folder_overlap||report.other_mapping_overlap||report.planned_overlap||report.same_snapshot_alias{reasons.push("Source overlap / alias".into());}
-                        if report.unresolved_roots>0{reasons.push("Unresolved roots".into());}
+                        if let Some(report)=report{
+                            if report.confirmed_readbacks>0{reasons.push(format!("{} verified archive matches",report.confirmed_readbacks));}
+                            if report.owner_declarations+report.imported_declarations>0{reasons.push("Archive declarations".into());}
+                            if report.folder_overlap||report.other_mapping_overlap||report.planned_overlap||report.same_snapshot_alias{reasons.push("Source overlap / alias".into());}
+                            if report.unresolved_roots>0{reasons.push("Unresolved roots".into());}
+                        }
                         if let Some(issue)=&row.scope_issue{reasons.push(issue.clone());}
                         let reason=reasons.join("; ");
-                        ui.add(egui::Label::new(egui::RichText::new(&reason).small()).truncate()).on_hover_text(format!("{reason}\nParent {} / file {} / SHA-256 {}",row.parent_id,row.selection.file_id,report.sha256));
+                        ui.add(egui::Label::new(egui::RichText::new(&reason).small()).truncate()).on_hover_text(format!("{reason}\nParent {} / file {} / SHA-256 {}",row.parent_id,row.selection.file_id,report.as_ref().map(|r|r.sha256.as_str()).unwrap_or("Not reviewed")));
                     });
                 }
             });
@@ -4053,6 +4056,12 @@ mod redesigned_workspace_smoke_tests{
                             studio.selected=fixture_plan.discs.first().map(|d|d.number);
                             studio.comparison=editing::compare(&entries,&[100_000_000],50_000_000).unwrap();
                             studio.duplicate_groups=vec![entries.iter().map(|e|e.archive.clone()).collect()];
+                        }
+                        if populated&&tab==0{
+                            use disc_archive::media::{ConnectionSettings,Scope,Service};
+                            let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+                            studio.plan=None;studio.media_connections=vec![c.clone()];studio.project_revision=Some("fixture-revision".into());
+                            studio.combined_hold=Some(disc_archive::media_append::CombinedHold{revision:"fixture-revision".into(),rows:vec![disc_archive::media_append::ReviewHold{selection:disc_archive::media_append::Selection{settings:c,observation_id:1,file_id:1},parent_id:1,remote_path:format!("/library/{}/episode.mkv","long-directory/".repeat(12)),bytes:42,local_duplicates:0,media_duplicates:0,evidence:None,scope_issue:Some("Unmapped: review provider path mappings".into())}]});
                         }
                         // No input events, native dialogs, or physical hardware.
                         for _ in 0..2{
