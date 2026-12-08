@@ -168,3 +168,15 @@ Batch conflict exclusion: select explicit held rows across filters/providers, in
 Additional hold review: extension mismatch and unresolved media version/availability identity are shown as review reasons; explicit exclusion or existing version review required, no silent acceptance. Other blocked mapping/glob cases remain separate.
 
 Preflight: complete observation with unmapped/unavailable/size mismatch/unsafe or missing timestamp must show specific held file and no checksum; failed/stale checks cannot proceed. Glob path match shown before checksum review. Explicit exclusion of selected held paths preserves observations and original files, new scope needs recheck. Mapping correction must remain explicit; do not bypass safety. Review long path and blocked row at supported window sizes/all themes. Smoke tests are not interactive acceptance.
+
+### Consolidated Phase 9C redesign candidate sequence (draft; do not start before owner gate)
+
+Prior A0/A1.3/A1.4 and offline Lidarr observation evidence retained; do not repeat prior accepted baselines indiscriminately. Verify exact candidate build receipt, disposable project and baseline evidence, then test in workflow order:
+
+1. Reopen saved legacy project and offline observations (no automatic network), check journal/catalog/assignments and saved identity.
+2. Application settings independent of project, exact endpoint key/trust, saved global mapping edit, return to Library, inspect old/new mapping comparison, cancel and confirm separately on a disposable project. Project scope/trust/evidence/plan unchanged, new observation required; different endpoint or stale project/registry refused. No source file deletion.
+3. Unified Library: local/network/provider hierarchy, multi-provider independent expansion, mixed checkboxes, unloaded descendant inclusion, exclusions/reinclusions, save/discard and reopen. Check long paths, virtualized rows, context menus, all four themes at 800/1200/1600 widths and normal window resizing.
+4. Explicit Scan and check selected sources, per-source results, cancellation/partial failure and offline status, blocked paths and filter explanations, exact multi-file exclusions, physical-source totals. Review all saved sources and conflict reasons, no silent omissions. Verify synthetic large-batch results in CI; target network performance measured separately.
+5. Combined proposal, explicit approval, disc planner assignments/capacities/locking, managed image creation and verification, journal/catalog/history and recording preview safeguards. No physical recording. Verify prepared images and recorded/uncertain assignments protected. Preserve earlier accepted tests; targeted delta and legacy reopen evidence only.
+
+This is a draft sequence, not authorization to begin owner testing. Final exact successful CI and consolidated interface readiness required first.

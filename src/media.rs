@@ -237,6 +237,31 @@ fn registry_dir(base:&Path,create:bool)->Result<Option<PathBuf>>{
     }
     Ok(Some(dir))
 }
+/// A mapping repair must retain the exact endpoint identity and the
+/// original project scope. Global HTTP authorization is not inherited.
+pub fn mapping_update(saved:&ConnectionSettings,entry:&RegisteredService)->Result<ConnectionSettings>{
+    let global=entry.connection()?;
+    if saved.instance!=global.instance||saved.service!=global.service||saved.base_url!=global.base_url{
+        bail!("Global service endpoint or identity differs; use an explicit connection review instead");
+    }
+    let mut next=saved.clone();next.mappings=global.mappings;next.validate()?;Ok(next)
+}
+/// Adopt the exact mapping snapshot reviewed by the owner. Only the current
+/// project connection changes; old observations and accepted archive entries
+/// remain bound to their original settings. Never perform a network check.
+pub fn adopt_project_mappings(project:&Path,revision:&str,registry_base:&Path,saved:&ConnectionSettings,reviewed:&RegisteredService)->Result<String>{
+    let (mut p,actual)=crate::project::load_revision(project)?;
+    if actual!=revision{bail!("Project changed; reopen before mapping repair");}
+    let registry=ServiceRegistry::load(registry_base)?;
+    if !registry.services.contains(reviewed){bail!("Global connection changed; reload and review mappings again");}
+    let next=mapping_update(saved,reviewed)?;
+    let slot=p.media_connections.iter_mut().find(|c|**c==*saved).context("Saved project connection changed")?;
+    if *slot==next{bail!("Project mappings already match the reviewed global connection");}
+    *slot=next;
+    p.validate()?;
+    if !ServiceRegistry::load(registry_base)?.services.contains(reviewed){bail!("Global connection changed during mapping review");}
+    crate::project::save_revision(project,revision,&p)
+}
 /// Resolve a set of explicitly chosen global providers without rewriting a
 /// matching legacy project connection or widening its scope. Conflicts fail
 /// atomically. New providers are whole-service scopes; existing selections
@@ -613,4 +638,42 @@ fn provider_group_selection_is_explicit_and_protects_observed_connections(){
     assert!(reconcile_services(&[c],&[],&registry,&none,&none,&none).unwrap().0.is_empty());
     let both=BTreeSet::from(["music".to_owned(),"tv".to_owned()]);
     assert_eq!(reconcile_services(&[],&[],&registry,&both,&both,&none).unwrap().0.len(),2);
+}
+
+#[cfg(test)]
+#[test]
+fn mapping_repair_preserves_scope_trust_observations_and_exact_registry_identity(){
+    use crate::media_inventory as inv;
+    let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+    let old_root=root.join("old");let new_root=root.join("new");
+    std::fs::create_dir(&old_root).unwrap();std::fs::create_dir(&new_root).unwrap();
+    let old=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"http://example.invalid".into(),scope:Scope::Selected{roots:vec![],parent_ids:vec![7]},mappings:vec![Mapping{remote_root:"/tv".into(),local_root:old_root}]};
+    let project=root.join("repair.json.das");
+    let mut p=crate::project::Project::default();p.media_connections=vec![old.clone()];p.media_http_trust=vec![HttpTrust::for_connection(&old)];
+    crate::project::create_managed(&project,&p).unwrap();
+    let (mut expected,rev)=crate::project::load_revision(&project).unwrap();
+    let attempt=inv::begin(&project,&rev,&old).unwrap();
+    inv::finish(&attempt,crate::media_api::Review{version:crate::media_api::Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files:vec![]}).unwrap();
+    let old_observation=inv::load(&project,&rev,&old).unwrap().snapshot_id;
+    let db=inv::database_path(&project).unwrap();let evidence=std::fs::read(&db).unwrap();
+    let prior=std::fs::read(&project).unwrap();
+    let mut repaired=old.clone();repaired.mappings[0].local_root=new_root;
+    let entry=RegisteredService::from_connection(&repaired);
+    let mut registry=ServiceRegistry::default();registry.upsert(entry.clone(),false).unwrap();
+    assert!(adopt_project_mappings(&project,&rev,&root,&old,&entry).is_err());
+    ServiceRegistry::save(&root,&ServiceRegistry::default(),&registry).unwrap();
+    let mut wrong=repaired.clone();wrong.base_url="https://other.invalid".into();
+    assert!(mapping_update(&old,&RegisteredService::from_connection(&wrong)).is_err());
+    assert!(adopt_project_mappings(&project,"stale",&root,&old,&entry).is_err());
+    assert_eq!(prior,std::fs::read(&project).unwrap());
+    let next=adopt_project_mappings(&project,&rev,&root,&old,&entry).unwrap();
+    expected.media_connections[0]=repaired.clone();
+    let (actual,revision)=crate::project::load_revision(&project).unwrap();
+    assert_eq!(next,revision);assert_ne!(next,rev);
+    assert_eq!(serde_json::to_value(&expected).unwrap(),serde_json::to_value(&actual).unwrap());
+    assert_eq!(evidence,std::fs::read(&db).unwrap());
+    let view=inv::load(&project,&next,&repaired).unwrap();
+    assert!(view.stale&&view.identity_changed);assert!(view.snapshot.is_none());
+    assert!(inv::has_instance_history(&project,"tv").unwrap());assert!(old_observation.is_some());
+    assert!(adopt_project_mappings(&project,&rev,&root,&old,&entry).is_err());
 }
