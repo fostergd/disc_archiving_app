@@ -336,6 +336,30 @@ mod tests{
         ConnectionSettings{instance:"synthetic".into(),service:s,base_url:"https://example.invalid/arr".into(),
             scope:Scope::All,mappings:vec![Mapping{remote_root:"/library".into(),local_root:root.into()}]}
     }
+    #[test]fn parent_only_legacy_conversion_retains_api_selection_and_missing_id_refusal(){
+        let t=tempfile::tempdir().unwrap();
+        let mut c=config(Service::Sonarr,t.path());
+        let legacy=Scope::Selected{roots:vec![],parent_ids:vec![7]};
+        c.scope=legacy.clone();
+        let converted=crate::media::HierarchyRules::from_legacy_parent_ids(&legacy).unwrap();
+        assert!(!converted.matches_scope(&legacy));assert!(converted.matches_scope(&converted.scope()));
+        let fixture=||Mock{items:vec![
+            (Request::Status,json!({"appName":"Sonarr","version":"4.0.0"})),
+            (Request::Parents,json!([{"id":7,"path":"/library/show"},{"id":8,"path":"/library/other"}])),
+            (Request::Files(7),json!([{"id":1,"path":"/library/show/season1/one.bin","size":3},{"id":2,"path":"/other/moved.bin","size":3}]))
+        ].into()};
+        let mut old=fixture();let before=browse_parent_files(&c,&mut old).unwrap();assert!(old.items.is_empty());
+        c.scope=converted.scope();
+        let mut new=fixture();assert_eq!(browse_parent_files(&c,&mut new).unwrap(),before);assert!(new.items.is_empty());
+        for scope in [legacy,c.scope.clone()]{
+            c.scope=scope;
+            let mut missing=Mock{items:vec![(Request::Status,json!({"appName":"Sonarr","version":"4.0.0"})),(Request::Parents,json!([{"id":8,"path":"/library/other"}]))].into()};
+            assert!(browse_parent_files(&c,&mut missing).is_err());assert!(missing.items.is_empty());
+        }
+        assert!(crate::media::HierarchyRules::from_legacy_parent_ids(&Scope::Selected{roots:vec!["/library".into()],parent_ids:vec![7]}).is_none());
+        assert!(crate::media::HierarchyRules::from_legacy_parent_ids(&Scope::Paths{roots:vec![],parent_ids:vec![7],paths:vec!["/library".into()]}).is_none());
+        assert!(crate::media::HierarchyRules::from_legacy_parent_ids(&Scope::Selected{roots:vec![],parent_ids:vec![7,7]}).is_none());
+    }
     #[test]fn path_scope_filters_existing_files_without_requesting_other_parents(){
         let t=tempfile::tempdir().unwrap();
         let mut c=config(Service::Sonarr,t.path());

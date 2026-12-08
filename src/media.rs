@@ -23,6 +23,20 @@ impl HierarchyRules{
     pub fn new(all:bool)->Self{Self{all,roots:Default::default(),parents:Default::default(),paths:Default::default()}}
     pub fn uniform(&self)->bool{self.roots.is_empty()&&self.parents.is_empty()&&self.paths.is_empty()}
     pub fn scope(&self)->Scope{if self.all&&self.uniform(){Scope::All}else{Scope::Hierarchy(self.clone())}}
+    /// Compare the canonical scope without cloning large rule maps on each UI frame.
+    pub fn matches_scope(&self,scope:&Scope)->bool{
+        if self.all&&self.uniform(){matches!(scope,Scope::All)}
+        else{matches!(scope,Scope::Hierarchy(rules) if rules==self)}
+    }
+    /// Only the parent-ID-only legacy form has the same API enumeration
+    /// and file selection semantics. Root/path intersections are NOT converted.
+    pub fn from_legacy_parent_ids(scope:&Scope)->Option<Self>{
+        let Scope::Selected{roots,parent_ids}=scope else{return None;};
+        if !roots.is_empty()||parent_ids.is_empty()||parent_ids.len()>20_000||parent_ids[0]==0||parent_ids.windows(2).any(|p|p[0]>=p[1]){return None;}
+        let mut rules=Self::new(false);
+        rules.parents.extend(parent_ids.iter().map(|&id|(id,true)));
+        Some(rules)
+    }
     fn nearest(rules:&std::collections::BTreeMap<String,bool>,path:&str,default:bool)->bool{
         rules.iter().filter(|(p,_)|path_within(path,p).unwrap_or(false)).max_by_key(|(p,_)|remote(p).map(|(_,parts,_)|parts.len()).unwrap_or(0)).map(|(_,v)|*v).unwrap_or(default)
     }
