@@ -98,6 +98,18 @@ pub fn has_instance_history(project:&Path,id:&str)->Result<bool>{
     let Some(db)=open(project,false)? else{return Ok(false);};
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE instance=?1)",params![id.to_ascii_lowercase()],|r|r.get::<_,bool>(0))?)
 }
+/// Hold the observation writer lock across the explicit replacement of an
+/// unused connection. Begin/begin_group recheck project revision under this
+/// same lock. An empty sidecar may be initialized for a fresh project.
+pub(crate) fn without_instance_history<T>(project:&Path,id:&str,f:impl FnOnce()->Result<T>)->Result<T>{
+    let mut db=open(project,true)?.context("Media inventory database missing")?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let exists=tx.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE instance=?1)",params![id.to_ascii_lowercase()],|r|r.get::<_,bool>(0))?;
+    if exists{bail!("Provider has observation history; retain its identity and configure a distinct provider ID");}
+    let result=f();
+    // No observation rows are written by this guard. Drop releases the lock.
+    drop(tx);result
+}
 pub fn begin(project:&Path,revision:&str,c:&ConnectionSettings)->Result<Attempt>{
     check_project(project,revision,c)?;
     let mut db=open(project,true)?.context("Media inventory database missing")?;

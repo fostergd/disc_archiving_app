@@ -262,6 +262,46 @@ pub fn adopt_project_mappings(project:&Path,revision:&str,registry_base:&Path,sa
     if !ServiceRegistry::load(registry_base)?.services.contains(reviewed){bail!("Global connection changed during mapping review");}
     crate::project::save_revision(project,revision,&p)
 }
+/// Endpoint replacement is deliberately not a mapping repair. API parent
+/// IDs can denote different files on another server. Only unused managed
+/// projects may replace an endpoint, with explicit whole-service selection
+/// and exact reviewed authorization; historical providers retain their ID.
+pub fn endpoint_replacement(saved:&ConnectionSettings,entry:&RegisteredService)->Result<ConnectionSettings>{
+    let next=entry.connection()?;
+    if saved.instance!=next.instance||saved.service!=next.service||saved.base_url==next.base_url{
+        bail!("Endpoint replacement requires the same exact instance and service and a different URL; use a distinct provider ID for identity changes");
+    }
+    if next.base_url.starts_with("http://")&&!entry.http_trust.as_ref().is_some_and(|t|t.matches(&next)){
+        bail!("Authorize the exact new HTTP endpoint in application settings first");
+    }
+    Ok(next)
+}
+pub fn adopt_unused_endpoint(project:&Path,revision:&str,registry_base:&Path,saved:&ConnectionSettings,reviewed:&RegisteredService)->Result<String>{
+    let next=endpoint_replacement(saved,reviewed)?;
+    let (p,actual)=crate::project::load_revision(project)?;
+    if actual!=revision||!p.media_connections.contains(saved){bail!("Saved project connection changed; reopen before replacement");}
+    fn check_unused(p:&crate::project::Project)->Result<()>{
+        let history=crate::refresh::bound_history(p)?;
+        if p.plan.is_some()||!p.media_appended.is_empty()||!p.media_provenance.is_empty()||!p.media_relocations.is_empty()||!p.manual_archive.is_empty()||!p.prepared_images.is_empty()||!history.records.is_empty(){
+            bail!("Project has archive evidence or a plan; retain the historical connection and configure a distinct provider ID");
+        }
+        Ok(())
+    }
+    check_unused(&p)?;
+    if !ServiceRegistry::load(registry_base)?.services.contains(reviewed){bail!("Application connection changed; reload and review again");}
+    crate::media_inventory::without_instance_history(project,&saved.instance,||{
+        let (mut p,actual)=crate::project::load_revision(project)?;
+        if actual!=revision{bail!("Project changed; reopen before endpoint replacement");}
+        check_unused(&p)?;
+        let slot=p.media_connections.iter_mut().find(|c|**c==*saved).context("Saved connection changed")?;
+        *slot=next;
+        p.media_http_trust.retain(|t|!t.instance.eq_ignore_ascii_case(&saved.instance));
+        if let Some(t)=&reviewed.http_trust{p.media_http_trust.push(t.clone());}
+        p.validate()?;
+        if !ServiceRegistry::load(registry_base)?.services.contains(reviewed){bail!("Application connection changed during review");}
+        crate::project::save_revision(project,revision,&p)
+    })
+}
 /// Resolve a set of explicitly chosen global providers without rewriting a
 /// matching legacy project connection or widening its scope. Conflicts fail
 /// atomically. New providers are whole-service scopes; existing selections
@@ -676,4 +716,39 @@ fn mapping_repair_preserves_scope_trust_observations_and_exact_registry_identity
     assert!(view.stale&&view.identity_changed);assert!(view.snapshot.is_none());
     assert!(inv::has_instance_history(&project,"tv").unwrap());assert!(old_observation.is_some());
     assert!(adopt_project_mappings(&project,&rev,&root,&old,&entry).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn unused_endpoint_replacement_is_explicit_and_preserves_history_identity(){
+    use crate::media_inventory as inv;
+    let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+    let old=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"http://old.invalid".into(),scope:Scope::Selected{roots:vec![],parent_ids:vec![7]},mappings:vec![]};
+    let mut replacement=old.clone();replacement.base_url="http://new.invalid".into();replacement.scope=Scope::All;
+    let mut entry=RegisteredService::from_connection(&replacement);
+    assert!(endpoint_replacement(&old,&entry).is_err());
+    entry.http_trust=Some(HttpTrust::for_connection(&replacement));
+    let mut registry=ServiceRegistry::default();registry.upsert(entry.clone(),false).unwrap();
+    ServiceRegistry::save(&root,&ServiceRegistry::default(),&registry).unwrap();
+    let mut p=crate::project::Project::default();p.media_connections=vec![old.clone()];p.media_http_trust=vec![HttpTrust::for_connection(&old)];
+    let project=root.join("fresh.json.das");crate::project::create_managed(&project,&p).unwrap();
+    let (mut expected,rev)=crate::project::load_revision(&project).unwrap();let before=std::fs::read(&project).unwrap();
+    assert!(adopt_unused_endpoint(&project,"stale",&root,&old,&entry).is_err());
+    let mut wrong=entry.clone();wrong.profile.service=Service::Radarr;wrong.http_trust=None;
+    assert!(endpoint_replacement(&old,&wrong).is_err());
+    assert_eq!(before,std::fs::read(&project).unwrap());
+    let next=adopt_unused_endpoint(&project,&rev,&root,&old,&entry).unwrap();
+    expected.media_connections=vec![replacement.clone()];expected.media_http_trust=vec![HttpTrust::for_connection(&replacement)];
+    let (actual,r)=crate::project::load_revision(&project).unwrap();assert_eq!(next,r);
+    assert_eq!(serde_json::to_value(&actual).unwrap(),serde_json::to_value(&expected).unwrap());
+    assert!(!inv::has_instance_history(&project,"tv").unwrap());
+    assert!(inv::load(&project,&next,&replacement).unwrap().stale);
+    let observed=root.join("observed.json.das");crate::project::create_managed(&observed,&p).unwrap();
+    let (_,r)=crate::project::load_revision(&observed).unwrap();
+    let attempt=inv::begin(&observed,&r,&old).unwrap();
+    inv::finish(&attempt,crate::media_api::Review{version:crate::media_api::Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files:vec![]}).unwrap();
+    let original=std::fs::read(&observed).unwrap();let db=inv::database_path(&observed).unwrap();let evidence=std::fs::read(&db).unwrap();
+    assert!(adopt_unused_endpoint(&observed,&r,&root,&old,&entry).is_err());
+    assert_eq!(original,std::fs::read(&observed).unwrap());assert_eq!(evidence,std::fs::read(&db).unwrap());
+    assert!(inv::load(&observed,&r,&old).unwrap().snapshot_id.is_some());
 }
