@@ -58,7 +58,14 @@ fn sort_entries(files:&mut Vec<Entry>) {
 }
 
 pub fn digest(path: &Path) -> Result<String> { digest_counted(path,|_|{}) }
+#[cfg(windows)]
+mod cancellable_read;
 pub(crate) fn digest_counted(path:&Path,mut on_bytes:impl FnMut(u64))->Result<String>{
+    progress::checkpoint()?;
+    #[cfg(windows)]
+    if progress::cancellation_active(){
+        return cancellable_read::digest(path,on_bytes);
+    }
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];

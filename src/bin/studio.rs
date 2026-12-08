@@ -4219,7 +4219,9 @@ impl Studio{
                 });
                 if let Some(meter)=snapshot{render_activity(ui,meter,now);}
                 if let Some(flag)=&self.media_cancel{
-                    if ui.add_enabled(!flag.load(std::sync::atomic::Ordering::Relaxed),egui::Button::new("Cancel review")).clicked(){flag.store(true,std::sync::atomic::Ordering::Relaxed);}
+                    if flag.load(std::sync::atomic::Ordering::Relaxed){
+                        ui.weak("Cancellation requested. Waiting for the current operation to finish safely.");
+                    }else if ui.button("Cancel review").clicked(){flag.store(true,std::sync::atomic::Ordering::Relaxed);}
                 }
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }else{

@@ -26,6 +26,8 @@ pub fn cancellable<T>(flag:std::sync::Arc<std::sync::atomic::AtomicBool>,work:im
     impl Drop for Restore{fn drop(&mut self){CANCEL.with(|s|*s.borrow_mut()=self.0.take());}}
     let _restore=Restore(CANCEL.with(|s|s.replace(Some(flag))));work()
 }
+#[cfg(windows)]
+pub(crate) fn cancellation_active()->bool{CANCEL.with(|s|s.borrow().is_some())}
 pub fn checkpoint()->anyhow::Result<()>{
     if CANCEL.with(|s|s.borrow().as_ref().is_some_and(|f|f.load(std::sync::atomic::Ordering::Relaxed))){anyhow::bail!("Media review cancelled");}Ok(())
 }
