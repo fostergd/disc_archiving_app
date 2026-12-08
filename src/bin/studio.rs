@@ -2154,7 +2154,7 @@ impl Studio{
                         });
                     }
                 }
-                ui.weak("Review all saved sources uses complete saved observations without contacting services or applying a plan. File issues are listed before checksums; failed or stale checks must be repeated.");
+                ui.weak(format!("Review all saved sources uses complete saved observations without contacting services or applying a plan. Metadata preflight supports up to {} files; checksum and plan transactions remain limited to {} candidates. File issues are listed before checksums; failed or stale checks must be repeated.",disc_archive::media_append::MAX_PREFLIGHT,disc_archive::media_append::MAX_BATCH));
                 if ui.add_enabled(can_review,egui::Button::new("Review all saved sources")).clicked(){
                     if let (Some(path),Some(rev))=(self.project_path.clone(),self.project_revision.clone()){
                         self.media_proposal=None;self.media_apply_confirm=false;self.combined_hold=None;self.hold_selected.clear();self.hold_exclude=None;
@@ -2278,7 +2278,7 @@ impl Studio{
                             let key=(row.selection.settings.instance.to_ascii_lowercase(),row.selection.file_id);
                             let supported=matches!(&row.selection.settings.scope,disc_archive::media::Scope::All|disc_archive::media::Scope::Hierarchy(_));
                             let mut checked=self.hold_selected.contains(&key);
-                            if ui.add_enabled(current&&supported,egui::Checkbox::without_text(&mut checked)).changed(){
+                            if ui.add_enabled(current&&supported&&(checked||self.hold_selected.len()<disc_archive::media_append::MAX_BATCH),egui::Checkbox::without_text(&mut checked)).changed(){
                                 if checked{self.hold_selected.insert(key);}else{self.hold_selected.remove(&key);}
                             }
                             let name=row.remote_path.rsplit(|c|c=='/'||c=='\\').next().unwrap_or(&row.remote_path);

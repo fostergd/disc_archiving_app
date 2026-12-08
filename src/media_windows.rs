@@ -136,6 +136,7 @@ impl WindowsGet{
 }
 impl GetTransport for WindowsGet{
     fn get(&mut self,r:Request)->Result<Vec<u8>>{
+        crate::progress::checkpoint()?;
         if matches!(r,Request::Files(0)){bail!("Invalid file request");}
         if self.started.elapsed()>std::time::Duration::from_secs(300){bail!("Media API review exceeded time limit");}
         let connection=Internet::new(unsafe{WinHttpConnect(self.session.0,wide(&self.ep.host).as_ptr(),self.ep.port,0)})?;
@@ -154,16 +155,20 @@ impl GetTransport for WindowsGet{
         let sent=unsafe{WinHttpSendRequest(request.0,headers.as_ptr(),headers.len() as u32,null_mut(),0,0,0)};
         for b in &mut headers{unsafe{std::ptr::write_volatile(b,0)}}
         success(sent,"Media API request could not be sent")?;
+        crate::progress::checkpoint()?;
         success(unsafe{WinHttpReceiveResponse(request.0,null_mut())},"Media API response unavailable")?;
+        crate::progress::checkpoint()?;
         let mut status=0u32;let mut len=4u32;
         success(unsafe{WinHttpQueryHeaders(request.0,19|0x20000000,null(),(&mut status as *mut u32).cast(),&mut len,null_mut())},"Could not read media API status")?;
         if status!=200{bail!("Media API returned HTTP {status}; redirects are not followed");}
         let mut body=vec![];let mut chunk=[0u8;8192];
         let started=std::time::Instant::now();
         loop{
+            crate::progress::checkpoint()?;
             if started.elapsed()>std::time::Duration::from_secs(90){bail!("Media API response exceeded time limit");}
             let mut n=0u32;
             success(unsafe{WinHttpReadData(request.0,chunk.as_mut_ptr().cast(),chunk.len() as u32,&mut n)},"Media API response read failed")?;
+            crate::progress::checkpoint()?;
             if n==0{break;}
             if n as usize>chunk.len()||n as usize>MAX_BODY-body.len(){bail!("Media API response exceeded size limit");}
             body.extend_from_slice(&chunk[..n as usize]);
@@ -183,6 +188,14 @@ mod tests{
         assert_ne!(original,target(&c).unwrap());
         c.base_url="https://[::1]:443/arr".into();assert_eq!(endpoint(&c,false).unwrap().host,"::1");
         c.base_url="https://host:0".into();assert!(endpoint(&c,false).is_err());
+    }
+    #[test]fn cancelled_native_transport_refuses_before_request(){
+        use std::sync::{Arc,atomic::AtomicBool};
+        let c=ConnectionSettings{instance:"synthetic".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![]};
+        let mut get=WindowsGet::new(&c,ApiKey::new("synthetic-fixture").unwrap(),false).unwrap();
+        let flag=Arc::new(AtomicBool::new(true));
+        let result=crate::progress::cancellable(flag,||get.get(Request::Status));
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
     }
     #[test]fn native_transport_gets_loopback_and_refuses_redirect(){
         use std::{io::{Read,Write},net::TcpListener,time::Duration};

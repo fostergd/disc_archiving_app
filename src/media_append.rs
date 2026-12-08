@@ -3,6 +3,9 @@ use super::*;
 use crate::{media::ConnectionSettings,media_inventory as inv,media_match,refresh};
 /// Bounded explicit review transaction size, not a library-size limit.
 pub const MAX_BATCH:usize=8192;
+/// Metadata diagnostics may inspect a larger selection without authorizing a plan.
+pub const MAX_PREFLIGHT:usize=100_000;
+const MAX_PREFLIGHT_DRAFT_BYTES:usize=128*1024*1024;
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Provenance{
     pub entry:Entry,pub settings:ConnectionSettings,pub observation_id:i64,pub parent_id:u64,pub file_id:u64,
@@ -231,6 +234,8 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
     let prepared=planning_base(&p,&history)?;
     let mut selections=Vec::new();
     let mut metadata=HashMap::new();let mut preflight=Vec::new();
+    let mut total=0usize;let mut issue_count=0usize;let mut retained_bytes=0usize;let mut proposal_bytes=0usize;
+    let mut observations=Vec::new();
     let mut glob=GlobSetBuilder::new();
     for pat in &p.exclusions{glob.add(globset::GlobBuilder::new(&pat.replace('\\',"/")).case_insensitive(true).literal_separator(true).build()?);}
     let glob=glob.build()?;
@@ -241,10 +246,12 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
         let id=view.snapshot_id.context("No saved observation for a selected service; explicitly check media changes first")?;
         let index=CandidateIndex::new(&view);
         let snapshot=view.snapshot.as_ref().context("No complete saved media observation")?;
+        observations.push((c,id));
+        let settings_bytes=serde_json::to_vec(c)?.len();
         for file in &snapshot.review.files{
             progress::checkpoint()?;
-            if selections.len()>=MAX_BATCH{bail!("Initial mixed review exceeds {MAX_BATCH} media candidates; narrow the source selection. No candidates were silently omitted");}
-            let selection=Selection{settings:c.clone(),observation_id:id,file_id:file.file_id};
+            total+=1;
+            if total>MAX_PREFLIGHT{bail!("Metadata preflight exceeds {MAX_PREFLIGHT} files; narrow the selection. No partial result or plan was produced");}
             let file_issue=match file.state{
                 crate::media_api::FileState::Unmapped=>Some("Unmapped: review provider path mappings"),
                 crate::media_api::FileState::Unavailable=>Some("Unavailable: restore file or network access"),
@@ -264,18 +271,43 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
                 let archive=format!("Media/{}/{}/{}/{}",c.instance,file.parent_id,file.file_id,name);
                 archive.split('/').scan(String::new(),|prefix,part|{if !prefix.is_empty(){prefix.push('/');}prefix.push_str(part);Some(prefix.clone())}).find(|part|glob.is_match(part)).map(|part|format!("Project exclusion matches archive path: {part}"))
             }else{Some("Invalid mapped file name".into())};
+            // Retain exact actionable issues even beyond the plan limit. Never
+            // present a truncated hold list as complete. Count all metadata.
             if let Some(issue)=scope_issue{
-                preflight.push(ReviewHold{selection:selection.clone(),parent_id:file.parent_id,remote_path:file.remote_path.clone(),bytes:file.bytes,local_duplicates:0,media_duplicates:0,evidence:None,scope_issue:Some(issue)});
+                issue_count+=1;
+                if issue_count<=MAX_BATCH{
+                    retained_bytes=retained_bytes.saturating_add(settings_bytes).saturating_add(file.remote_path.len()).saturating_add(issue.len()).saturating_add(512);
+                    if retained_bytes>MAX_PREFLIGHT_DRAFT_BYTES{bail!("Metadata issue details exceed safe memory budget; narrow selection. No partial result or plan was produced");}
+                    preflight.push(ReviewHold{selection:Selection{settings:c.clone(),observation_id:id,file_id:file.file_id},parent_id:file.parent_id,remote_path:file.remote_path.clone(),bytes:file.bytes,local_duplicates:0,media_duplicates:0,evidence:None,scope_issue:Some(issue)});
+                }
             }
-            metadata.insert((c.instance.to_ascii_lowercase(),file.file_id),(file.parent_id,file.remote_path.clone()));
-            selections.push(selection);
+            if total<=MAX_BATCH{
+                let estimate=settings_bytes.saturating_add(file.remote_path.len()).saturating_add(512);
+                proposal_bytes=proposal_bytes.saturating_add(estimate);
+                retained_bytes=retained_bytes.saturating_add(estimate);
+                if retained_bytes>MAX_PREFLIGHT_DRAFT_BYTES{bail!("Metadata review exceeds safe memory budget; narrow selection. No partial result or plan was produced");}
+                metadata.insert((c.instance.to_ascii_lowercase(),file.file_id),(file.parent_id,file.remote_path.clone()));
+                selections.push(Selection{settings:c.clone(),observation_id:id,file_id:file.file_id});
+            }else if total==MAX_BATCH+1{
+                // No proposal can be produced for this selection. Release
+                // the retained proposal rows; continue metadata checks only.
+                selections.clear();metadata.clear();
+                retained_bytes=retained_bytes.saturating_sub(proposal_bytes);
+            }
         }
     }
-    if selections.is_empty(){bail!("No selected media files in saved observations");}
+    if total==0{bail!("No selected media files in saved observations");}
+    // Include even empty providers in the exact revision/observation recheck.
+    for (c,id) in observations{
+        progress::checkpoint()?;
+        let view=inv::load(project,rev,c)?;
+        if view.stale||view.identity_changed||view.snapshot_id!=Some(id){bail!("Media observation changed during metadata preflight");}
+    }
+    if issue_count>MAX_BATCH{bail!("{issue_count} metadata issues among {total} files exceed the {MAX_BATCH} issue-detail limit; refine the selection. No partial result or plan was produced");}
     if !preflight.is_empty(){
-        check_selections(project,rev,&selections)?;
         return Ok(CombinedReview::Held(CombinedHold{revision:rev.into(),rows:preflight}));
     }
+    if total>MAX_BATCH{bail!("{total} files passed metadata preflight, exceeding the {MAX_BATCH} checksum/plan transaction limit. Narrow the selection; no candidates were silently omitted and no plan was applied");}
     let reviewed=review_selections(project,rev,&selections,shared)?;
     selections.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     if reviewed.len()!=selections.len(){bail!("Incomplete combined review");}
@@ -903,6 +935,39 @@ mod tests{
         assert!(!saved.media_connections[0].allows_file(1,"/other/lost.bin").unwrap());
         assert!(saved.media_connections[0].allows_file(1,"/tv/skip.bin").unwrap());
         assert!(path.is_file());assert!(inv::load(&project,&next,&saved.media_connections[0]).unwrap().stale);
+    }
+    #[test]fn metadata_preflight_exceeds_transaction_limit_without_partial_plan(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        let media=root.join("media");std::fs::create_dir(&media).unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
+        let project=root.join("large-metadata.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
+        crate::project::create_managed(&project,&p).unwrap();let (_,rev)=crate::project::load_revision(&project).unwrap();
+        let total=MAX_BATCH as u64+1;
+        let stamp=std::time::SystemTime::UNIX_EPOCH+std::time::Duration::from_secs(100);
+        let files:Vec<_>=(1..=total).map(|n|{let name=format!("{n}.bin");MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:n,remote_path:format!("/tv/{name}"),bytes:8,local_path:Some(media.join(name)),state:FileState::Ready,modified:Some(stamp)}}).collect();
+        let before=std::fs::read(&project).unwrap();
+        let publish=|files:Vec<MediaFile>|{
+            let attempt=inv::begin(&project,&rev,&c).unwrap();
+            inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
+        };
+        // Separate fixtures for the clean and blocked cases avoid treating
+        // a changed availability observation as a fresh baseline.
+        let mut blocked=files.clone();blocked.last_mut().unwrap().state=FileState::Unavailable;blocked.last_mut().unwrap().modified=None;
+        publish(blocked);
+        let start=std::time::Instant::now();
+        let CombinedReview::Held(hold)=review_all_saved_scopes(&project,&rev,None).unwrap() else{panic!("late issue must hold");};
+        assert_eq!(hold.rows.len(),1);assert_eq!(hold.rows[0].selection.file_id,total);
+        assert!(hold.rows[0].scope_issue.as_ref().unwrap().contains("Unavailable"));assert!(hold.rows[0].evidence.is_none());
+        assert_eq!(std::fs::read(&project).unwrap(),before);
+        println!("LARGE_PREFLIGHT_MEASUREMENT candidates={} elapsed_ms={}",total,start.elapsed().as_millis());
+        let clean=root.join("clean-metadata.json.das");crate::project::create_managed(&clean,&p).unwrap();
+        let (_,clean_rev)=crate::project::load_revision(&clean).unwrap();
+        let attempt=inv::begin(&clean,&clean_rev,&c).unwrap();
+        inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
+        let clean_before=std::fs::read(&clean).unwrap();
+        let error=match review_all_saved_scopes(&clean,&clean_rev,None){Err(e)=>e.to_string(),Ok(_)=>panic!("oversized plan must be refused")};
+        assert!(error.contains(&format!("{total} files passed metadata preflight")));
+        assert_eq!(std::fs::read(&clean).unwrap(),clean_before);
     }
     #[test]fn full_batch_capacity_measurement(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
