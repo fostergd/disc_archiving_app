@@ -1998,12 +1998,17 @@ impl Studio{
                 let options=ScanOptions{extensions:self.extensions.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
                     exclude:self.exclusions.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),hash:self.hash};
                 if self.media_appended.is_empty(){
-                    self.spawn_named(ctx,"Scanning sources",move||Ok(Work::Inventory(disc_archive::refresh::scan_selected(&roots,&options,&selection)?)));
+                    self.spawn_media_review(ctx,"Scanning sources",move||{
+                        let inventory=disc_archive::refresh::scan_selected(&roots,&options,&selection)?;
+                        disc_archive::progress::checkpoint()?;
+                        Ok(Work::Inventory(inventory))
+                    });
                 }else if let Some(saved)=self.inventory.clone(){
                     let media=match disc_archive::media_append::active_entries(&self.media_appended,&self.media_relocations){Ok(v)=>v,Err(e)=>{self.status=e.to_string();return;}};let planned=self.plan.is_some();
-                    self.spawn_named(ctx,"Reconstructing mixed inventory",move||{
+                    self.spawn_media_review(ctx,"Reconstructing mixed inventory",move||{
                         let mixed=disc_archive::media_append::reconstruct(&saved,disc_archive::refresh::scan_selected(&roots,&options,&selection)?,&media)?;
                         let next=if planned{disc_archive::media_append::preserve_planned_inventory(&saved,mixed)?}else{mixed};
+                        disc_archive::progress::checkpoint()?;
                         Ok(Work::MixedInventory(next))
                     });
                 }
@@ -2012,6 +2017,38 @@ impl Studio{
     fn provider_scope_drafts_pending(&self)->bool{
         self.inline_cache.values().any(|cache|cache.rules.as_ref().is_some_and(|rules|rules.scope()!=cache.saved.scope))
         ||self.library_inline_id.is_some()&&self.media_hierarchy.as_ref().is_some_and(|rules|self.media_connections.iter().find(|c|c.instance==self.media_instance).is_some_and(|c|rules.scope()!=c.scope))
+    }
+    fn apply_provider_scope_drafts(&mut self)->anyhow::Result<usize>{
+        use disc_archive::media::{validate_connections,validate_http_trust};
+        if self.worker.is_some()||self.global_selection_dirty||!self.burn_requests.is_empty(){anyhow::bail!("Finish provider membership changes and pending work before applying scopes");}
+        self.stash_inline_tree();
+        let mut next=self.media_connections.clone();
+        let mut changed_ids=Vec::new();
+        for (id,cache) in &self.inline_cache{
+            let Some(rules)=&cache.rules else{continue;};
+            let scope=rules.scope();
+            if scope==cache.saved.scope{continue;}
+            let slot=next.iter_mut().find(|c|c.instance.eq_ignore_ascii_case(id)).ok_or_else(||anyhow::anyhow!("Provider draft is no longer attached: {id}"))?;
+            if *slot!=cache.saved{anyhow::bail!("Provider draft changed; discard and reopen {id}");}
+            slot.scope=scope;slot.validate().map_err(|e|anyhow::anyhow!("Invalid selection for {id}: {e}"))?;
+            changed_ids.push(id.clone());
+        }
+        validate_connections(&next)?;validate_http_trust(&self.media_http_trust,&next)?;
+        let changes=changed_ids.len();
+        if changes==0{return Ok(0);}
+        // Rebind only exact previously validated changed snapshots.
+        for id in changed_ids{
+            if let Some(cache)=self.inline_cache.get_mut(&id){
+                if let Some(c)=next.iter().find(|c|c.instance.eq_ignore_ascii_case(&id)){cache.saved=c.clone();}
+            }
+        }
+        self.media_connections=next;self.dirty=true;
+        self.source_check=None;self.combined_hold=None;self.hold_exclude=None;self.hold_selected.clear();self.pending_mapping=None;self.physical_summary=None;
+        self.refresh_report=None;self.refresh_proposal=None;self.readiness=None;
+        self.media_queue.clear();
+        self.select_saved_media(disc_archive::media::ConnectionSettings{instance:String::new(),service:disc_archive::media::Service::Sonarr,base_url:String::new(),mappings:vec![],scope:disc_archive::media::Scope::All});
+        self.status=format!("Applied {changes} provider scope draft(s); saved observations and archive plan retained");
+        Ok(changes)
     }
     fn initial_source_drafts_pending(&self)->bool{
         self.global_selection_dirty||self.provider_scope_drafts_pending()
@@ -3435,7 +3472,7 @@ impl Studio{
             if ui.add_enabled(!self.provider_scope_drafts_pending()&&!self.global_selection_dirty,egui::Button::new("Open inventory review")).clicked(){self.tab=13;}
         });
         if self.global_registry.is_none(){ui.weak("Global settings unavailable; existing project connections remain visible.");}
-        if self.provider_scope_drafts_pending(){ui.weak("Apply or discard provider scope drafts before changing membership.");}
+        if self.provider_scope_drafts_pending(){ui.weak("Review pending scopes together below. Membership changes require applied or discarded scopes.");}
         let mut spans=vec![];
         for network in [false,true]{
             spans.push(PickerSpan::LocalGroup(network));
@@ -3676,6 +3713,22 @@ impl Studio{
                 }else{self.picker_focus=None;}
             }
         }
+        if self.provider_scope_drafts_pending(){
+            let pending=self.inline_cache.values().filter(|cache|cache.rules.as_ref().is_some_and(|r|r.scope()!=cache.saved.scope)).count();
+            ui.separator();
+            ui.strong(format!("{pending} provider scope draft(s) pending"));
+            for cache in self.inline_cache.values().filter(|cache|cache.rules.as_ref().is_some_and(|r|r.scope()!=cache.saved.scope)){
+                let mut next=cache.saved.clone();next.scope=cache.rules.as_ref().unwrap().scope();
+                ui.horizontal_wrapped(|ui|{
+                    ui.label(&next.instance);
+                    if next.validate().is_err(){ui.colored_label(ui.visuals().warn_fg_color,"Invalid or empty selection");}
+                    else{ui.weak("Ready to apply");}
+                });
+            }
+            if ui.add_enabled(self.worker.is_none()&&!self.global_selection_dirty&&self.burn_requests.is_empty(),primary_button(ui,"Apply all provider scopes")).clicked(){
+                if let Err(e)=self.apply_provider_scope_drafts(){self.status=e.to_string();self.status_error=true;}
+            }
+        }
         self.mapping_repair_ui(ui);
     }
     // Explicit read-only metadata requests; no observation, journal,
@@ -3726,8 +3779,13 @@ impl Studio{
         if !can_browse{ui.weak("Apply provider selection and authorize the exact endpoint before browsing.");}
         else if !ready{ui.weak("Browse metadata without saving the project. Inventory review still requires a saved revision.");}
         if self.media_hierarchy.is_none(){
-            ui.label("Saved legacy selection retained.");
-            if ui.button("Start new hierarchical selection").clicked(){self.media_hierarchy=Some(HierarchyRules::new(false));}
+            ui.label("Saved legacy selection retained. Legacy roots, IDs and path filters can intersect; hierarchical overrides are not equivalent in general.");
+            ui.collapsing("Inspect original selection rules",|ui|{
+                let text=serde_json::to_string_pretty(&saved.scope).unwrap_or_else(|_|"Scope unavailable".into());
+                egui::ScrollArea::vertical().id_salt("legacy_scope_original").max_height(140.).show(ui,|ui|{ui.monospace(&text);});
+                if ui.button("Copy original scope").clicked(){ui.ctx().copy_text(text);}
+            });
+            if ui.button("Start replacement hierarchical draft").on_hover_text("This starts an empty replacement, not a conversion. Existing observations and archive assignments remain unchanged.").clicked(){self.media_hierarchy=Some(HierarchyRules::new(false));}
             if ui.button("Inspect legacy selection").clicked(){self.inline_expanded.remove(&id);self.inline_cache.remove(&id);self.library_inline_id=None;self.media_scope_open=true;self.tab=13;return;}
         }
         if let Some(rules)=self.media_hierarchy.as_mut(){
@@ -3743,17 +3801,11 @@ impl Studio{
             let mut next=saved.clone();next.scope=scope;
             let valid=next.validate().is_ok();
             if !valid{ui.weak("Select at least one source, or close and deselect an unused provider in Services.");}
-            if ui.add_enabled(valid&&next!=saved&&self.worker.is_none(),egui::Button::new("Apply media scope to project")).clicked(){
-                if let Some(c)=self.media_connections.iter_mut().find(|c|**c==saved){*c=next;}
-                self.dirty=true;self.global_selection_dirty=false;
-                self.media_result=None;self.media_observation_id=None;self.media_result_stale=true;
-                self.media_selected.clear();self.media_queue.clear();self.media_proposal=None;self.media_match=None;self.media_version_review=None;self.media_version_instance_reset();self.media_apply_confirm=false;self.media_ack_confirm=false;
-                self.status="Media scope applied to project draft; existing archive plan retained.".into();
-            }
+            if valid&&next!=saved{ui.weak("Scope changes are pending. Apply all provider scopes below the shared tree.");}
         }
         if !self.media_result_status.is_empty(){ui.label(&self.media_result_status);}
         let draft_unchanged=self.media_hierarchy.as_ref().map(|r|r.scope()==saved.scope).unwrap_or(true);
-        if ui.add_enabled(ready&&draft_unchanged,egui::Button::new("Open saved inventory / review")).clicked(){
+        if ui.add_enabled(ready&&draft_unchanged&&!self.provider_scope_drafts_pending(),egui::Button::new("Open saved inventory / review")).clicked(){
             self.stash_inline_tree();self.tab=13;self.run_media_action(ui.ctx(),saved,MediaAction::Load);
         }
     }
@@ -4603,6 +4655,34 @@ mod redesigned_workspace_smoke_tests{
         assert_eq!(source_group_state(&s.sources,&s.local_browser_roots,&s.source_selection,false),(false,false,3));
         assert!(s.worker.is_none());assert!(s.can_create_managed());
         s.inventory=Some(Inventory::default());assert!(!s.can_create_managed());
+    }
+    #[test]
+    fn scope_drafts_apply_atomically_across_providers(){
+        use disc_archive::media::{ConnectionSettings,HierarchyRules,Scope,Service,HttpTrust};
+        let mut s=Studio::default();
+        let a=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"http://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+        let b=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+        s.media_connections=vec![a.clone(),b.clone()];s.media_http_trust=vec![HttpTrust::for_connection(&a)];
+        s.activate_inline_tree(a.clone());s.media_hierarchy.as_mut().unwrap().set_parent(1,None,false);s.stash_inline_tree();
+        s.activate_inline_tree(b.clone());s.media_hierarchy=Some(HierarchyRules::new(false));s.stash_inline_tree();
+        assert!(s.apply_provider_scope_drafts().is_err());assert_eq!(s.media_connections,vec![a.clone(),b.clone()]);assert!(!s.dirty);assert!(s.provider_scope_drafts_pending());
+        s.inline_cache.get_mut("music").unwrap().rules.as_mut().unwrap().set_parent(1,None,true);
+        let expected_a=s.inline_cache["tv"].rules.as_ref().unwrap().scope();
+        let expected_b=s.inline_cache["music"].rules.as_ref().unwrap().scope();
+        assert_eq!(s.apply_provider_scope_drafts().unwrap(),2);
+        assert_eq!(s.media_connections[0].scope,expected_a);assert_eq!(s.media_connections[1].scope,expected_b);
+        assert_eq!(s.media_http_trust,vec![HttpTrust::for_connection(&a)]);
+        assert_eq!(s.media_connections[0].base_url,a.base_url);assert_eq!(s.media_connections[1].base_url,b.base_url);
+        assert!(!s.provider_scope_drafts_pending());assert!(s.dirty);assert!(s.worker.is_none());
+        assert_eq!(s.inline_cache["tv"].saved,s.media_connections[0]);assert_eq!(s.inline_cache["music"].saved,s.media_connections[1]);
+        assert_eq!(s.apply_provider_scope_drafts().unwrap(),0);
+        // An externally changed connection cannot reuse an old scope draft.
+        let prior=s.media_connections.clone();
+        s.inline_cache.get_mut("tv").unwrap().rules.as_mut().unwrap().set_parent(2,None,false);
+        s.media_connections[0].base_url="https://changed.invalid".into();s.media_http_trust.clear();
+        let changed=s.media_connections.clone();
+        assert!(s.apply_provider_scope_drafts().is_err());assert_eq!(s.media_connections,changed);
+        assert_eq!(s.inline_cache["tv"].saved,prior[0]);
     }
     #[test]
     fn local_picker_reuses_rows_and_invalidates_on_changes(){
