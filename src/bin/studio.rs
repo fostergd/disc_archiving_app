@@ -235,10 +235,14 @@ fn source_directory_children(path:&std::path::Path)->anyhow::Result<Vec<(PathBuf
         #[cfg(windows)]{use std::os::windows::fs::MetadataExt;if meta.file_attributes()&0x400!=0{return false;}}
         true
     }
+    let mut is_file=false;
     for ancestor in path.ancestors().filter(|p|!p.as_os_str().is_empty()){
         let meta=std::fs::symlink_metadata(ancestor)?;
-        if !safe(&meta)||!meta.is_dir(){anyhow::bail!("Unsafe or redirected source directory");}
+        if !safe(&meta){anyhow::bail!("Unsafe or redirected source path");}
+        if ancestor==path&&meta.is_file(){is_file=true;}
+        else if !meta.is_dir(){anyhow::bail!("Unsafe or redirected source directory");}
     }
+    if is_file{return Ok(Vec::new());}
     let mut rows=Vec::new();
     for entry in std::fs::read_dir(path)?{
         disc_archive::progress::checkpoint()?;
@@ -252,6 +256,23 @@ fn source_directory_children(path:&std::path::Path)->anyhow::Result<Vec<(PathBuf
 fn is_unc_source(path:&std::path::Path)->bool{
     let value=path.to_string_lossy().replace('\\',"/");
     value.starts_with("//?/UNC/")||value.to_ascii_lowercase().starts_with("//?/unc/")||(value.starts_with("//")&&!value.starts_with("//?/")&&!value.starts_with("//./"))
+}
+fn source_browser_rows(selected:&[PathBuf],browse:&[PathBuf],cache:&std::collections::BTreeMap<PathBuf,Vec<(PathBuf,bool)>>,open:&std::collections::BTreeSet<PathBuf>,network:bool)->Vec<(PathBuf,bool,usize)>{
+    let mut roots:Vec<_>=selected.iter().chain(browse).filter(|p|is_unc_source(p)==network).cloned().collect();
+    roots.sort_by(|a,b|a.components().count().cmp(&b.components().count()).then_with(||a.cmp(b)));
+    roots.dedup();
+    let mut stack:Vec<_>=roots.into_iter().rev().map(|p|(p,true,0usize)).collect();
+    let mut seen=std::collections::BTreeSet::new();
+    let mut rows=Vec::new();
+    while let Some((path,dir,depth))=stack.pop(){
+        if rows.len()>=100_000{break;}
+        if !seen.insert(path.clone()){continue;}
+        if dir&&depth<64&&open.contains(&path){
+            if let Some(children)=cache.get(&path){stack.extend(children.iter().rev().map(|(p,d)|(p.clone(),*d,depth+1)));}
+        }
+        rows.push((path,dir,depth));
+    }
+    rows
 }
 fn gb(n:u64)->String{format!("{:.2} GB",n as f64/1e9)}
 fn open_project_work(path:PathBuf)->anyhow::Result<Work>{
@@ -550,7 +571,7 @@ impl Studio{
                     self.media_config_open=true;self.media_remove_confirm=false;
                     self.status="Service profile loaded as draft; existing matching project selection retained. Save connection explicitly.".into();
                 }
-                Work::SourceChildren(root,children)=>{self.local_browser_cache.insert(root.clone(),children);self.local_browser_open.insert(root);self.status="Folder listing loaded; archive sources unchanged".into();},
+                Work::SourceChildren(root,children)=>{self.local_browser_cache.insert(root.clone(),children);self.local_browser_open.insert(root);self.status="Source branch inspected; archive sources unchanged".into();},
                 Work::InitialSourcesPrepared(revision,inventory,catalog,rows)=>{
                     self.inventory=Some(inventory);self.inventory_stale=false;self.hash=true;self.dirty=false;
                     self.source_check=Some((revision.clone(),rows.clone()));
@@ -1460,15 +1481,19 @@ impl Studio{
         // Keep both panes wide enough for nested trees and result controls.
         if ui.available_width()>=1200.0 {
             ui.columns(2,|cols|{
-                self.source_selection_ui(&mut cols[0],ctx);
-                self.global_sources_ui(&mut cols[0]);
+                studio_card(&mut cols[0],|ui|self.library_source_picker_ui(ui,ctx));
                 studio_card(&mut cols[1],|ui|self.source_results_ui(ui,ctx));
             });
         }else{
-            self.source_selection_ui(ui,ctx);
-            self.global_sources_ui(ui);
+            studio_card(ui,|ui|self.library_source_picker_ui(ui,ctx));
             studio_card(ui,|ui|self.source_results_ui(ui,ctx));
         }
+    }
+    fn library_source_picker_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        ui.heading("Source tree");
+        ui.weak("Local paths, network shares and Services share this project selection. Expand only the branches you need.");
+        self.source_selection_ui(ui,ctx);
+        self.global_sources_ui(ui);
     }
     fn source_refresh_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,settings:bool){
         use disc_archive::refresh::Kind;
@@ -1692,38 +1717,33 @@ impl Studio{
         });
     }
     fn source_browser_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        egui::CollapsingHeader::new("Browse local / network source tree").default_open(true).show(ui,|ui|{
-            ui.weak("Choose a folder to browse without adding it. Expand branches to load one directory at a time. Select a whole folder or specific descendants.");
+        ui.scope(|ui|{
+            ui.weak("Selected paths appear here immediately. Choose another folder to browse without adding it. Expand to inspect one branch at a time.");
             ui.horizontal_wrapped(|ui|{
                 if ui.button("Choose browse root").clicked(){if let Some(path)=rfd::FileDialog::new().pick_folder(){
                     if !self.local_browser_roots.contains(&path){self.local_browser_roots.push(path);}
                 }}
                 if ui.button("Clear browse cache").clicked(){self.local_browser_roots.clear();self.local_browser_cache.clear();self.local_browser_open.clear();}
-                ui.weak("Use Browse beside a saved source to add it here without scanning.");
+                ui.weak("Clearing the browse cache does not remove selected paths.");
             });
-            let mut rows=Vec::new();
-            // Only open directory branches are flattened. Unopened folders
-            // inherit selection without filesystem access.
-            let mut browse_roots=self.local_browser_roots.clone();
-            // Preserve explicit browse roots, including selected files as
-            // entries in the separate selected-root summary, not as directories.
-            let mut stack:Vec<_>=browse_roots.drain(..).rev().map(|p|(p,true,0usize)).collect();
-            while let Some((path,dir,depth))=stack.pop(){
-                if rows.len()>=100_000{break;}
-                if dir&&depth<64&&self.local_browser_open.contains(&path){
-                    if let Some(children)=self.local_browser_cache.get(&path){stack.extend(children.iter().rev().map(|(p,d)|(p.clone(),*d,depth+1)));}
-                }
-                rows.push((path,dir,depth));
-            }
-            let mut request=None;let mut add=None;let mut remove=None;let mut rule_change=None;
-            egui::ScrollArea::vertical().id_salt("local_source_browser").max_height(340.).show_rows(ui,25.,rows.len(),|ui,range|{
+            let mut request=None;let mut add=None;let mut remove=None;let mut rule_change=None;let mut clear_group=None;
+            for (network,title) in [(false,"Local files and folders / mapped drives"),(true,"Network shares")]{
+                let rows=source_browser_rows(&self.sources,&self.local_browser_roots,&self.local_browser_cache,&self.local_browser_open,network);
+                let count=self.sources.iter().filter(|p|is_unc_source(p)==network).count();
+                egui::CollapsingHeader::new(title).id_salt(("source_category",network)).default_open(true).show(ui,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        ui.weak(format!("{count} selected roots"));
+                        if ui.add_enabled(count>0,egui::Button::new("Clear selected roots").small()).clicked(){clear_group=Some(network);}
+                    });
+                    if rows.is_empty(){ui.weak("No paths in this category.");}
+            egui::ScrollArea::vertical().id_salt(("local_source_browser",network)).max_height(340.).show_rows(ui,25.,rows.len(),|ui,range|{
                 for i in range{
                     let (path,dir,depth)=&rows[i];
                     ui.push_id(path,|ui|ui.horizontal(|ui|{
                         ui.add_space(((*depth).min(24)*16) as f32);
                         if *dir&&*depth<64{
                             let expanded=self.local_browser_open.contains(path);
-                            if ui.add_enabled(self.worker.is_none(),egui::Button::new(if expanded{"v"}else{">"}).small()).clicked(){
+                            if ui.add_enabled(self.worker.is_none(),egui::Button::new(if expanded{"v"}else{">"}).small()).on_hover_text("Inspect directory or file; no archive scan").clicked(){
                                 if expanded{self.local_browser_open.remove(path);}
                                 else if self.local_browser_cache.contains_key(path){self.local_browser_open.insert(path.clone());}
                                 else{request=Some(path.clone());}
@@ -1747,11 +1767,21 @@ impl Studio{
                                 else if exact&&!checked{remove=Some(path.clone());}
                             }else if checked{add=Some(path.clone());}
                         }
+                        response.context_menu(|ui|{
+                            if ui.button("Copy source path").clicked(){ui.ctx().copy_text(path.display().to_string());ui.close_menu();}
+                            if exact&&ui.button("Remove this selected root").clicked(){remove=Some(path.clone());ui.close_menu();}
+                        });
                         response.on_hover_text(path.display().to_string());
                     }));
                 }
             });
-            if rows.len()>=100_000{ui.weak("Visible tree limit reached; collapse some branches.");}
+                    if rows.len()>=100_000{ui.weak("Visible tree limit reached; collapse some branches.");}
+                });
+            }
+            if let Some(network)=clear_group{
+                let removed:Vec<_>=self.sources.iter().filter(|p|is_unc_source(p)==network).cloned().collect();
+                self.sources.retain(|p|!removed.contains(p));self.refreshable_sources.retain(|p|!removed.contains(p));self.subtree_refresh.retain(|r|!removed.contains(&r.source));self.source_selection.retain(|r|!removed.contains(&r.source));self.source_changed();
+            }
             if let Some(path)=remove{
                 self.sources.retain(|p|p!=&path);self.refreshable_sources.retain(|p|p!=&path);self.subtree_refresh.retain(|r|r.source!=path);self.source_selection.retain(|r|r.source!=path);self.source_changed();
             }
@@ -1799,37 +1829,11 @@ impl Studio{
                     self.add(PathBuf::from(self.source_text.trim()));self.source_text.clear();
                 }
             });
+            ui.horizontal_wrapped(|ui|{
+                ui.strong(format!("{} selected local/network roots",self.sources.len()));
+                if ui.add_enabled(!self.sources.is_empty(),egui::Button::new("Clear all local/network selections")).clicked(){self.sources.clear();self.refreshable_sources.clear();self.subtree_refresh.clear();self.source_selection.clear();self.source_changed();}
+            });
             self.source_browser_ui(ui,ctx);
-            ui.horizontal(|ui|{
-                ui.strong(format!("Selected sources ({})",self.sources.len()));
-                if ui.add_enabled(!self.sources.is_empty(),egui::Button::new("Clear list")).clicked(){self.sources.clear();self.refreshable_sources.clear();self.subtree_refresh.clear();self.source_selection.clear();self.source_changed();}
-            });
-            if self.sources.is_empty(){ui.label("No sources selected.");}
-            let mut remove=std::collections::BTreeSet::new();
-            egui::ScrollArea::vertical().id_salt("source_list").max_height(220.0).show(ui,|ui|{
-                for (network,title) in [(false,"Local files and folders / mapped drives"),(true,"Network shares")]{
-                    let rows:Vec<_>=self.sources.iter().enumerate().filter(|(_,p)|is_unc_source(p)==network).collect();
-                    ui.horizontal(|ui|{
-                        let mut checked=!rows.is_empty();
-                        if ui.add_enabled(checked,egui::Checkbox::new(&mut checked,title)).changed()&&!checked{remove.extend(rows.iter().map(|(i,_)|*i));}
-                        ui.weak(format!("({})",rows.len()));
-                    });
-                    ui.indent(("source_group",network),|ui|{
-                        for (i,p) in rows{
-                            let mut included=true;
-                            ui.horizontal(|ui|{
-                                if ui.small_button("Browse").on_hover_text("Add this path to the browser; expand only if it is a folder").clicked()&&!self.local_browser_roots.contains(p){self.local_browser_roots.push(p.clone());}
-                                let partial=disc_archive::refresh::source_partial(p,Path::new(""),&self.source_selection);
-                                if ui.add(egui::Checkbox::new(&mut included,p.display().to_string()).indeterminate(partial)).changed()&&!included{remove.insert(i);}
-                            });
-                        }
-                    });
-                }
-            });
-            if !remove.is_empty(){
-                for i in remove.into_iter().rev(){let root=self.sources.remove(i);self.refreshable_sources.retain(|p|p!=&root);self.subtree_refresh.retain(|r|r.source!=root);self.source_selection.retain(|r|r.source!=root);}
-                self.source_changed();
-            }
             ui.add_space(8.0);
             ui.collapsing("Scan options",|ui|{
             if ui.checkbox(&mut self.hash,"Calculate file checksums (SHA-256)").changed(){self.source_changed();}
@@ -1842,6 +1846,16 @@ impl Studio{
             });
             });
             ui.add_space(8.0);
+            if self.plan.is_none()&&!self.media_connections.is_empty(){
+                ui.collapsing("Advanced: local-only scan",|ui|self.local_scan_ui(ui,ctx));
+            }else{self.local_scan_ui(ui,ctx);}
+        });
+        ui.collapsing("Advanced source maintenance",|ui|{
+            self.source_refresh_ui(ui,ctx,true);
+            self.manual_archive_ui(ui,ctx);
+        });
+    }
+    fn local_scan_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
             if ui.add_enabled(!self.sources.is_empty()||!self.media_appended.is_empty(),primary_button(ui,if self.inventory.is_some(){"Rescan selected sources"}else{"Scan selected sources"}).min_size(egui::vec2(190.0,36.0))).clicked(){
                 let roots=self.sources.clone();let selection=self.source_selection.clone();
                 let options=ScanOptions{extensions:self.extensions.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
@@ -1857,11 +1871,6 @@ impl Studio{
                     });
                 }
             }
-        });
-        ui.collapsing("Advanced source maintenance",|ui|{
-            self.source_refresh_ui(ui,ctx,true);
-            self.manual_archive_ui(ui,ctx);
-        });
     }
     fn provider_scope_drafts_pending(&self)->bool{
         self.inline_cache.values().any(|cache|cache.rules.as_ref().is_some_and(|rules|rules.scope()!=cache.saved.scope))
@@ -3269,7 +3278,7 @@ impl Studio{
         let can_adopt=!self.dirty&&!self.initial_source_drafts_pending()&&self.worker.is_none()&&self.burn_requests.is_empty()&&self.project_revision.is_some()&&self.project_path.is_some();
         ui.group(|ui|{
             ui.horizontal_wrapped(|ui|{
-                ui.strong("Media sources");
+                ui.strong("Configured services");
                 if ui.button("Configure services").clicked(){self.tab=14;}
                 if ui.add_enabled(!self.global_selection_dirty,egui::Button::new("Reload configured services")).clicked(){self.reload_global_registry();}
             });
@@ -4489,5 +4498,24 @@ fn local_source_browser_reads_one_level_without_changing_sources(){
     let rows=source_directory_children(&root).unwrap();
     assert_eq!(rows,vec![(dir.clone(),true),(root.join("file.bin"),false)]);
     assert_eq!(source_directory_children(&dir).unwrap(),vec![(dir.join("nested.bin"),false)]);
+    assert!(source_directory_children(&root.join("file.bin")).unwrap().is_empty());
     let studio=Studio::default();assert!(studio.sources.is_empty()&&!studio.dirty);
+}
+
+#[cfg(test)]
+#[test]
+fn selected_source_rows_share_browse_tree_without_duplicate_paths(){
+    let root=PathBuf::from("root");let child=root.join("child");let file=child.join("file.bin");
+    let selected=vec![child.clone(),file.clone()];
+    let browse=vec![root.clone(),child.clone()];
+    let cache=std::collections::BTreeMap::from([(root.clone(),vec![(child.clone(),true)]),(child.clone(),vec![(file.clone(),false)])]);
+    let open=std::collections::BTreeSet::from([root.clone(),child.clone()]);
+    assert_eq!(source_browser_rows(&selected,&browse,&cache,&open,false),vec![(root.clone(),true,0),(child.clone(),true,1),(file.clone(),false,2)]);
+    let closed=std::collections::BTreeSet::new();
+    assert_eq!(source_browser_rows(&selected,&browse,&cache,&closed,false),vec![(root,true,0),(child.clone(),true,0),(file.clone(),true,0)]);
+    let empty=std::collections::BTreeMap::new();
+    assert_eq!(source_browser_rows(&selected,&[],&empty,&closed,false).len(),2);
+    assert!(source_browser_rows(&selected,&browse,&cache,&open,true).is_empty());
+    let unc=PathBuf::from(r"\\server\share");
+    assert_eq!(source_browser_rows(&[unc.clone()],&browse,&cache,&closed,true),vec![(unc,true,0)]);
 }
