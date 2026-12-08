@@ -172,7 +172,36 @@ fn check_saved_media(path:&std::path::Path,revision:&str,c:&disc_archive::media:
     if actual!=revision||!project.media_connections.contains(c){anyhow::bail!("Saved project or connection changed; reopen before accessing media manager");}
     Ok(())
 }
-/// Project-local UI cache. Bind to the exact saved connection snapshot;
+// Metadata-only browsing can use draft scope, but never draft endpoint
+// authorization. Existing project identity takes precedence over registry.
+fn check_inline_browse(project:Option<&(PathBuf,String)>,registered:Option<&(PathBuf,disc_archive::media::RegisteredService)>,c:&disc_archive::media::ConnectionSettings,allow_http:bool)->anyhow::Result<()>{
+    use disc_archive::media::{ServiceProfile,ServiceRegistry};
+    c.validate()?;
+    if c.base_url.starts_with("http://")&&!allow_http{anyhow::bail!("Explicit HTTP authorization required before browsing");}
+    if let Some((path,revision))=project{
+        let (p,actual)=disc_archive::project::load_revision(path)?;
+        if actual!=*revision{anyhow::bail!("Project revision changed; reopen before browsing");}
+        if let Some(saved)=p.media_connections.iter().find(|v|v.instance.eq_ignore_ascii_case(&c.instance)){
+            if ServiceProfile::from_connection(saved)!=ServiceProfile::from_connection(c){
+                anyhow::bail!("Saved provider identity or mappings differ; review and save the connection first");
+            }
+            if c.base_url.starts_with("http://")&&!p.media_http_trust.iter().any(|t|t.matches(c)){
+                anyhow::bail!("Save project HTTP authorization before browsing this existing provider");
+            }
+            return Ok(());
+        }
+    }
+    let (base,reviewed)=registered.ok_or_else(||anyhow::anyhow!("New provider must match a saved application service"))?;
+    reviewed.connection()?;
+    if reviewed.profile!=ServiceProfile::from_connection(c)||!ServiceRegistry::load(base)?.services.contains(reviewed){
+        anyhow::bail!("Application service changed; reload and review before browsing");
+    }
+    if c.base_url.starts_with("http://")&&!reviewed.http_trust.as_ref().is_some_and(|t|t.matches(c)){
+        anyhow::bail!("Authorize this exact HTTP service in application settings first");
+    }
+    Ok(())
+}
+/// Project-local UI cache. Bind to the exact project connection snapshot;
 /// cached API metadata and unsaved rules never modify project data.
 struct InlineTree{
     saved:disc_archive::media::ConnectionSettings,
@@ -1494,6 +1523,7 @@ impl Studio{
         ui.weak("Local paths, network shares and Services share this project selection. Expand only the branches you need.");
         self.source_selection_ui(ui,ctx);
         self.global_sources_ui(ui);
+        self.source_options_ui(ui,ctx);
     }
     fn source_refresh_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,settings:bool){
         use disc_archive::refresh::Kind;
@@ -1834,6 +1864,10 @@ impl Studio{
                 if ui.add_enabled(!self.sources.is_empty(),egui::Button::new("Clear all local/network selections")).clicked(){self.sources.clear();self.refreshable_sources.clear();self.subtree_refresh.clear();self.source_selection.clear();self.source_changed();}
             });
             self.source_browser_ui(ui,ctx);
+        });
+    }
+    fn source_options_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        ui.add_enabled_ui(self.plan.is_none(),|ui|{
             ui.add_space(8.0);
             ui.collapsing("Scan options",|ui|{
             if ui.checkbox(&mut self.hash,"Calculate file checksums (SHA-256)").changed(){self.source_changed();}
@@ -1939,7 +1973,8 @@ impl Studio{
                 let can_scan=self.project_path.is_some()&&self.project_revision.is_some()&&self.worker.is_none()&&self.burn_requests.is_empty()&&!self.initial_source_drafts_pending();
                 if ui.add_enabled(can_scan,primary_button(ui,"Scan and check selected sources").min_size(egui::vec2(200.,36.))).clicked(){self.prepare_initial_sources(ctx);}
                 ui.weak("Scans local selections, saves the project and explicitly checks each configured provider. No plan is applied.");
-                if self.initial_source_drafts_pending(){ui.weak("Save or discard all provider selection drafts first.");}
+                if self.initial_source_drafts_pending(){ui.weak("Apply or discard all provider selection drafts first.");}
+                if self.project_path.is_none(){ui.weak("A managed saved project is required for inventory observations and plan review. Browsing does not require a saved project.");}
                 ui.separator();
                 ui.strong("Source check results");
                 if let Some(rows)=&report{
@@ -3342,7 +3377,7 @@ impl Studio{
                                     if self.library_inline_id.as_deref()==Some(id.as_str()){self.stash_inline_tree();}
                                 }else{self.inline_expanded.insert(id.clone());}
                             }
-                        }else{ui.weak("Save source selection before browsing");}
+                        }else{ui.weak("Apply provider selection to browse");}
                     }));
                     if self.inline_expanded.contains(id){
                         if self.worker.is_none()&&self.tab==0{
@@ -3359,7 +3394,7 @@ impl Studio{
             if self.global_selection_dirty{
                 ui.weak("Review selection before saving. Checked providers include their entire service; partial providers retain their saved scope. Scope changes require a new explicit review. Observed or archived providers cannot be removed here.");
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(self.global_registry.is_some()&&!self.provider_scope_drafts_pending(),egui::Button::new("Save service selection")).clicked(){
+                    if ui.add_enabled(self.global_registry.is_some()&&!self.provider_scope_drafts_pending(),egui::Button::new("Apply provider selection")).clicked(){
                         let result=(||->anyhow::Result<_>{
                             let mut protected:std::collections::BTreeSet<String>=self.media_provenance.iter().map(|v|v.settings.instance.to_ascii_lowercase()).collect();
                             protected.extend(self.media_relocations.iter().map(|v|v.observed.settings.instance.to_ascii_lowercase()));
@@ -3378,7 +3413,7 @@ impl Studio{
                                     self.media_queue.clear();self.inline_cache.clear();self.inline_expanded.clear();
                                     self.select_saved_media(disc_archive::media::ConnectionSettings{instance:String::new(),service:disc_archive::media::Service::Sonarr,base_url:String::new(),mappings:vec![],scope:Scope::All});
                                 }
-                                self.global_selection_dirty=false;self.status="Service selection updated; existing archive plan retained. Save project before review.".into();
+                                self.global_selection_dirty=false;self.status="Provider selection applied to project draft. Browse now; save project before inventory review.".into();
                             },
                             Err(e)=>{self.status=format!("Cannot change services: {e}");self.status_error=true;}
                         }
@@ -3394,19 +3429,53 @@ impl Studio{
         if let Some(saved)=mapping_editor{self.open_provider_mapping_editor(saved);}
         self.mapping_repair_ui(ui);
     }
+    // Explicit read-only metadata requests; no observation, journal,
+    // project or credential writes.
+    fn run_inline_browse(&mut self,ctx:&egui::Context,c:disc_archive::media::ConnectionSettings,branch:Option<u64>){
+        use disc_archive::media::ServiceProfile;
+        if self.worker.is_some()||self.global_selection_dirty||self.library_inline_id.as_deref()!=Some(c.instance.to_ascii_lowercase().as_str())||!self.media_connections.contains(&c){return;}
+        let allow_http=self.media_http_trust.iter().any(|t|t.matches(&c));
+        if !media_action_allowed(&c,MediaAction::Discover,allow_http,false){return;}
+        let project=match (&self.project_path,&self.project_revision){
+            (Some(path),Some(revision))=>Some((path.clone(),revision.clone())),
+            (None,None)=>None,
+            _=>{self.media_result_status="Project revision unavailable; reopen before browsing".into();return;}
+        };
+        let registered=self.global_registry.as_ref().and_then(|r|r.services.iter().find(|v|v.profile==ServiceProfile::from_connection(&c))).cloned().and_then(|v|Self::registry_base().ok().map(|base|(base,v)));
+        self.spawn_media_review(ctx,"Browsing provider metadata",move||{
+            let result=(||->anyhow::Result<MediaActionResult>{
+                check_inline_browse(project.as_ref(),registered.as_ref(),&c,allow_http)?;
+                #[cfg(windows)]{
+                    use disc_archive::media_api as api;
+                    let key=api::load_key(&c)?;let mut get=api::WindowsGet::new(&c,key,allow_http)?;
+                    let result=if let Some(id)=branch{
+                        let mut draft=c.clone();draft.scope=disc_archive::media::Scope::Selected{roots:vec![],parent_ids:vec![id]};draft.validate()?;
+                        let records=api::browse_parent_files(&draft,&mut get)?;
+                        MediaActionResult::Browse(build_parent_trees(records)?,Some(id))
+                    }else{MediaActionResult::Library(api::discover_library(&c,&mut get)?)};
+                    disc_archive::progress::checkpoint()?;
+                    check_inline_browse(project.as_ref(),registered.as_ref(),&c,allow_http)?;
+                    Ok(result)
+                }
+                #[cfg(not(windows))]{let _=branch;anyhow::bail!("Media manager connection requires Windows");}
+            })().map_err(|e|e.to_string());
+            Ok(Work::MediaResult(c,result))
+        });
+    }
     fn inline_provider_ui(&mut self,ui:&mut egui::Ui){
         use disc_archive::media::HierarchyRules;
         let Some(id)=self.library_inline_id.clone() else{return;};
         let Some(saved)=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(&id)).cloned() else{self.library_inline_id=None;return;};
         let ready=!self.dirty&&self.worker.is_none()&&self.project_path.is_some()&&self.project_revision.is_some();
         let trusted=self.media_http_trust.iter().any(|t|t.matches(&saved));
-        let can_browse=ready&&media_action_allowed(&saved,MediaAction::Discover,trusted,false);
+        let can_browse=self.worker.is_none()&&!self.global_selection_dirty&&media_action_allowed(&saved,MediaAction::Discover,trusted,false);
         ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(can_browse,egui::Button::new("Discover library")).clicked(){self.run_media_action(ui.ctx(),saved.clone(),MediaAction::Discover);}
+            if ui.add_enabled(can_browse,egui::Button::new(if self.media_library.is_some(){"Reload library"}else{"Discover library"})).clicked(){self.run_inline_browse(ui.ctx(),saved.clone(),None);}
             if ui.button("Discard draft and collapse").clicked(){self.inline_expanded.remove(&id);self.inline_cache.remove(&id);self.select_saved_media(saved.clone());}
         });
         if self.library_inline_id.is_none(){return;}
-        if !can_browse{ui.weak("Save project changes and authorize the endpoint before browsing.");}
+        if !can_browse{ui.weak("Apply provider selection and authorize the exact endpoint before browsing.");}
+        else if !ready{ui.weak("Browse metadata without saving the project. Inventory review still requires a saved revision.");}
         if self.media_hierarchy.is_none(){
             ui.label("Saved legacy selection retained.");
             if ui.button("Start new hierarchical selection").clicked(){self.media_hierarchy=Some(HierarchyRules::new(false));}
@@ -3415,20 +3484,20 @@ impl Studio{
         let mut branch=None;
         if self.media_hierarchy.is_some(){self.hierarchical_media_ui(ui,&mut branch);}
         if let Some(id)=branch{
-            if can_browse{self.browse_media_paths(ui.ctx(),saved.clone(),saved.clone(),Some(id));}
-            else{self.media_result_status="Save project and authorize the endpoint before loading a branch.".into();}
+            if can_browse{self.run_inline_browse(ui.ctx(),saved.clone(),Some(id));}
+            else{self.media_result_status="Apply provider selection and authorize the endpoint before loading a branch.".into();}
         }
         if let Some(rules)=&self.media_hierarchy{
             let scope=rules.scope();
             let mut next=saved.clone();next.scope=scope;
             let valid=next.validate().is_ok();
             if !valid{ui.weak("Select at least one source, or close and deselect an unused provider in Services.");}
-            if ui.add_enabled(valid&&next!=saved&&self.worker.is_none(),egui::Button::new("Save media selection")).clicked(){
+            if ui.add_enabled(valid&&next!=saved&&self.worker.is_none(),egui::Button::new("Apply media scope to project")).clicked(){
                 if let Some(c)=self.media_connections.iter_mut().find(|c|**c==saved){*c=next;}
                 self.dirty=true;self.global_selection_dirty=false;
                 self.media_result=None;self.media_observation_id=None;self.media_result_stale=true;
                 self.media_selected.clear();self.media_queue.clear();self.media_proposal=None;self.media_match=None;self.media_version_review=None;self.media_version_instance_reset();self.media_apply_confirm=false;self.media_ack_confirm=false;
-                self.status="Media selection saved to project draft; existing archive plan retained.".into();
+                self.status="Media scope applied to project draft; existing archive plan retained.".into();
             }
         }
         if !self.media_result_status.is_empty(){ui.label(&self.media_result_status);}
@@ -4232,6 +4301,38 @@ mod redesigned_workspace_smoke_tests{
         let mut s=Studio::default();
         s.run_media_action(&egui::Context::default(),c,MediaAction::Review);
         assert!(s.worker.is_none());
+    }
+    #[test]
+    fn draft_browse_requires_exact_persisted_identity_and_trust(){
+        use disc_archive::media::{ConnectionSettings,HttpTrust,RegisteredService,Scope,Service,ServiceRegistry};
+        let temp=tempfile::tempdir().unwrap();let base=temp.path().canonicalize().unwrap();let path=base.join("project.json.das");
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"http://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+        let mut entry=RegisteredService::from_connection(&c);entry.http_trust=Some(HttpTrust::for_connection(&c));
+        let mut registry=ServiceRegistry::default();registry.upsert(entry.clone(),false).unwrap();
+        ServiceRegistry::save(&base,&ServiceRegistry::default(),&registry).unwrap();
+        let registered=(base.clone(),entry.clone());
+        assert!(check_inline_browse(None,Some(&registered),&c,true).is_ok());
+        assert!(check_inline_browse(None,Some(&registered),&c,false).is_err());
+        assert!(check_inline_browse(None,None,&c,true).is_err());
+        let mut p=disc_archive::project::Project::default();p.media_connections.push(c.clone());
+        let rev=disc_archive::project::save_new_revision(&path,&p).unwrap();
+        let saved=(path.clone(),rev.clone());
+        assert!(check_inline_browse(Some(&saved),Some(&registered),&c,true).is_err(),"Global trust must not override a saved untrusted endpoint");
+        p.media_http_trust.push(HttpTrust::for_connection(&c));
+        let rev2=disc_archive::project::save_revision(&path,&rev,&p).unwrap();
+        let current=(path.clone(),rev2);
+        let bytes=std::fs::read(&path).unwrap();
+        let mut draft=c.clone();draft.scope=Scope::Selected{roots:vec![],parent_ids:vec![1]};
+        assert!(check_inline_browse(Some(&current),None,&draft,true).is_ok());
+        assert!(check_saved_media(&path,&current.1,&draft).is_err(),"Inventory access still requires exact saved scope");
+        assert!(check_inline_browse(Some(&saved),Some(&registered),&draft,true).is_err());
+        draft.base_url="http://other.invalid".into();
+        assert!(check_inline_browse(Some(&current),Some(&registered),&draft,true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        let mut changed=registry.clone();let mut changed_entry=entry;changed_entry.http_trust=None;changed.upsert(changed_entry,true).unwrap();
+        ServiceRegistry::save(&base,&registry,&changed).unwrap();
+        assert!(check_inline_browse(None,Some(&registered),&c,true).is_err());
+        assert!(check_inline_browse(Some(&current),Some(&registered),&c,true).is_ok(),"Project authorization stays independent of global trust");
     }
     #[test]
     fn pending_worker_cannot_be_replaced(){
