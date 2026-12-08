@@ -389,6 +389,23 @@ impl Studio{
     fn inventory_ready(&self)->bool{
         !self.inventory_stale&&self.inventory.as_ref().is_some_and(|i|!i.files.is_empty()&&i.errors.is_empty())
     }
+    // An explicitly scanned but empty local selection is valid for a
+    // mixed proposal containing media files. Local-only planning still
+    // requires a nonempty inventory.
+    fn mixed_local_ready(&self)->bool{
+        !self.inventory_stale&&(self.sources.is_empty()||self.inventory.as_ref().is_some_and(|i|i.errors.is_empty()))
+    }
+    fn select_browser_parent(&mut self,path:PathBuf){
+        // Choosing a parent covers its selected descendant roots as well.
+        // Do not silently discard distinct refresh policy or selection rules.
+        let descendants:Vec<_>=self.sources.iter().filter(|p|**p!=path&&p.starts_with(&path)).cloned().collect();
+        if descendants.is_empty(){self.add(path);return;}
+        if self.plan.is_some()||descendants.iter().any(|p|self.refreshable_sources.contains(p)||self.subtree_refresh.iter().any(|r|&r.source==p)||self.source_selection.iter().any(|r|&r.source==p)){
+            self.status="Selected descendants have independent policies. Remove or reconcile them explicitly before selecting their parent.".into();self.status_error=true;return;
+        }
+        self.sources.retain(|p|!descendants.contains(p));self.sources.push(path);self.source_changed();
+        self.status="Parent selected; descendant roots consolidated. Rescan to review archive paths.".into();
+    }
     fn clear_catalog_results(&mut self){
         self.catalog_query=None;self.catalog_rows.clear();self.catalog_has_next=false;self.catalog_offset=0;
     }
@@ -1440,7 +1457,8 @@ impl Studio{
     }
     fn sources_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         workspace_heading(ui,"01 / LIBRARY","Select your archive sources","Choose local files, network folders and configured media services. Originals are never modified.");
-        if ui.available_width()>=850.0 {
+        // Keep both panes wide enough for nested trees and result controls.
+        if ui.available_width()>=1200.0 {
             ui.columns(2,|cols|{
                 self.source_selection_ui(&mut cols[0],ctx);
                 self.global_sources_ui(&mut cols[0]);
@@ -1674,18 +1692,22 @@ impl Studio{
         });
     }
     fn source_browser_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        ui.collapsing("Browse local / network source tree",|ui|{
+        egui::CollapsingHeader::new("Browse local / network source tree").default_open(true).show(ui,|ui|{
             ui.weak("Choose a folder to browse without adding it. Expand branches to load one directory at a time. Select a whole folder or specific descendants.");
             ui.horizontal_wrapped(|ui|{
                 if ui.button("Choose browse root").clicked(){if let Some(path)=rfd::FileDialog::new().pick_folder(){
                     if !self.local_browser_roots.contains(&path){self.local_browser_roots.push(path);}
                 }}
                 if ui.button("Clear browse cache").clicked(){self.local_browser_roots.clear();self.local_browser_cache.clear();self.local_browser_open.clear();}
+                ui.weak("Use Browse beside a saved source to add it here without scanning.");
             });
             let mut rows=Vec::new();
             // Only open directory branches are flattened. Unopened folders
             // inherit selection without filesystem access.
-            let mut stack:Vec<_>=self.local_browser_roots.iter().rev().map(|p|(p.clone(),true,0usize)).collect();
+            let mut browse_roots=self.local_browser_roots.clone();
+            // Preserve explicit browse roots, including selected files as
+            // entries in the separate selected-root summary, not as directories.
+            let mut stack:Vec<_>=browse_roots.drain(..).rev().map(|p|(p,true,0usize)).collect();
             while let Some((path,dir,depth))=stack.pop(){
                 if rows.len()>=100_000{break;}
                 if dir&&depth<64&&self.local_browser_open.contains(&path){
@@ -1741,7 +1763,7 @@ impl Studio{
                     Err(e)=>{self.status=e.to_string();self.status_error=true;}
                 }
             }
-            if let Some(path)=add{self.add(path);}
+            if let Some(path)=add{self.select_browser_parent(path);}
             if let Some(path)=request{
                 if self.local_browser_cache.values().map(Vec::len).sum::<usize>()>=100_000{self.status="Source browse cache limit reached; clear cache first.".into();}
                 else{
@@ -1795,7 +1817,11 @@ impl Studio{
                     ui.indent(("source_group",network),|ui|{
                         for (i,p) in rows{
                             let mut included=true;
-                            if ui.checkbox(&mut included,p.display().to_string()).changed()&&!included{remove.insert(i);}
+                            ui.horizontal(|ui|{
+                                if ui.small_button("Browse").on_hover_text("Add this path to the browser; expand only if it is a folder").clicked()&&!self.local_browser_roots.contains(p){self.local_browser_roots.push(p.clone());}
+                                let partial=disc_archive::refresh::source_partial(p,Path::new(""),&self.source_selection);
+                                if ui.add(egui::Checkbox::new(&mut included,p.display().to_string()).indeterminate(partial)).changed()&&!included{remove.insert(i);}
+                            });
                         }
                     });
                 }
@@ -1837,9 +1863,12 @@ impl Studio{
             self.manual_archive_ui(ui,ctx);
         });
     }
-    fn initial_source_drafts_pending(&self)->bool{
-        self.global_selection_dirty||self.inline_cache.values().any(|cache|cache.rules.as_ref().is_some_and(|rules|rules.scope()!=cache.saved.scope))
+    fn provider_scope_drafts_pending(&self)->bool{
+        self.inline_cache.values().any(|cache|cache.rules.as_ref().is_some_and(|rules|rules.scope()!=cache.saved.scope))
         ||self.library_inline_id.is_some()&&self.media_hierarchy.as_ref().is_some_and(|rules|self.media_connections.iter().find(|c|c.instance==self.media_instance).is_some_and(|c|rules.scope()!=c.scope))
+    }
+    fn initial_source_drafts_pending(&self)->bool{
+        self.global_selection_dirty||self.provider_scope_drafts_pending()
     }
     fn prepare_initial_sources(&mut self,ctx:&egui::Context){
         if self.worker.is_some()||self.plan.is_some()||!self.burn_requests.is_empty()||self.initial_source_drafts_pending(){return;}
@@ -1895,11 +1924,11 @@ impl Studio{
         if self.plan.is_none()&&!self.media_connections.is_empty(){
             let report=self.source_check.as_ref().filter(|(revision,_)|self.project_revision.as_ref()==Some(revision)).map(|(_,rows)|rows.clone());
             let checks_ready=report.as_ref().is_some_and(|rows|rows.len()==self.media_connections.len()&&rows.iter().all(|row|row.state=="Complete"&&row.counts.is_some()));
-            let can_review=!self.dirty&&!self.inventory_stale&&!self.initial_source_drafts_pending()&&self.project_path.is_some()&&self.project_revision.is_some()&&self.worker.is_none()&&self.burn_requests.is_empty()&&(self.sources.is_empty()||ready)&&checks_ready;
+            let can_review=!self.dirty&&!self.initial_source_drafts_pending()&&self.project_path.is_some()&&self.project_revision.is_some()&&self.worker.is_none()&&self.burn_requests.is_empty()&&self.mixed_local_ready()&&checks_ready;
             ui.group(|ui|{
                 ui.strong("Initial mixed-source review");
                 let can_scan=self.project_path.is_some()&&self.project_revision.is_some()&&self.worker.is_none()&&self.burn_requests.is_empty()&&!self.initial_source_drafts_pending();
-                if ui.add_enabled(can_scan,egui::Button::new("Scan and check selected sources").min_size(egui::vec2(200.,36.))).clicked(){self.prepare_initial_sources(ctx);}
+                if ui.add_enabled(can_scan,primary_button(ui,"Scan and check selected sources").min_size(egui::vec2(200.,36.))).clicked(){self.prepare_initial_sources(ctx);}
                 ui.weak("Scans local selections, saves the project and explicitly checks each configured provider. No plan is applied.");
                 if self.initial_source_drafts_pending(){ui.weak("Save or discard all provider selection drafts first.");}
                 ui.separator();
@@ -3242,7 +3271,7 @@ impl Studio{
             ui.horizontal_wrapped(|ui|{
                 ui.strong("Media sources");
                 if ui.button("Configure services").clicked(){self.tab=14;}
-                if ui.button("Reload configured services").clicked(){self.reload_global_registry();}
+                if ui.add_enabled(!self.global_selection_dirty,egui::Button::new("Reload configured services")).clicked(){self.reload_global_registry();}
             });
             let registry=self.global_registry.clone().unwrap_or_else(ServiceRegistry::default);
             let mut providers=std::collections::BTreeMap::new();
@@ -3258,11 +3287,13 @@ impl Studio{
                 self.global_selected=self.media_connections.iter().map(|c|c.instance.to_ascii_lowercase()).collect();
                 self.global_whole=self.media_connections.iter().filter(|c|c.scope.is_all()).map(|c|c.instance.to_ascii_lowercase()).collect();
             }
+            let membership_editable=self.inline_expanded.is_empty()&&!self.provider_scope_drafts_pending();
+            if self.provider_scope_drafts_pending(){ui.weak("Reopen providers with unsaved scope drafts and save or discard them before changing service membership.");}
             let mut all=providers.keys().all(|id|self.global_whole.contains(id));
             let partial=!all&&providers.keys().any(|id|self.global_selected.contains(id));
             ui.horizontal(|ui|{
                 if ui.small_button(if self.global_provider_expanded{"v"}else{">"}).clicked(){self.global_provider_expanded=!self.global_provider_expanded;}
-                if ui.add_enabled(self.inline_expanded.is_empty(),egui::Checkbox::new(&mut all,"Services").indeterminate(partial)).changed(){
+                if ui.add_enabled(membership_editable,egui::Checkbox::new(&mut all,"Services").indeterminate(partial)).changed(){
                     self.global_selected.clear();self.global_whole.clear();
                     if all{self.global_selected.extend(providers.keys().cloned());self.global_whole=self.global_selected.clone();}
                     self.global_selection_dirty=true;
@@ -3274,12 +3305,12 @@ impl Studio{
                         let existing=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(id));
                         let mixed=self.global_selected.contains(id)&&!self.global_whole.contains(id);
                         let mut checked=self.global_whole.contains(id);
-                        if ui.add_enabled(self.inline_expanded.is_empty(),egui::Checkbox::new(&mut checked,format!("{} | {}",service.label(),name)).indeterminate(mixed)).changed(){
+                        if ui.add_enabled(membership_editable,egui::Checkbox::new(&mut checked,format!("{} | {}",service.label(),name)).indeterminate(mixed)).changed(){
                             if checked{self.global_selected.insert(id.clone());self.global_whole.insert(id.clone());}
                             else{self.global_selected.remove(id);self.global_whole.remove(id);}
                             self.global_selection_dirty=true;
                         }
-                        if mixed&&ui.add_enabled(self.inline_expanded.is_empty(),egui::Button::new("Deselect").small()).clicked(){self.global_selected.remove(id);self.global_whole.remove(id);self.global_selection_dirty=true;}
+                        if mixed&&ui.add_enabled(membership_editable,egui::Button::new("Deselect").small()).clicked(){self.global_selected.remove(id);self.global_whole.remove(id);self.global_selection_dirty=true;}
                         if let Some(c)=existing{
                             if let Some(entry)=registry.services.iter().find(|e|e.profile.instance.eq_ignore_ascii_case(id)){
                                 if disc_archive::media::ServiceProfile::from_connection(c)!=entry.profile{
@@ -3294,6 +3325,8 @@ impl Studio{
                             }
                             if ui.button("Edit mappings in settings").clicked(){mapping_editor=Some(c.clone());}
                             let expanded=self.inline_expanded.contains(id);
+                            let draft_pending=self.inline_cache.get(id).is_some_and(|cache|cache.rules.as_ref().is_some_and(|r|r.scope()!=cache.saved.scope));
+                            if draft_pending{ui.weak("Unsaved scope draft");}
                             if ui.add_enabled(!self.global_selection_dirty&&self.worker.is_none(),egui::Button::new(if expanded{"Collapse"}else{"Expand"})).clicked(){
                                 if expanded{
                                     self.inline_expanded.remove(id);
@@ -3317,7 +3350,7 @@ impl Studio{
             if self.global_selection_dirty{
                 ui.weak("Review selection before saving. Checked providers include their entire service; partial providers retain their saved scope. Scope changes require a new explicit review. Observed or archived providers cannot be removed here.");
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(self.global_registry.is_some(),egui::Button::new("Save service selection")).clicked(){
+                    if ui.add_enabled(self.global_registry.is_some()&&!self.provider_scope_drafts_pending(),egui::Button::new("Save service selection")).clicked(){
                         let result=(||->anyhow::Result<_>{
                             let mut protected:std::collections::BTreeSet<String>=self.media_provenance.iter().map(|v|v.settings.instance.to_ascii_lowercase()).collect();
                             protected.extend(self.media_relocations.iter().map(|v|v.observed.settings.instance.to_ascii_lowercase()));
@@ -3345,7 +3378,7 @@ impl Studio{
                 });
             }
             if self.worker.is_none(){self.stash_inline_tree();}
-            if ui.add_enabled(self.inline_expanded.is_empty(),egui::Button::new("Open inventory review")).clicked(){self.tab=13;}
+            if ui.add_enabled(self.inline_expanded.is_empty()&&!self.provider_scope_drafts_pending(),egui::Button::new("Open inventory review")).clicked(){self.tab=13;}
             if !self.inline_expanded.is_empty(){ui.weak("Collapse providers to change group membership. Collapsing retains cached branches and unsaved selections.");}
         });
         if let Some((saved,entry))=mapping_review{if let Some(revision)=self.project_revision.clone(){self.pending_mapping=Some((revision,saved,entry));}}
@@ -4144,6 +4177,28 @@ mod redesigned_workspace_smoke_tests{
                 }
             }
         }
+    }
+    #[test]
+    fn initial_mixed_empty_local_inventory_and_cached_drafts_are_distinct(){
+        let mut s=Studio::default();s.sources=vec!["empty".into()];
+        assert!(!s.mixed_local_ready());
+        s.inventory=Some(Inventory::default());assert!(s.mixed_local_ready());assert!(!s.inventory_ready());
+        s.inventory_stale=true;assert!(!s.mixed_local_ready());
+        s.inventory_stale=false;
+        let c=disc_archive::media::ConnectionSettings{instance:"tv".into(),service:disc_archive::media::Service::Sonarr,base_url:"https://example.invalid".into(),scope:disc_archive::media::Scope::All,mappings:vec![]};
+        s.media_connections=vec![c.clone()];s.activate_inline_tree(c);
+        s.media_hierarchy.as_mut().unwrap().set_parent(1,Some("/tv"),false);
+        s.stash_inline_tree();
+        assert!(s.inline_expanded.is_empty());assert!(s.provider_scope_drafts_pending());assert!(s.initial_source_drafts_pending());
+        s.inline_cache.clear();assert!(!s.provider_scope_drafts_pending());
+    }
+    #[test]
+    fn choosing_browser_parent_consolidates_unprotected_descendants_only(){
+        let mut s=Studio::default();let parent=PathBuf::from("root");let child=parent.join("child");
+        s.sources=vec![child.clone()];s.refreshable_sources=vec![child.clone()];
+        s.select_browser_parent(parent.clone());assert_eq!(s.sources,vec![child.clone()]);
+        s.refreshable_sources.clear();s.select_browser_parent(parent.clone());
+        assert_eq!(s.sources,vec![parent]);assert!(s.dirty);
     }
     #[test]
     fn media_actions_require_explicit_http_and_saved_connection(){

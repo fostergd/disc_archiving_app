@@ -180,3 +180,17 @@ Prior A0/A1.3/A1.4 and offline Lidarr observation evidence retained; do not repe
 5. Combined proposal, explicit approval, disc planner assignments/capacities/locking, managed image creation and verification, journal/catalog/history and recording preview safeguards. No physical recording. Verify prepared images and recorded/uncertain assignments protected. Preserve earlier accepted tests; targeted delta and legacy reopen evidence only.
 
 This is a draft sequence, not authorization to begin owner testing. Final exact successful CI and consolidated interface readiness required first.
+
+### Current consolidated acceptance checklist (readiness candidate; supersedes historical delta instructions above)
+
+Do not start until the exact candidate CI succeeds and an explicit owner-testing gate is issued. Preserve previous accepted A0/A1.3/A1.4 and offline observation evidence; use disposable backed-up projects and record exact SHA/build receipt. Retain original project path for observation database ownership. No physical recording, publication or automatic on-open refresh. Test in order:
+
+- A: exact locked Windows build; reopen legacy project, offline observation, journal and shared catalog; compare protected saved data and explain changes. Do not repeat unchanged prior tests merely for new version.
+- B: global service configuration without a project, credential prompt and endpoint trust; attach explicit provider membership, review mapping repair cancel/confirm; unchanged endpoint/scope/trust/history; stale revision/registry refused.
+- C: local/network browse and provider hierarchy: select whole provider and descendants including unloaded paths, multiple independent expansion and cached drafts, partial checkboxes, collapse/reopen, save/discard, parent consolidation and policy protection. No implicit new provider membership. Confirm pending drafts block group edits. Include empty successful local scan with nonempty media selection.
+- D: explicit combined scan/check, cancellation before/between provider requests, per-provider retained/stale results, offline status, preflight file issues, confirmed atomic exclusions, content matches, physical root attribution, no implicit omission. 4096 synthetic cap verified by CI; target network performance separately measured. Review all saved sources, explicit approve only.
+- E: verify mixed inventory and disc assignments, same-size change refusal, protected locked/recorded/uncertain assignments, prepared image references and provenance. Preserve explicit refresh/append/version review and legacy workflows.
+- F: managed image creation/verification, recorded journal/catalog evidence, safe recording preview and authorization controls only; do not start physical write. Verify manual export/storage controls still available.
+- G: interactive layout across supported Windows window sizes and four themes; scrolling, long paths, checkboxes, context menus, navigation, cancel, save/reopen, no unwanted PowerShell popups. Automated render coverage is only a prerequisite, not acceptance.
+
+Known limitations for owner review: 4096 candidates per review, serialized provider requests and cooperative cancellation (native I/O may block), explicit project save before first provider discovery, separate local/network and Services sections, legacy scope/endpoint changes not automatically converted, no silent overwrite of observations or archive history. Do not claim final UX acceptance until actual target evidence is reviewed.
