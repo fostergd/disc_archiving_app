@@ -373,9 +373,10 @@ mod tests{
         let result=crate::progress::cancellable(flag,||get.get(Request::Status));
         assert!(result.unwrap_err().to_string().contains("cancelled"));
     }
-    #[test]fn async_transport_cancels_pending_headers(){assert_pending_http_cancel(false);}
-    #[test]fn async_transport_cancels_pending_body(){assert_pending_http_cancel(true);}
-    fn assert_pending_http_cancel(body:bool){
+    #[test]fn async_transport_cancels_pending_send(){assert_pending_http_cancel(SEND_COMPLETE,"send");}
+    #[test]fn async_transport_cancels_pending_headers(){assert_pending_http_cancel(HEADERS_AVAILABLE,"headers");}
+    #[test]fn async_transport_cancels_pending_body(){assert_pending_http_cancel(READ_COMPLETE,"body");}
+    fn assert_pending_http_cancel(stage:u32,label:&'static str){
         use std::{io::{Read,Write},net::TcpListener,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::{Duration,Instant}};
         {
             let server=TcpListener::bind("127.0.0.1:0").unwrap();
@@ -392,24 +393,32 @@ mod tests{
                 while !request.ends_with(b"\r\n\r\n"){let n=stream.read(&mut b).unwrap();assert!(n>0);request.extend_from_slice(&b[..n]);assert!(request.len()<16384);}
                 let received=String::from_utf8(request).unwrap().to_ascii_lowercase();
                 assert!(received.contains("x-api-key: synthetic-fixture"));
-                // Supply an incomplete header block rather than silence:
-                // even an implementation awaiting initial response bytes
-                // must still wait for the missing header terminator.
-                let prefix:&[u8]=if body{b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n"}else{b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\n"};
+                assert!(received.starts_with("get /arr/api/v3/system/status http/"));
+                // The previous trace proved a partial final header can
+                // leave SENDREQUEST_COMPLETE pending. Keep that exact
+                // fixture as an independent send-completion regression.
+                // For the later header stage, try a complete informational
+                // response followed by an incomplete final response.
+                // Never equate the send wait with HEADERS_AVAILABLE.
+                let prefix:&[u8]=match stage{
+                    SEND_COMPLETE=>b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\n",
+                    HEADERS_AVAILABLE=>b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 16384\r\n",
+                    READ_COMPLETE=>b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n",
+                    _=>unreachable!(),
+                };
                 stream.write_all(prefix).unwrap();
-                eprintln!("NATIVE_HTTP_FIXTURE stage={} prefix_sent=true",if body{"body"}else{"headers"});
+                eprintln!("NATIVE_HTTP_FIXTURE stage={label} prefix_sent=true");
                 // Do not cancel until the request worker has actually timed
                 // out waiting for the specific expected completion callback.
                 // The fallback still releases the fixture on failure.
                 let pending=pending_rx.recv_timeout(Duration::from_secs(10)).is_ok();
-                eprintln!("NATIVE_HTTP_FIXTURE stage={} pending_signal={pending}",if body{"body"}else{"headers"});
+                eprintln!("NATIVE_HTTP_FIXTURE stage={label} pending_signal={pending}");
                 let at=Instant::now();
                 cancel.store(true,Ordering::Relaxed);
                 let returned=wait.recv_timeout(Duration::from_secs(5)).is_ok();
                 (pending,returned,at.elapsed())
             });
             let c=ConnectionSettings{instance:"synthetic".into(),service:Service::Sonarr,base_url:format!("http://127.0.0.1:{port}/arr"),scope:crate::media::Scope::All,mappings:vec![]};
-            let stage=if body{READ_COMPLETE}else{HEADERS_AVAILABLE};
             HTTP_TRACE.with(|v|v.set(true));
             PENDING_HTTP_STAGES.with(|stages|stages.set(0));
             HTTP_CLOSE_DRAINED.with(|count|count.set(0));
@@ -423,7 +432,6 @@ mod tests{
             PENDING_HTTP_SIGNAL.with(|slot|{slot.borrow_mut().take();});
             let _=done.send(());
             let (pending,returned,elapsed)=worker.join().unwrap();
-            let label=if body{"body"}else{"headers"};
             eprintln!("NATIVE_HTTP_OUTCOME stage={label} pending={pending} returned={returned} stages={:#x} drained={} cancelled={}",PENDING_HTTP_STAGES.with(|v|v.get()),HTTP_CLOSE_DRAINED.with(|v|v.get()),result.as_ref().err().is_some_and(|e|e.to_string().contains("cancelled")));
             assert!(pending,"Expected genuinely pending HTTP operation at {label}");
             assert!(result.unwrap_err().to_string().contains("cancelled"));
