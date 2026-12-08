@@ -149,6 +149,48 @@ impl PolicyIndex{
         self.enabled(relative)||(directory&&self.spines.contains(&PathBuf::from(key(relative))))
     }
 }
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct SourceTotal{pub files:usize,pub bytes:u64}
+impl SourceTotal{fn add(&mut self,e:&Entry){self.files+=1;self.bytes=self.bytes.saturating_add(e.bytes);}}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct PhysicalSourceSummary{
+    pub rows:Vec<(PathBuf,bool,SourceTotal)>,
+    pub ambiguous:SourceTotal,pub unmatched:SourceTotal,pub media:SourceTotal,
+}
+/// Explicit metadata-only root resolution. Attribute saved canonical entry
+/// paths, never guess when multiple roots or unavailable roots could match.
+pub fn physical_source_summary(project:&Path,revision:&str)->Result<PhysicalSourceSummary>{
+    let (p,actual)=crate::project::load_revision(project)?;
+    if actual!=revision{bail!("Saved project changed");}
+    let inventory=p.inventory.as_ref().context("No saved inventory")?;
+    let resolve=|path:&Path|->Option<PathBuf>{
+        let m=std::fs::symlink_metadata(path).ok()?;
+        if redirected(&m){return None;}
+        path.canonicalize().ok()
+    };
+    let roots:Vec<_>=p.sources.iter().map(|path|resolve(path)).collect();
+    let incomplete=roots.iter().any(Option::is_none);
+    let active=crate::media_append::active_entries(&p.media_appended,&p.media_relocations)?;
+    let media:HashMap<_,_>=active.iter().map(|e|(&e.archive,e)).collect();
+    let mut summary=PhysicalSourceSummary{rows:p.sources.iter().zip(&roots).map(|(p,r)|(p.clone(),r.is_some(),SourceTotal::default())).collect(),ambiguous:Default::default(),unmatched:Default::default(),media:Default::default()};
+    for e in &inventory.files{
+        progress::checkpoint()?;
+        if media.get(&e.archive).is_some_and(|v|*v==e){summary.media.add(e);continue;}
+        let path=PathBuf::from(key(&e.source));
+        let matches:Vec<_>=roots.iter().enumerate().filter_map(|(i,r)|r.as_ref().filter(|r|path.starts_with(PathBuf::from(key(r)))).map(|_|i)).collect();
+        match matches.as_slice(){
+            [i] if !incomplete=>summary.rows[*i].2.add(e),
+            [] if !incomplete=>summary.unmatched.add(e),
+            _=>summary.ambiguous.add(e),
+        }
+    }
+    for (path,root) in p.sources.iter().zip(&roots){
+        progress::checkpoint()?;
+        if resolve(path)!=*root{bail!("Source root identity changed during attribution");}
+    }
+    if crate::project::load_revision(project)?.1!=revision{bail!("Saved project changed during attribution");}
+    Ok(summary)
+}
 fn overlaps(a:&Path,b:&Path)->bool{
     let a=PathBuf::from(key(a));let b=PathBuf::from(key(b));
     a.starts_with(&b)||b.starts_with(&a)
@@ -635,4 +677,21 @@ fn archive_selection_inherits_unloaded_children_and_reincludes_nested_files(){
     let report=inspect(&restored).unwrap();
     assert!(report.rows.iter().any(|r|r.entry.archive=="Library/skip/keep/added.bin"));
     assert!(!report.rows.iter().any(|r|r.entry.archive.contains("ignored.bin")||r.entry.archive.contains("omit.bin")));
+}
+
+#[cfg(test)]
+#[test]
+fn physical_source_summary_keeps_same_named_roots_separate(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+    let a=root.join("a/Library");let b=root.join("b/Library");
+    std::fs::create_dir_all(&a).unwrap();std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("one.bin"),b"a").unwrap();std::fs::write(b.join("two.bin"),b"bb").unwrap();
+    let mut p=Project::default();p.sources=vec![a.clone(),b.clone()];
+    p.inventory=Some(scan(&p.sources,&ScanOptions::default()).unwrap());
+    let project=root.join("summary.json.das");let rev=crate::project::save_new_revision(&project,&p).unwrap();
+    let totals=physical_source_summary(&project,&rev).unwrap();
+    assert_eq!(totals.rows[0].2,SourceTotal{files:1,bytes:1});assert_eq!(totals.rows[1].2,SourceTotal{files:1,bytes:2});
+    std::fs::rename(&b,root.join("missing")).unwrap();
+    let totals=physical_source_summary(&project,&rev).unwrap();
+    assert!(!totals.rows[1].1);assert_eq!(totals.ambiguous.files,2);
 }

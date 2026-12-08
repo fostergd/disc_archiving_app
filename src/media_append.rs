@@ -161,6 +161,33 @@ pub struct ReviewHold{
 #[derive(Clone)]
 pub struct CombinedHold{pub revision:String,pub rows:Vec<ReviewHold>}
 pub enum CombinedReview{Ready(Proposal),Held(CombinedHold)}
+/// Explicitly exclude one reviewed file path within its API parent's scope.
+/// No legacy scope conversion, source deletion, refresh or plan mutation.
+pub fn exclude_held_file(project:&Path,rev:&str,row:&ReviewHold)->Result<String>{
+    let (mut p,actual)=crate::project::load_revision(project)?;
+    if actual!=rev||p.plan.is_some(){bail!("Saved initial project changed; repeat review");}
+    let history=refresh::bound_history(&p)?;
+    if !history.records.is_empty()||!p.media_appended.is_empty()||!p.media_provenance.is_empty()||!p.media_relocations.is_empty()||!p.manual_archive.is_empty()||!p.prepared_images.is_empty(){bail!("Initial conflict exclusions require a project without archive evidence");}
+    let selection=&row.selection;
+    let view=inv::load(project,rev,&selection.settings)?;
+    if view.stale||view.identity_changed||view.snapshot_id!=Some(selection.observation_id){bail!("Reviewed observation changed; repeat review");}
+    let snapshot=view.snapshot.context("No reviewed observation")?;
+    let file=snapshot.review.files.iter().find(|f|f.file_id==selection.file_id).context("Reviewed file missing")?;
+    if file.parent_id!=row.parent_id||file.remote_path!=row.remote_path||file.bytes!=row.bytes{bail!("Reviewed file identity changed");}
+    let c=p.media_connections.iter_mut().find(|c|**c==selection.settings).context("Saved connection changed")?;
+    let mut rules=match &c.scope{
+        crate::media::Scope::All=>crate::media::HierarchyRules::new(true),
+        crate::media::Scope::Hierarchy(rules)=>rules.clone(),
+        _=>bail!("Legacy scope retained; edit selection explicitly"),
+    };
+    if !rules.path_selected(row.parent_id,&row.remote_path){bail!("File is already excluded");}
+    rules.set_path(row.parent_id,&row.remote_path,false);
+    c.scope=rules.scope();c.validate()?;
+    if c.allows_file(row.parent_id,&row.remote_path)?{bail!("Exclusion did not take effect");}
+    progress::checkpoint()?;
+    check_selections(project,rev,std::slice::from_ref(selection))?;
+    crate::project::save_revision(project,rev,&p)
+}
 pub fn propose_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Result<Proposal>{
     match review_all_saved_scopes(project,rev,shared)?{
         CombinedReview::Ready(p)=>Ok(p),
@@ -770,6 +797,16 @@ mod tests{
         assert!(hold.rows.iter().all(|r|r.media_duplicates==1&&r.local_duplicates==0));
         assert_eq!(hold.rows.iter().map(|r|r.selection.file_id).collect::<Vec<_>>(),vec![1,2]);
         assert_eq!(std::fs::read(&project).unwrap(),before);
+        let mut invalid=hold.rows[0].clone();invalid.parent_id=99;
+        assert!(exclude_held_file(&project,&rev,&invalid).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
+        let next=exclude_held_file(&project,&rev,&hold.rows[0]).unwrap();
+        let saved=crate::project::load(&project).unwrap();
+        assert!(!saved.media_connections[0].allows_file(1,"/tv/1.bin").unwrap());
+        assert!(saved.media_connections[0].allows_file(1,"/tv/2.bin").unwrap());
+        assert!(saved.media_connections[0].allows_file(2,"/tv/1.bin").unwrap());
+        assert!(saved.plan.is_none());assert!(media.join("1.bin").is_file());
+        assert!(inv::load(&project,&next,&saved.media_connections[0]).unwrap().stale);
+        assert!(exclude_held_file(&project,&rev,&hold.rows[1]).is_err());
     }
     #[test]fn full_batch_capacity_measurement(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
