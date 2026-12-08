@@ -198,12 +198,14 @@ pub const MEDIA: &[(&str,u64)] = &[("CD",700_000_000),("DVD",4_700_000_000),("DV
 // Provisional estimate only. Real filesystem image must be measured before writing.
 fn cost(f: &Entry) -> u64 { (f.bytes.saturating_add(2047)/2048*2048).saturating_add(4096) }
 // Recursively preserve the largest folder that fits a disc.
-fn folder_units(files: Vec<Entry>, depth: usize, limit: u64, out: &mut Vec<Vec<Entry>>) {
+fn folder_units(files: Vec<Entry>, depth: usize, limit: u64, out: &mut Vec<Vec<Entry>>) -> Result<()> {
+    progress::checkpoint()?;
     let total = files.iter().fold(0u64, |n,f| n.saturating_add(cost(f)));
-    if total <= limit { if !files.is_empty() { out.push(files); } return; }
+    if total <= limit { if !files.is_empty() { out.push(files); } return Ok(()); }
     let mut groups: Vec<(String,Vec<Entry>)> = Vec::new();
     let mut indices = HashMap::new();
     for f in files {
+        progress::checkpoint()?;
         let parts: Vec<_> = f.archive.split('/').collect();
         let key = if depth+1 < parts.len() { format!("D:{}",parts[depth]) } else { format!("F:{}",f.archive) };
         let i = *indices.entry(key.clone()).or_insert_with(|| {let i=groups.len();groups.push((key,vec![]));i});
@@ -236,13 +238,15 @@ fn folder_units(files: Vec<Entry>, depth: usize, limit: u64, out: &mut Vec<Vec<E
         }
     }
     for (key,mut g) in groups {
-        if key.starts_with("D:") { folder_units(g,depth+1,limit,out); }
+        progress::checkpoint()?;
+        if key.starts_with("D:") { folder_units(g,depth+1,limit,out)?; }
         else if !g.is_empty() {
             sort_entries(&mut g);
             if g.iter().fold(0u64,|n,f|n.saturating_add(cost(f)))<=limit {out.push(g);}
             else {out.extend(g.into_iter().map(|f|vec![f]));}
         }
     }
+    Ok(())
 }
 
 pub fn plan(files: &[Entry], capacity: u64, reserve: u64, strategy: Strategy) -> Result<Plan> {
@@ -285,6 +289,7 @@ pub fn plan_mixed(files: &[Entry], capacities: &[u64], reserve: u64, strategy: S
     let mut sorted=files.to_vec();
     let mut paths=HashSet::new();
     for f in &sorted {
+        progress::checkpoint()?;
         if f.archive.is_empty() || f.archive.split('/').any(|p|p.is_empty()||p=="."||p==".."||p.contains('\\')||p.contains(':')) {bail!("Invalid archive path: {}",f.archive);}
         if !paths.insert(f.archive.to_lowercase()) {bail!("Duplicate archive path: {}",f.archive);}
     }
@@ -294,7 +299,7 @@ pub fn plan_mixed(files: &[Entry], capacities: &[u64], reserve: u64, strategy: S
     let mut units=vec![];
     if matches!(strategy,Strategy::Folder|Strategy::Hybrid) {
         // Partition recursively from the first path component.
-        folder_units(eligible,0,limit,&mut units);
+        folder_units(eligible,0,limit,&mut units)?;
     } else {units.extend(eligible.into_iter().map(|f|vec![f]));}
     if strategy==Strategy::Maximum {units.sort_by_key(|g|std::cmp::Reverse(g.iter().map(cost).sum::<u64>()));}
     let mut available=capacities.to_vec();
@@ -302,6 +307,7 @@ pub fn plan_mixed(files: &[Entry], capacities: &[u64], reserve: u64, strategy: S
     // If a group cannot fit remaining media, split it instead of silently omitting files.
     let mut pending: std::collections::VecDeque<_>=units.into();
     while let Some(g)=pending.pop_front() {
+        progress::checkpoint()?;
         let size=g.iter().map(cost).sum::<u64>();
         let fits=|d:&Disc|size<=d.capacity-reserve-d.estimated_used;
         let index=match strategy {
