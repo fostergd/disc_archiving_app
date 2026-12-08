@@ -70,8 +70,7 @@ pub struct Proposal{
     pub evidence:Vec<inv::SavedEvidence>,pub additions:Vec<refresh::Addition>,pub provenance:Vec<Provenance>,
     pub new_discs:Vec<Disc>,pub unassigned:Vec<Entry>,pub initial:bool,
 }
-fn planning_base(p:&crate::project::Project,history:&crate::jobs::Snapshot)->Result<crate::project::Project>{
-    let mut base=p.clone();
+fn planning_base(mut base:crate::project::Project,history:&crate::jobs::Snapshot)->Result<crate::project::Project>{
     if base.plan.is_none(){
         if !base.media_appended.is_empty()||!base.media_provenance.is_empty()||!base.media_relocations.is_empty()||!base.manual_archive.is_empty()||!base.prepared_images.is_empty()||!history.records.is_empty(){
             bail!("Initial mixed planning requires a managed project with no existing archive evidence");
@@ -87,14 +86,20 @@ fn planning_base(p:&crate::project::Project,history:&crate::jobs::Snapshot)->Res
             if !saved.errors.is_empty(){bail!("Resolve local scan errors before mixed planning");}
             let fresh=refresh::scan_selected(&base.sources,&ScanOptions{extensions:base.extensions.clone(),exclude:base.exclusions.clone(),hash:true},&base.source_selection)?;
             if !fresh.errors.is_empty()||fresh.files.len()!=saved.files.len()||fresh.excluded!=saved.excluded{bail!("Local inventory changed; rescan and save before reviewing mixed plan");}
-            let mut old=saved.files.clone();let mut now=fresh.files.clone();sort_entries(&mut old);sort_entries(&mut now);
-            for (expected,actual) in old.iter().zip(&mut now){
-                if expected.sha256.is_none(){actual.sha256=None;}
-                if expected!=actual{bail!("Local inventory changed; rescan and save before reviewing mixed plan");}
+            // Compare the same natural archive ordering using references,
+            // without cloning the two complete inventories or mutating hashes.
+            let mut old:Vec<_>=saved.files.iter().map(|f|(f.archive.to_lowercase(),f)).collect();
+            let mut now:Vec<_>=fresh.files.iter().map(|f|(f.archive.to_lowercase(),f)).collect();
+            old.sort_by(|(ka,a),(kb,b)|natural_cmp_folded(&a.archive,&b.archive,ka,kb));
+            now.sort_by(|(ka,a),(kb,b)|natural_cmp_folded(&a.archive,&b.archive,ka,kb));
+            for ((_,expected),(_,actual)) in old.iter().zip(&now){
+                progress::checkpoint()?;
+                if expected.source!=actual.source||expected.archive!=actual.archive||expected.bytes!=actual.bytes||
+                    (expected.sha256.is_some()&&expected.sha256!=actual.sha256){bail!("Local inventory changed; rescan and save before reviewing mixed plan");}
             }
             base.inventory=Some(fresh);
         }
-        base.plan=Some(Plan{strategy:p.strategy,reserve:p.reserve,discs:vec![],oversized:vec![]});
+        base.plan=Some(Plan{strategy:base.strategy,reserve:base.reserve,discs:vec![],oversized:vec![]});
     }
     Ok(base)
 }
@@ -285,7 +290,10 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
     if actual!=rev||p.plan.is_some(){bail!("Open a saved project without a plan before reviewing initial sources");}
     let history=refresh::bound_history(&p)?;
     // Validate the local inventory before storing any checksum review.
-    let prepared=planning_base(&p,&history)?;
+    let prepared=planning_base(p.clone(),&history)?;
+    let mut local_hashes=HashMap::new();
+    if let Some(local)=&prepared.inventory{for e in &local.files{progress::checkpoint()?;if let Some(h)=&e.sha256{*local_hashes.entry((e.bytes,h.to_ascii_lowercase())).or_insert(0usize)+=1;}}}
+    drop(prepared);
     // Keep compact references until the entire metadata set fits both limits.
     // A large provider scope is not cloned per file during preflight.
     let mut pending=Vec::new();
@@ -379,8 +387,7 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
     let reviewed=review_selections(project,rev,&selections,shared)?;
     selections.sort_by_cached_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     if reviewed.len()!=selections.len(){bail!("Incomplete combined review");}
-    let local=prepared.inventory.as_ref().map(|i|i.files.as_slice()).unwrap_or(&[]);
-    let mut local_hashes=HashMap::new();for e in local{if let Some(h)=&e.sha256{*local_hashes.entry((e.bytes,h.to_ascii_lowercase())).or_insert(0usize)+=1;}}
+    // The local content index was captured before retaining media review rows.
     let mut media_hashes=HashMap::new();
     for (bytes,report) in &reviewed{*media_hashes.entry((*bytes,report.sha256.to_ascii_lowercase())).or_insert(0usize)+=1;}
     let mut rows=Vec::new();
@@ -443,7 +450,7 @@ pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Resul
     if actual!=rev{bail!("Project changed; reopen and review");}
     let initial=saved.plan.is_none();
     let history=refresh::bound_history(&saved)?;
-    let p=planning_base(&saved,&history)?;
+    let p=planning_base(saved,&history)?;
     let mut evidence=vec![];let mut additions=vec![];let mut provenance=vec![];
     let mut paths=HashSet::new();let mut hashes=HashSet::new();let mut names=HashSet::new();
     let mut physical=HashSet::new();
@@ -516,7 +523,7 @@ pub fn apply(project:&Path,proposal:&Proposal)->Result<String>{
     let (saved,rev)=crate::project::load_revision(project)?;
     if rev!=proposal.revision{bail!("Project changed");}
     let history=refresh::bound_history(&saved)?;
-    let mut p=planning_base(&saved,&history)?;
+    let mut p=planning_base(saved,&history)?;
     let (discs,unassigned)=refresh::append_plan(project,&p,&history,&planned_additions(&p,initial,&additions)?)?;
     if discs!=proposal.new_discs||unassigned!=proposal.unassigned{bail!("Plan delta changed");}
     let known=refresh::known_hashes(&p,&history);

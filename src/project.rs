@@ -1,5 +1,5 @@
 use super::*;
-use std::io::{BufReader,Write};
+use std::io::{BufReader,BufWriter,Write};
 
 pub const PROJECT_VERSION:u32=1;
 #[derive(Debug,Clone,Serialize,Deserialize)]
@@ -134,19 +134,47 @@ fn revision_token(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
 fn parent_dir(path:&Path)->&Path{
     path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
-fn flushed_temp(parent:&Path,bytes:&[u8])->Result<tempfile::NamedTempFile>{
+// Serialize the identical pretty JSON format directly into a durable
+// temporary file rather than retaining a second full project byte vector.
+fn flushed_project(parent:&Path,p:&Project)->Result<(tempfile::NamedTempFile,String)>{
+    progress::checkpoint()?;
     let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
-    tmp.as_file_mut().write_all(bytes)?;
-    tmp.as_file_mut().flush()?;
+    {
+        let mut out=BufWriter::with_capacity(64*1024,tmp.as_file_mut());
+        serde_json::to_writer_pretty(&mut out,p)?;
+        out.flush()?;
+    }
+    progress::checkpoint()?;
     tmp.as_file().sync_all()?;
-    Ok(tmp)
+    let mut input=BufReader::new(tmp.reopen()?);
+    let mut hash=Sha256::new();let mut chunk=[0u8;64*1024];
+    loop{
+        progress::checkpoint()?;
+        let n=input.read(&mut chunk)?;if n==0{break;}
+        hash.update(&chunk[..n]);
+    }
+    Ok((tmp,format!("{:x}",hash.finalize())))
+}
+/// Exact byte comparison with bounded scratch space, not hash equality alone.
+fn reader_matches(mut input:impl Read,expected:&[u8])->Result<bool>{
+    let mut chunk=[0u8;64*1024];
+    for part in expected.chunks(chunk.len()){
+        progress::checkpoint()?;
+        match input.read_exact(&mut chunk[..part.len()]){
+            Ok(())=>{},
+            Err(e) if e.kind()==std::io::ErrorKind::UnexpectedEof=>return Ok(false),
+            Err(e)=>return Err(e.into()),
+        }
+        if &chunk[..part.len()]!=part{return Ok(false);}
+    }
+    let mut tail=[0u8;1];Ok(input.read(&mut tail)?==0)
 }
 pub fn save_new_revision(path:&Path,p:&Project)->Result<String>{
     p.validate()?;
-    let bytes=serde_json::to_vec_pretty(p)?;
-    let tmp=flushed_temp(parent_dir(path),&bytes)?;
+    let (tmp,token)=flushed_project(parent_dir(path),p)?;
+    progress::checkpoint()?;
     tmp.persist_noclobber(path).map_err(|e|e.error)?;
-    Ok(revision_token(&bytes))
+    Ok(token)
 }
 /// Create a brand-new managed project with its own durable journal.
 /// Never infer that a legacy project lacking a link has no recording history.
@@ -237,8 +265,11 @@ fn protect_plan(path:&Path,old:&Project,next:&Project)->Result<()>{
     }
     if old.prepared_images.iter().any(|img|!next.prepared_images.contains(img)){bail!("Cannot discard prepared image references from this saved project");}
     let Some(prior)=&old.plan else{return Ok(());};
-    let changed:Vec<_>=prior.discs.iter().filter(|d|!next.plan.as_ref().is_some_and(|p|
-        p.reserve==prior.reserve&&p.discs.iter().any(|n|same_assignment(d,n)))).collect();
+    let mut assignments:HashMap<usize,Vec<&Disc>>=HashMap::new();
+    if let Some(plan)=next.plan.as_ref().filter(|p|p.reserve==prior.reserve){
+        for d in &plan.discs{assignments.entry(d.number).or_default().push(d);}
+    }
+    let changed:Vec<_>=prior.discs.iter().filter(|d|!assignments.get(&d.number).is_some_and(|rows|rows.iter().any(|n|same_assignment(d,n)))).collect();
     if changed.is_empty(){return Ok(());}
     if changed.iter().any(|d|d.locked){bail!("Unlock a pending disc separately before changing its assignment");}
     let history=old.recording_history.as_ref().map(|l|l.snapshot()).transpose()?;
@@ -274,18 +305,21 @@ pub fn save_revision(path:&Path,expected:&str,p:&Project)->Result<String>{
         bail!("Cannot replace or remove existing project recording history");
     }
     protect_plan(path,&old,p)?;
-    let bytes=serde_json::to_vec_pretty(p)?;
-    if prior==bytes{return Ok(revision_token(&bytes));}
+    drop(old);
     let parent=parent_dir(path);
-    let tmp=flushed_temp(parent,&bytes)?;
+    let (tmp,token)=flushed_project(parent,p)?;
+    if reader_matches(tmp.reopen()?,&prior)?{return Ok(token);}
+    progress::checkpoint()?;
     let mut backup=tempfile::Builder::new().prefix("das-project-backup-").suffix(".json.das").tempfile_in(parent)?;
     backup.as_file_mut().write_all(&prior)?;
     backup.as_file_mut().flush()?;
     backup.as_file().sync_all()?;
     let (_backup_handle,backup_path)=backup.keep().map_err(|e|e.error)?;
-    if read_revision(path)?!=prior{bail!("Project changed during save; backup retained at {}",backup_path.display());}
+    let meta=std::fs::symlink_metadata(path)?;
+    if redirected(&meta)||!meta.is_file()||!reader_matches(File::open(path)?,&prior)?{bail!("Project changed during save; backup retained at {}",backup_path.display());}
+    progress::checkpoint()?;
     tmp.persist(path).map_err(|e|e.error).with_context(||format!("Project replacement failed; backup retained at {}",backup_path.display()))?;
-    Ok(revision_token(&bytes))
+    Ok(token)
 }
 pub fn load(path:&Path)->Result<Project>{
     let p:Project=serde_json::from_reader(BufReader::new(File::open(path)?))?;
@@ -371,6 +405,25 @@ mod tests{
         assert!(p.validate().is_err());
         p.prepared_images.pop();p.prepared_images.push(PathBuf::from("relative.iso"));
         assert!(p.validate().is_err());
+    }
+    #[test]fn streamed_revision_preserves_exact_bytes_and_bounded_comparison(){
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("streamed.json.das");
+        let mut p=sample();p.name="Large fixture ".repeat(20_000);
+        let expected=serde_json::to_vec_pretty(&p).unwrap();
+        let token=save_new_revision(&path,&p).unwrap();
+        assert_eq!(token,revision_token(&expected));assert_eq!(std::fs::read(&path).unwrap(),expected);
+        assert!(reader_matches(std::io::Cursor::new(&expected),&expected).unwrap());
+        assert!(!reader_matches(std::io::Cursor::new(&expected[..expected.len()-1]),&expected).unwrap());
+        assert!(!reader_matches(std::io::Cursor::new(&expected),&expected[..expected.len()-1]).unwrap());
+        let mut changed=expected.clone();changed[70_000]^=1;
+        assert!(!reader_matches(std::io::Cursor::new(&changed),&expected).unwrap());
+        let flag=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        p.name.push('x');
+        assert!(progress::cancellable(flag,||save_revision(&path,&token,&p)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),expected);
+        let next=save_revision(&path,&token,&p).unwrap();
+        let updated=serde_json::to_vec_pretty(&p).unwrap();
+        assert_eq!(next,revision_token(&updated));assert_eq!(std::fs::read(&path).unwrap(),updated);
     }
     #[test]fn guarded_revision_backup_and_external_edit(){
         let dir=tempfile::tempdir().unwrap();
