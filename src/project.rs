@@ -305,18 +305,31 @@ pub fn save_revision(path:&Path,expected:&str,p:&Project)->Result<String>{
         bail!("Cannot replace or remove existing project recording history");
     }
     protect_plan(path,&old,p)?;
+    // The GUI draft check is not a save authorization: another session may
+    // have started an observation since then, without changing project JSON.
+    let retained:HashSet<_>=p.media_connections.iter().map(|c|c.instance.to_ascii_lowercase()).collect();
+    let removed:Vec<_>=old.media_connections.iter().map(|c|c.instance.to_ascii_lowercase()).filter(|id|!retained.contains(id)).collect();
+    if removed.iter().any(|id|old.media_provenance.iter().any(|v|v.settings.instance.eq_ignore_ascii_case(id))
+        ||old.media_relocations.iter().any(|v|v.observed.settings.instance.eq_ignore_ascii_case(id))){
+        bail!("Cannot remove a provider with saved archive provenance");
+    }
     drop(old);
+    // Only actual membership removal needs the observation writer lock.
+    // Hold it through final replacement, including the absent-sidecar case.
+    crate::media_inventory::without_instances_history(path,&removed,||persist_revision(path,&prior,p))
+}
+fn persist_revision(path:&Path,prior:&[u8],p:&Project)->Result<String>{
     let parent=parent_dir(path);
     let (tmp,token)=flushed_project(parent,p)?;
-    if reader_matches(tmp.reopen()?,&prior)?{return Ok(token);}
+    if reader_matches(tmp.reopen()?,prior)?{return Ok(token);}
     progress::checkpoint()?;
     let mut backup=tempfile::Builder::new().prefix("das-project-backup-").suffix(".json.das").tempfile_in(parent)?;
-    backup.as_file_mut().write_all(&prior)?;
+    backup.as_file_mut().write_all(prior)?;
     backup.as_file_mut().flush()?;
     backup.as_file().sync_all()?;
     let (_backup_handle,backup_path)=backup.keep().map_err(|e|e.error)?;
     let meta=std::fs::symlink_metadata(path)?;
-    if redirected(&meta)||!meta.is_file()||!reader_matches(File::open(path)?,&prior)?{bail!("Project changed during save; backup retained at {}",backup_path.display());}
+    if redirected(&meta)||!meta.is_file()||!reader_matches(File::open(path)?,prior)?{bail!("Project changed during save; backup retained at {}",backup_path.display());}
     progress::checkpoint()?;
     tmp.persist(path).map_err(|e|e.error).with_context(||format!("Project replacement failed; backup retained at {}",backup_path.display()))?;
     Ok(token)

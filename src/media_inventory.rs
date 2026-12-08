@@ -98,14 +98,22 @@ pub fn has_instance_history(project:&Path,id:&str)->Result<bool>{
     let Some(db)=open(project,false)? else{return Ok(false);};
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE instance=?1)",params![id.to_ascii_lowercase()],|r|r.get::<_,bool>(0))?)
 }
-/// Hold the observation writer lock across the explicit replacement of an
-/// unused connection. Begin/begin_group recheck project revision under this
-/// same lock. An empty sidecar may be initialized for a fresh project.
+/// Hold the observation writer lock across explicit replacement of an
+/// unused connection. Begin/begin_group recheck revision under this lock.
 pub(crate) fn without_instance_history<T>(project:&Path,id:&str,f:impl FnOnce()->Result<T>)->Result<T>{
+    without_instances_history(project,&[id.to_owned()],f)
+}
+/// Check every removed provider in one transaction and retain the lock until
+/// the caller's project replacement completes. A fresh empty sidecar may
+/// be initialized to coordinate a first observation. Never delete attempts.
+pub(crate) fn without_instances_history<T>(project:&Path,ids:&[String],f:impl FnOnce()->Result<T>)->Result<T>{
+    if ids.is_empty(){return f();}
     let mut db=open(project,true)?.context("Media inventory database missing")?;
     let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let exists=tx.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE instance=?1)",params![id.to_ascii_lowercase()],|r|r.get::<_,bool>(0))?;
-    if exists{bail!("Provider has observation history; retain its identity and configure a distinct provider ID");}
+    for id in ids{
+        let exists=tx.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE instance=?1)",params![id.to_ascii_lowercase()],|r|r.get::<_,bool>(0))?;
+        if exists{bail!("Provider has observation history; retain its identity and configure a distinct provider ID");}
+    }
     let result=f();
     // No observation rows are written by this guard. Drop releases the lock.
     drop(tx);result
@@ -608,8 +616,57 @@ mod tests{
         let audit=load(&p,&r,&c).unwrap().audit;
         assert_eq!(audit.len(),2);assert!(!audit[0].acknowledged&&audit[1].acknowledged);
         let(mut project,actual)=crate::project::load_revision(&p).unwrap();
-        project.media_connections.clear();let next=crate::project::save_revision(&p,&actual,&project).unwrap();
+        project.media_connections.clear();
+        assert!(crate::project::save_revision(&p,&actual,&project).is_err());
+        assert_eq!(project_audit(&p,&actual).unwrap(),audit);
+        // Legacy projects can already lack a historical provider. Audit
+        // remains readable in that state; new guarded saves cannot create it.
+        std::fs::write(&p,serde_json::to_vec_pretty(&project).unwrap()).unwrap();
+        let (_,next)=crate::project::load_revision(&p).unwrap();
         let all=project_audit(&p,&next).unwrap();assert_eq!(all,audit);
+    }
+    #[test]fn membership_removal_rechecks_late_attempt_and_preserves_other_members(){
+        let t=tempfile::tempdir().unwrap();let(p,r,c)=fixture(&t);
+        let mut other=c.clone();other.instance="other".into();
+        let(mut project,_)=crate::project::load_revision(&p).unwrap();
+        project.media_connections.push(other.clone());
+        let r=crate::project::save_revision(&p,&r,&project).unwrap();
+        let before=std::fs::read(&p).unwrap();
+        let mut draft=project.clone();draft.media_connections.clear();
+        assert!(!has_instance_history(&p,&c.instance).unwrap());
+        // Another session starts after the draft was prepared.
+        let attempt=begin(&p,&r,&c).unwrap();
+        assert!(crate::project::save_revision(&p,&r,&draft).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(),before);
+        fail(&attempt).unwrap();
+        assert!(crate::project::save_revision(&p,&r,&draft).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(),before);
+        assert!(has_instance_history(&p,&c.instance).unwrap());
+        assert!(!has_instance_history(&p,&other.instance).unwrap());
+        draft.media_connections.push(c.clone());
+        let next=crate::project::save_revision(&p,&r,&draft).unwrap();
+        assert_eq!(crate::project::load_revision(&p).unwrap().0.media_connections,vec![c.clone()]);
+        assert!(begin(&p,&r,&other).is_err());
+        assert!(begin(&p,&next,&other).is_err());
+        assert!(has_instance_history(&p,&c.instance).unwrap());
+        assert!(!has_instance_history(&p,&other.instance).unwrap());
+    }
+    #[test]fn membership_guard_coordinates_first_observation_and_releases_writer(){
+        let t=tempfile::tempdir().unwrap();let(p,r,c)=fixture(&t);
+        assert!(!database_path(&p).unwrap().exists());
+        without_instances_history(&p,&[c.instance.clone()],||{
+            let db=Connection::open_with_flags(database_path(&p)?,OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.busy_timeout(std::time::Duration::ZERO)?;
+            assert!(db.execute_batch("BEGIN IMMEDIATE").is_err());
+            Ok(())
+        }).unwrap();
+        assert!(!has_instance_history(&p,&c.instance).unwrap());
+        let mut draft=crate::project::load_revision(&p).unwrap().0;
+        draft.media_connections.clear();
+        let next=crate::project::save_revision(&p,&r,&draft).unwrap();
+        assert!(begin(&p,&next,&c).is_err());
+        let db=open(&p,false).unwrap().unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM attempts",[],|row|row.get::<_,i64>(0)).unwrap(),0);
     }
     #[test]fn timestamp_change_is_not_content_proof(){
         let t=tempfile::tempdir().unwrap();let(_,_,c)=fixture(&t);
