@@ -2977,10 +2977,15 @@ impl Studio{
                 if ui.button("Clear cross-instance selection").clicked(){self.media_queue.clear();self.media_proposal=None;self.media_apply_confirm=false;}
                 if ui.add_enabled(!self.dirty&&self.worker.is_none()&&!self.media_queue.is_empty()&&self.burn_requests.is_empty(),egui::Button::new("Review cross-instance batch")).clicked(){queue_request=true;}
             });
+            let mut discard_proposal=false;
             if let Some(proposal)=&self.media_proposal{
+                let can_confirm=!self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.burn_requests.is_empty()
+                    &&self.project_path.is_some()&&self.project_revision.as_ref()==Some(&proposal.revision)
+                    &&!self.exit_authorized&&!self.close_prompt;
                 egui::Window::new("Review proposed disc assignments").id(egui::Id::new("media_proposal_window")).resizable(true).show(ui.ctx(),|ui|{
-                    ui.label(format!("Reviewed proposal: {} files; {} new discs",proposal.additions.len(),proposal.new_discs.len()));
-                    ui.weak(format!("{} additions | {} new discs | {} unassigned",proposal.additions.len(),proposal.new_discs.len(),proposal.unassigned.len()));
+                    ui.strong(format!("{} additions | {} new discs | {} unassigned",proposal.additions.len(),proposal.new_discs.len(),proposal.unassigned.len()));
+                    ui.weak("Review the proposed assignments. Nothing is added to the archive until you explicitly apply.");
+                    if !can_confirm{ui.colored_label(ui.visuals().warn_fg_color,"Apply unavailable: current saved review or workspace readiness has changed.");}
                     let n=proposal.additions.len();let discs=proposal.new_discs.len();
                     egui::ScrollArea::vertical().id_salt("media_proposal_details").max_height(300.).show_rows(ui,24.,n+discs+proposal.unassigned.len(),|ui,range|{
                         for index in range{
@@ -2991,10 +2996,15 @@ impl Studio{
                             response.context_menu(|ui|{if ui.button("Copy text").clicked(){ui.ctx().copy_text(text.clone());ui.close_menu();}});
                         }
                     });
-                    ui.checkbox(&mut self.media_apply_confirm,"Confirm reviewed append-only plan");
-                    if ui.add_enabled(!self.dirty&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty(),egui::Button::new("Apply reviewed media proposal")).clicked(){apply_request=true;}
+                    if !can_confirm{self.media_apply_confirm=false;}
+                    ui.add_enabled(can_confirm,egui::Checkbox::new(&mut self.media_apply_confirm,"Confirm reviewed append-only plan"));
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.add_enabled(can_confirm&&self.media_apply_confirm,primary_button(ui,"Apply reviewed media proposal")).clicked(){apply_request=true;}
+                        if ui.add_enabled(self.worker.is_none(),egui::Button::new("Discard proposal")).clicked(){discard_proposal=true;}
+                    });
                 });
             }
+            if discard_proposal{self.media_proposal=None;self.media_apply_confirm=false;apply_request=false;self.status="Proposal discarded; selections and archive unchanged".into();}
             }
             let before=(self.media_service,self.media_instance.clone(),self.media_url.clone(),self.media_mappings.clone(),self.media_scope_all,self.media_scope_roots.clone(),self.media_scope_ids.clone(),self.media_scope_paths.clone(),self.media_scope_excluded.clone(),self.media_scope_empty,self.media_hierarchy.clone());
             if self.media_config_open{
@@ -3398,7 +3408,8 @@ impl Studio{
             else if let Some((c,event,ack))=ack_request{self.acknowledge_media(ui.ctx(),c,event,ack);}
             else if let Some((c,ids,review))=propose_request{self.propose_media(ui.ctx(),c,ids,review);}
             else if apply_request{
-                if !self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty()&&!self.exit_authorized&&!self.close_prompt{
+                if !self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty()&&!self.exit_authorized&&!self.close_prompt
+                    &&self.media_proposal.as_ref().is_some_and(|p|self.project_revision.as_ref()==Some(&p.revision)){
                     if let Some((path,proposal))=self.project_path.clone().and_then(|path|self.media_proposal.take().map(|proposal|(path,proposal))){
                         self.media_apply_confirm=false;self.invalidate_burn_preview();
                         self.spawn_media_review(ui.ctx(),"Apply reviewed media append",move||{disc_archive::media_append::apply_owned(&path,proposal)?;open_project_work(path)});

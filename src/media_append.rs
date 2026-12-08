@@ -1219,11 +1219,25 @@ mod tests{
         invalid.selections.push(invalid.selections[0].clone());
         assert!(apply(&project,&invalid).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
         drop(invalid);
+        // Preserve exact expected provenance for the post-apply assertion
+        // without retaining a duplicate vector or the approved proposal
+        // through apply. This file belongs only to the synthetic fixture.
+        let expected_path=root.join("expected-provenance.json");
+        {
+            let mut writer=std::io::BufWriter::new(std::fs::File::create(&expected_path).unwrap());
+            serde_json::to_writer(&mut writer,&proposal.provenance).unwrap();
+            std::io::Write::flush(&mut writer).unwrap();
+        }
+        println!("FULL_BATCH_APPLY_MODE owned");
         batch_memory_sample("before_apply");
-        let start=std::time::Instant::now();let next=apply(&project,&proposal).unwrap();
+        let start=std::time::Instant::now();let next=apply_owned(&project,proposal).unwrap();
+        let apply_elapsed=start.elapsed();
         batch_memory_sample("after_apply");
+        println!("FULL_BATCH_COMMIT_MEASUREMENT candidates={} elapsed_ms={}",MAX_BATCH,apply_elapsed.as_millis());
         let saved=crate::project::load(&project).unwrap();
-        assert_eq!(saved.media_appended.len(),MAX_BATCH);assert_eq!(saved.media_provenance,proposal.provenance);
+        let expected:Vec<Provenance>=serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(expected_path).unwrap())).unwrap();
+        assert_eq!(saved.media_appended.len(),MAX_BATCH);assert_eq!(saved.media_provenance,expected);
+        drop(expected);
         assert_eq!(saved.inventory.as_ref().unwrap().files.len(),MAX_BATCH);
         assert_eq!(saved.plan.as_ref().unwrap().discs.iter().map(|d|d.files.len()).sum::<usize>(),MAX_BATCH);
         assert!(saved.recording_history.as_ref().unwrap().snapshot().unwrap().records.is_empty());
