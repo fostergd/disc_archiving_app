@@ -37,6 +37,24 @@ impl HierarchyRules{
         rules.parents.extend(parent_ids.iter().map(|&id|(id,true)));
         Some(rules)
     }
+    /// Root-free path filters with explicit parent IDs can be expressed by
+    /// the same nearest-path rules for every requested parent. Never convert
+    /// advertised-root intersections or expand beyond the hierarchy limit.
+    pub fn from_legacy_parent_paths(c:&ConnectionSettings)->Option<Self>{
+        c.validate().ok()?;
+        let (roots,ids,paths,excluded)=match &c.scope{
+            Scope::Paths{roots,parent_ids,paths}=>(roots,parent_ids,paths,&[][..]),
+            Scope::PathRules{roots,parent_ids,paths,excluded}=>(roots,parent_ids,paths,excluded.as_slice()),
+            _=>return None,
+        };
+        if !roots.is_empty()||ids.is_empty()||ids.len().checked_mul(paths.len().checked_add(excluded.len())?)?>20_000{return None;}
+        let mut rules=Self::new(false);
+        let mut filters=std::collections::BTreeMap::new();
+        filters.extend(paths.iter().cloned().map(|p|(p,true)));
+        filters.extend(excluded.iter().cloned().map(|p|(p,false)));
+        for &id in ids{rules.paths.insert(id,filters.clone());}
+        rules.validate().ok()?;Some(rules)
+    }
     fn nearest(rules:&std::collections::BTreeMap<String,bool>,path:&str,default:bool)->bool{
         rules.iter().filter(|(p,_)|path_within(path,p).unwrap_or(false)).max_by_key(|(p,_)|remote(p).map(|(_,parts,_)|parts.len()).unwrap_or(0)).map(|(_,v)|*v).unwrap_or(default)
     }

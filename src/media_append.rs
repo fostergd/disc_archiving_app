@@ -2,7 +2,7 @@
 use super::*;
 use crate::{media::ConnectionSettings,media_inventory as inv,media_match,refresh};
 /// Bounded explicit review transaction size, not a library-size limit.
-pub const MAX_BATCH:usize=32_768;
+pub const MAX_BATCH:usize=40_000;
 pub const MAX_METADATA_ISSUES:usize=8192;
 /// Conservative serialized-payload estimate for retained transaction data,
 /// not an allocator or total process working-set guarantee.
@@ -12,12 +12,13 @@ fn charge_budget(used:&mut usize,amount:usize,limit:usize)->Result<()>{
     if *used>limit{bail!("Review retained-draft estimate exceeds safe memory budget; narrow selection. No plan was applied");}
     Ok(())
 }
+fn settings_estimate(c:&ConnectionSettings)->Result<usize>{Ok(serde_json::to_vec(c)?.len().saturating_mul(4).saturating_add(2048))}
 fn selection_budget(rows:&[Selection])->Result<()>{selection_budget_with_limit(rows,MAX_TRANSACTION_DRAFT_BYTES)}
 fn selection_budget_with_limit(rows:&[Selection],limit:usize)->Result<()>{
     let mut used=0usize;let mut last:Option<&ConnectionSettings>=None;let mut estimate=0usize;
     for row in rows{
         progress::checkpoint()?;
-        if last!=Some(&row.settings){estimate=serde_json::to_vec(&row.settings)?.len().saturating_mul(4).saturating_add(2048);last=Some(&row.settings);}
+        if last!=Some(&row.settings){estimate=settings_estimate(&row.settings)?;last=Some(&row.settings);}
         charge_budget(&mut used,estimate,limit)?;
     }
     Ok(())
@@ -261,9 +262,12 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
     let history=refresh::bound_history(&p)?;
     // Validate the local inventory before storing any checksum review.
     let prepared=planning_base(&p,&history)?;
-    let mut selections=Vec::new();
-    let mut metadata=HashMap::new();let mut preflight=Vec::new();
+    // Keep compact references until the entire metadata set fits both limits.
+    // A large provider scope is not cloned per file during preflight.
+    let mut pending=Vec::new();
+    let mut preflight=Vec::new();
     let mut total=0usize;let mut issue_count=0usize;let mut retained_bytes=0usize;let mut proposal_bytes=0usize;
+    let mut transaction_bytes=0usize;let mut transaction_over_budget=false;
     let mut observations=Vec::new();
     let mut glob=GlobSetBuilder::new();
     for pat in &p.exclusions{glob.add(globset::GlobBuilder::new(&pat.replace('\\',"/")).case_insensitive(true).literal_separator(true).build()?);}
@@ -277,6 +281,7 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
         let snapshot=view.snapshot.as_ref().context("No complete saved media observation")?;
         observations.push((c,id));
         let settings_bytes=serde_json::to_vec(c)?.len();
+        let transaction_estimate=settings_estimate(c)?;
         for file in &snapshot.review.files{
             progress::checkpoint()?;
             total+=1;
@@ -309,17 +314,21 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
                     preflight.push(ReviewHold{selection:Selection{settings:c.clone(),observation_id:id,file_id:file.file_id},parent_id:file.parent_id,remote_path:file.remote_path.clone(),bytes:file.bytes,local_duplicates:0,media_duplicates:0,evidence:None,scope_issue:Some(issue)});
                 }
             }
-            if total<=MAX_BATCH{
-                let estimate=settings_bytes.saturating_add(file.remote_path.len()).saturating_add(512);
-                proposal_bytes=proposal_bytes.saturating_add(estimate);
-                charge_budget(&mut retained_bytes,estimate,MAX_PREFLIGHT_DRAFT_BYTES)?;
-                metadata.insert((c.instance.to_ascii_lowercase(),file.file_id),(file.parent_id,file.remote_path.clone()));
-                selections.push(Selection{settings:c.clone(),observation_id:id,file_id:file.file_id});
+            transaction_bytes=transaction_bytes.saturating_add(transaction_estimate);
+            if total<=MAX_BATCH&&!transaction_over_budget{
+                let estimate=file.remote_path.len().saturating_add(512);
+                if transaction_bytes>MAX_TRANSACTION_DRAFT_BYTES||retained_bytes.saturating_add(estimate)>MAX_PREFLIGHT_DRAFT_BYTES{
+                    transaction_over_budget=true;
+                    pending.clear();retained_bytes=retained_bytes.saturating_sub(proposal_bytes);proposal_bytes=0;
+                }else{
+                    proposal_bytes=proposal_bytes.saturating_add(estimate);
+                    charge_budget(&mut retained_bytes,estimate,MAX_PREFLIGHT_DRAFT_BYTES)?;
+                    pending.push((c,id,file.file_id,file.parent_id,file.remote_path.clone()));
+                }
             }else if total==MAX_BATCH+1{
                 // No proposal can be produced for this selection. Release
                 // the retained proposal rows; continue metadata checks only.
-                selections.clear();metadata.clear();
-                retained_bytes=retained_bytes.saturating_sub(proposal_bytes);
+                pending.clear();retained_bytes=retained_bytes.saturating_sub(proposal_bytes);proposal_bytes=0;
             }
         }
     }
@@ -335,6 +344,14 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
         return Ok(CombinedReview::Held(CombinedHold{revision:rev.into(),rows:preflight}));
     }
     if total>MAX_BATCH{bail!("{total} files passed metadata preflight, exceeding the {MAX_BATCH} checksum/plan transaction limit. Narrow the selection; no candidates were silently omitted and no plan was applied");}
+    if transaction_over_budget{bail!("All {total} files passed metadata preflight, but the complete transaction exceeds the retained-draft estimate; narrow selection. No plan was applied");}
+    if pending.len()!=total{bail!("Incomplete metadata selection");}
+    let mut selections=Vec::with_capacity(total);let mut metadata=HashMap::with_capacity(total);
+    for (c,id,file_id,parent_id,remote_path) in pending{
+        progress::checkpoint()?;
+        metadata.insert((c.instance.to_ascii_lowercase(),file_id),(parent_id,remote_path));
+        selections.push(Selection{settings:c.clone(),observation_id:id,file_id});
+    }
     let reviewed=review_selections(project,rev,&selections,shared)?;
     selections.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     if reviewed.len()!=selections.len(){bail!("Incomplete combined review");}
@@ -383,10 +400,8 @@ pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)-
 }
 pub fn propose_batch(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,files:&[u64])->Result<Proposal>{
     if files.is_empty()||files.len()>MAX_BATCH{bail!("Select 1 to {MAX_BATCH} media candidates");}
-    let mut budget=0;
-    charge_budget(&mut budget,serde_json::to_vec(c)?.len().saturating_mul(4).saturating_add(2048).saturating_mul(files.len()),MAX_TRANSACTION_DRAFT_BYTES)?;
-    // Check the retained settings estimate before cloning a large scope per file.
-    let estimate=serde_json::to_vec(c)?.len().saturating_mul(4).saturating_add(2048);
+    // Check the retained settings estimate once before cloning a large scope per file.
+    let estimate=settings_estimate(c)?;
     let mut used=0usize;
     charge_budget(&mut used,estimate.saturating_mul(files.len()),MAX_TRANSACTION_DRAFT_BYTES)?;
     let selections=files.iter().map(|&file_id|Selection{settings:c.clone(),observation_id:id,file_id}).collect::<Vec<_>>();
@@ -994,7 +1009,7 @@ mod tests{
         let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
         let project=root.join("large-metadata.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
         crate::project::create_managed(&project,&p).unwrap();let (_,rev)=crate::project::load_revision(&project).unwrap();
-        let total=MAX_BATCH as u64+1;
+        let total=MAX_PREFLIGHT as u64;
         let stamp=std::time::SystemTime::UNIX_EPOCH+std::time::Duration::from_secs(100);
         let files:Vec<_>=(1..=total).map(|n|{let name=format!("{n}.bin");MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:n,remote_path:format!("/tv/{name}"),bytes:8,local_path:Some(media.join(name)),state:FileState::Ready,modified:Some(stamp)}}).collect();
         let before=std::fs::read(&project).unwrap();
@@ -1020,6 +1035,24 @@ mod tests{
         let error=match review_all_saved_scopes(&clean,&clean_rev,None){Err(e)=>e.to_string(),Ok(_)=>panic!("oversized plan must be refused")};
         assert!(error.contains(&format!("{total} files passed metadata preflight")));
         assert_eq!(std::fs::read(&clean).unwrap(),clean_before);
+    }
+    #[test]fn metadata_preflight_retains_late_issue_despite_transaction_estimate(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        let media=root.join("media");std::fs::create_dir(&media).unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),
+            scope:crate::media::Scope::Selected{roots:vec![],parent_ids:(1..=20_000).collect()},mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
+        let project=root.join("estimate.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
+        crate::project::create_managed(&project,&p).unwrap();let (_,rev)=crate::project::load_revision(&project).unwrap();
+        let total=(MAX_TRANSACTION_DRAFT_BYTES/settings_estimate(&c).unwrap()+1) as u64;
+        assert!(total<MAX_BATCH as u64);
+        let stamp=std::time::SystemTime::UNIX_EPOCH+std::time::Duration::from_secs(100);
+        let files:Vec<_>=(1..=total).map(|n|{let name=format!("{n}.bin");MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:n,remote_path:format!("/tv/{name}"),bytes:8,local_path:Some(media.join(name)),state:if n==total{FileState::Unavailable}else{FileState::Ready},modified:if n==total{None}else{Some(stamp)}}}).collect();
+        let attempt=inv::begin(&project,&rev,&c).unwrap();
+        inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
+        let before=std::fs::read(&project).unwrap();
+        let CombinedReview::Held(hold)=review_all_saved_scopes(&project,&rev,None).unwrap() else{panic!("late metadata issue must remain actionable");};
+        assert_eq!(hold.rows.len(),1);assert_eq!(hold.rows[0].selection.file_id,total);
+        assert!(hold.rows[0].evidence.is_none());assert_eq!(std::fs::read(&project).unwrap(),before);
     }
     #[test]fn full_batch_capacity_measurement(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
@@ -1062,16 +1095,16 @@ mod tests{
         let project=root.join("boundary.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
         crate::project::create_managed(&project,&p).unwrap();let (_,rev)=crate::project::load_revision(&project).unwrap();
         let mut files=Vec::new();
-        for n in 1..=16385u64{
+        for n in 1..=32769u64{
             let name=format!("{n}.bin");let path=media.join(&name);
-            let content=if n==16385{1}else{n};std::fs::write(&path,content.to_le_bytes()).unwrap();
+            let content=if n==32769{1}else{n};std::fs::write(&path,content.to_le_bytes()).unwrap();
             files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:n,remote_path:format!("/tv/{name}"),bytes:8,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(path).unwrap().modified().unwrap())});
         }
         let attempt=inv::begin(&project,&rev,&c).unwrap();
         inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
         let before=std::fs::read(&project).unwrap();
         let CombinedReview::Held(hold)=review_all_saved_scopes(&project,&rev,None).unwrap() else{panic!("cross-boundary duplicate must hold");};
-        assert_eq!(hold.rows.iter().map(|r|r.selection.file_id).collect::<Vec<_>>(),vec![1,16385]);
+        assert_eq!(hold.rows.iter().map(|r|r.selection.file_id).collect::<Vec<_>>(),vec![1,32769]);
         assert!(hold.rows.iter().all(|r|r.media_duplicates==1));
         assert_eq!(std::fs::read(&project).unwrap(),before);
     }

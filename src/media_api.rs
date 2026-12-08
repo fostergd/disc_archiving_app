@@ -360,6 +360,31 @@ mod tests{
         assert!(crate::media::HierarchyRules::from_legacy_parent_ids(&Scope::Paths{roots:vec![],parent_ids:vec![7],paths:vec!["/library".into()]}).is_none());
         assert!(crate::media::HierarchyRules::from_legacy_parent_ids(&Scope::Selected{roots:vec![],parent_ids:vec![7,7]}).is_none());
     }
+    #[test]fn parent_bound_path_conversion_preserves_reinclusion_and_api_selection(){
+        let t=tempfile::tempdir().unwrap();
+        let mut c=config(Service::Sonarr,t.path());
+        let paths=vec!["/library/show".into(),"/library/show/season1/special.bin".into()];
+        let legacy=Scope::PathRules{roots:vec![],parent_ids:vec![7],paths:paths.clone(),excluded:vec!["/library/show/season1".into()]};
+        c.scope=legacy.clone();
+        let converted=crate::media::HierarchyRules::from_legacy_parent_paths(&c).unwrap();
+        let fixture=||Mock{items:vec![
+            (Request::Status,json!({"appName":"Sonarr","version":"4.0.0"})),
+            (Request::Parents,json!([{"id":7,"path":"/library/show"},{"id":8,"path":"/library/other"}])),
+            (Request::Files(7),json!([{"id":1,"path":"/library/show/season1/no.bin","size":3},{"id":2,"path":"/library/show/season1/special.bin","size":3},{"id":3,"path":"/library/show/season2/yes.bin","size":3},{"id":4,"path":"/other/moved.bin","size":3}]))
+        ].into()};
+        let mut old=fixture();let before=browse_parent_files(&c,&mut old).unwrap();assert!(old.items.is_empty());assert_eq!(before.len(),2);
+        c.scope=converted.scope();let mut new=fixture();assert_eq!(browse_parent_files(&c,&mut new).unwrap(),before);assert!(new.items.is_empty());
+        for scope in [legacy,c.scope.clone()]{
+            c.scope=scope;
+            let mut missing=Mock{items:vec![(Request::Status,json!({"appName":"Sonarr","version":"4.0.0"})),(Request::Parents,json!([{"id":8,"path":"/library/other"}]))].into()};
+            assert!(browse_parent_files(&c,&mut missing).is_err());assert!(missing.items.is_empty());
+        }
+        c.scope=Scope::Paths{roots:vec![],parent_ids:vec![7],paths:paths.clone()};
+        let converted=crate::media::HierarchyRules::from_legacy_parent_paths(&c).unwrap();
+        let before=browse_parent_files(&c,&mut fixture()).unwrap();c.scope=converted.scope();assert_eq!(browse_parent_files(&c,&mut fixture()).unwrap(),before);
+        c.scope=Scope::Paths{roots:vec!["/library".into()],parent_ids:vec![7],paths:paths.clone()};assert!(crate::media::HierarchyRules::from_legacy_parent_paths(&c).is_none());
+        c.scope=Scope::Paths{roots:vec![],parent_ids:(1..=20_000).collect(),paths};assert!(crate::media::HierarchyRules::from_legacy_parent_paths(&c).is_none());
+    }
     #[test]fn path_scope_filters_existing_files_without_requesting_other_parents(){
         let t=tempfile::tempdir().unwrap();
         let mut c=config(Service::Sonarr,t.path());

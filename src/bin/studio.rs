@@ -3822,6 +3822,10 @@ impl Studio{
                 ui.weak("This legacy selection contains only explicit API parent IDs. It can be converted without changing which parents and files are selected. Applying the new scope still requires an explicit source check.");
                 if ui.button("Convert parent IDs to hierarchical draft").clicked(){self.media_hierarchy=Some(converted);}
             }
+            if let Some(converted)=HierarchyRules::from_legacy_parent_paths(&saved){
+                ui.weak("These path filters have explicit API parents and no advertised-root intersection. Convert the same included/excluded paths into a draft; applying still requires an explicit source check.");
+                if ui.button("Convert parent-bound path filters to hierarchical draft").clicked(){self.media_hierarchy=Some(converted);}
+            }
             if ui.button("Start replacement hierarchical draft").on_hover_text("This starts an empty replacement, not a conversion. Existing observations and archive assignments remain unchanged.").clicked(){self.media_hierarchy=Some(HierarchyRules::new(false));}
             if ui.button("Inspect legacy selection").clicked(){self.inline_expanded.remove(&id);self.inline_cache.remove(&id);self.library_inline_id=None;self.media_scope_open=true;self.tab=13;return;}
         }
