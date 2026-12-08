@@ -313,8 +313,20 @@ pub struct SavedEvidence{
     pub observation_id:i64,pub project_revision:String,pub settings_sha256:String,
     pub reviewed_utc_ms:u64,pub shared:Option<PathBuf>,pub report:crate::media_match::MatchReport,
 }
+fn evidence_key_for_fingerprint(fp:&str,id:i64,file:u64,rev:&str)->Result<String>{
+    Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(&(fp,id,file,rev))?)))
+}
+#[cfg(test)]
+#[test]
+fn cached_fingerprint_receipt_key_is_legacy_compatible(){
+    let c=ConnectionSettings{instance:"fixture".into(),service:crate::media::Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![]};
+    let fp=fingerprint(&c).unwrap();let rev="revision";let id=7i64;let file=42u64;
+    let legacy=format!("{:x}",Sha256::digest(serde_json::to_vec(&(fp.clone(),id,file,rev)).unwrap()));
+    assert_eq!(evidence_key_for_fingerprint(&fp,id,file,rev).unwrap(),legacy);
+    assert_eq!(evidence_key(&c,id,file,rev).unwrap(),legacy);
+}
 fn evidence_key(c:&ConnectionSettings,id:i64,file:u64,rev:&str)->Result<String>{
-    Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(&(fingerprint(c)?,id,file,rev))?)))
+    evidence_key_for_fingerprint(&fingerprint(c)?,id,file,rev)
 }
 pub fn review_and_store(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file:u64,shared:Option<&Path>)->Result<SavedEvidence>{
     let report=crate::media_match::inspect(project,rev,c,id,file,shared)?;
@@ -341,7 +353,7 @@ pub fn review_batch_and_store(project:&Path,rev:&str,c:&ConnectionSettings,id:i6
     for e in &evidence{
         progress::checkpoint()?;
         tx.execute("INSERT INTO owner_reviews(kind,identity,payload) VALUES('checksum',?1,?2) ON CONFLICT(kind,identity) DO UPDATE SET payload=excluded.payload",
-            params![evidence_key(c,id,e.report.file_id,rev)?,serde_json::to_string(e)?])?;
+            params![evidence_key_for_fingerprint(&fp,id,e.report.file_id,rev)?,serde_json::to_string(e)?])?;
     }
     check_project(project,rev,c)?;require_latest(&tx,c,id)?;progress::checkpoint()?;tx.commit()?;Ok(evidence)
 }
@@ -355,7 +367,7 @@ pub(crate) fn saved_evidence_many(project:&Path,rev:&str,c:&ConnectionSettings,i
     let mut evidence=Vec::with_capacity(files.len());
     for file in files{
         progress::checkpoint()?;
-        let raw:String=tx.query_row("SELECT payload FROM owner_reviews WHERE kind='checksum' AND identity=?1",params![evidence_key(c,id,*file,rev)?],|r|r.get(0)).optional()?.context("Review selected checksum first")?;
+        let raw:String=tx.query_row("SELECT payload FROM owner_reviews WHERE kind='checksum' AND identity=?1",params![evidence_key_for_fingerprint(&fp,id,*file,rev)?],|r|r.get(0)).optional()?.context("Review selected checksum first")?;
         let e:SavedEvidence=serde_json::from_str(&raw)?;
         if e.observation_id!=id||e.project_revision!=rev||e.settings_sha256!=fp||e.report.file_id!=*file{bail!("Stored review identity mismatch");}
         evidence.push(e);

@@ -59,14 +59,22 @@ impl Project {
         crate::media::validate_http_trust(&self.media_http_trust,&self.media_connections)?;
         if self.media_retry_seconds.is_some_and(|n|n>120){bail!("Network retry budget must be 0 to 120 seconds");}
         let mut media_names=HashSet::new();
+        let mut media_by_archive=HashMap::new();
         for entry in &self.media_appended{
             if !media_names.insert(entry.archive.to_lowercase())||!entry.source.is_absolute()||
                 !entry.sha256.as_ref().is_some_and(|h|h.len()==64&&h.bytes().all(|b|b.is_ascii_hexdigit())){
                 bail!("Explicit media additions must remain in saved inventory; use the media workflow to reconcile");
             }
+            media_by_archive.insert(entry.archive.as_str(),entry);
+        }
+        let mut inventory_by_archive:HashMap<&str,Vec<&Entry>>=HashMap::new();
+        if !self.media_appended.is_empty(){
+            if let Some(inventory)=&self.inventory{
+                for entry in &inventory.files{inventory_by_archive.entry(entry.archive.as_str()).or_default().push(entry);}
+            }
         }
         for entry in crate::media_append::active_entries(&self.media_appended,&self.media_relocations)?{
-            if !self.inventory.as_ref().is_some_and(|i|i.files.contains(&entry)){bail!("Active media entry absent from inventory");}
+            if !inventory_by_archive.get(entry.archive.as_str()).is_some_and(|rows|rows.iter().any(|e|**e==entry)){bail!("Active media entry absent from inventory");}
         }
         for relocation in &self.media_relocations{
             let pr=&relocation.observed;pr.settings.validate()?;
@@ -76,9 +84,9 @@ impl Project {
         for pr in &self.media_provenance{
             pr.settings.validate()?;
             if pr.observation_id<=0||pr.file_id==0||pr.parent_id==0||!provenance_names.insert(pr.entry.archive.to_lowercase())||
-                !self.media_appended.contains(&pr.entry)||pr.remote_path.is_empty(){bail!("Invalid saved media source provenance");}
+                media_by_archive.get(pr.entry.archive.as_str()).copied()!=Some(&pr.entry)||pr.remote_path.is_empty(){bail!("Invalid saved media source provenance");}
             if let Some(prior)=&pr.supersedes{
-                if prior==&pr.entry.archive||!self.media_appended.iter().any(|e|&e.archive==prior){bail!("Invalid previous version reference");}
+                if prior==&pr.entry.archive||!media_by_archive.contains_key(prior.as_str()){bail!("Invalid previous version reference");}
             }
         }
         crate::refresh::validate_policies(&self.sources,&self.subtree_refresh)?;
