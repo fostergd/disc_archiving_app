@@ -157,6 +157,7 @@ pub fn save_initial_scan(project:&Path,rev:&str,mut draft:crate::project::Projec
 pub struct ReviewHold{
     pub selection:Selection,pub parent_id:u64,pub remote_path:String,pub bytes:u64,
     pub local_duplicates:usize,pub media_duplicates:usize,pub evidence:media_match::MatchReport,
+    pub scope_issue:Option<String>,
 }
 #[derive(Clone)]
 pub struct CombinedHold{pub revision:String,pub rows:Vec<ReviewHold>}
@@ -164,28 +165,46 @@ pub enum CombinedReview{Ready(Proposal),Held(CombinedHold)}
 /// Explicitly exclude one reviewed file path within its API parent's scope.
 /// No legacy scope conversion, source deletion, refresh or plan mutation.
 pub fn exclude_held_file(project:&Path,rev:&str,row:&ReviewHold)->Result<String>{
+    exclude_held_files(project,rev,std::slice::from_ref(row))
+}
+/// Validate every reviewed identity against the original revision and save
+/// all requested exclusions together, or leave the project unchanged.
+pub fn exclude_held_files(project:&Path,rev:&str,rows:&[ReviewHold])->Result<String>{
+    if rows.is_empty()||rows.len()>MAX_BATCH{bail!("Select 1 to {MAX_BATCH} held files");}
     let (mut p,actual)=crate::project::load_revision(project)?;
     if actual!=rev||p.plan.is_some(){bail!("Saved initial project changed; repeat review");}
     let history=refresh::bound_history(&p)?;
     if !history.records.is_empty()||!p.media_appended.is_empty()||!p.media_provenance.is_empty()||!p.media_relocations.is_empty()||!p.manual_archive.is_empty()||!p.prepared_images.is_empty(){bail!("Initial conflict exclusions require a project without archive evidence");}
-    let selection=&row.selection;
-    let view=inv::load(project,rev,&selection.settings)?;
-    if view.stale||view.identity_changed||view.snapshot_id!=Some(selection.observation_id){bail!("Reviewed observation changed; repeat review");}
-    let snapshot=view.snapshot.context("No reviewed observation")?;
-    let file=snapshot.review.files.iter().find(|f|f.file_id==selection.file_id).context("Reviewed file missing")?;
-    if file.parent_id!=row.parent_id||file.remote_path!=row.remote_path||file.bytes!=row.bytes{bail!("Reviewed file identity changed");}
-    let c=p.media_connections.iter_mut().find(|c|**c==selection.settings).context("Saved connection changed")?;
-    let mut rules=match &c.scope{
-        crate::media::Scope::All=>crate::media::HierarchyRules::new(true),
-        crate::media::Scope::Hierarchy(rules)=>rules.clone(),
-        _=>bail!("Legacy scope retained; edit selection explicitly"),
-    };
-    if !rules.path_selected(row.parent_id,&row.remote_path){bail!("File is already excluded");}
-    rules.set_path(row.parent_id,&row.remote_path,false);
-    c.scope=rules.scope();c.validate()?;
-    if c.allows_file(row.parent_id,&row.remote_path)?{bail!("Exclusion did not take effect");}
+    let mut ordered=rows.to_vec();ordered.sort_by_key(|r|(r.selection.settings.instance.to_ascii_lowercase(),r.selection.observation_id,r.selection.file_id));
+    let mut seen=HashSet::new();
+    for row in &ordered{if !seen.insert((row.selection.settings.instance.to_ascii_lowercase(),row.selection.file_id)){bail!("Repeated exclusion identity");}}
+    for group in ordered.chunk_by(|a,b|a.selection.settings.instance.eq_ignore_ascii_case(&b.selection.settings.instance)){
+        progress::checkpoint()?;
+        let first=&group[0].selection;
+        if group.iter().any(|r|r.selection.settings!=first.settings||r.selection.observation_id!=first.observation_id){bail!("Inconsistent reviewed provider identity");}
+        let view=inv::load(project,rev,&first.settings)?;
+        if view.stale||view.identity_changed||view.snapshot_id!=Some(first.observation_id){bail!("Reviewed observation changed; repeat review");}
+        let snapshot=view.snapshot.context("No reviewed observation")?;
+        let by_id:HashMap<_,_>=snapshot.review.files.iter().map(|f|(f.file_id,f)).collect();
+        let c=p.media_connections.iter_mut().find(|c|**c==first.settings).context("Saved connection changed")?;
+        let mut rules=match &c.scope{
+            crate::media::Scope::All=>crate::media::HierarchyRules::new(true),
+            crate::media::Scope::Hierarchy(rules)=>rules.clone(),
+            _=>bail!("Legacy scope retained; edit selection explicitly"),
+        };
+        for row in group{
+            progress::checkpoint()?;
+            let file=by_id.get(&row.selection.file_id).context("Reviewed file missing")?;
+            if file.parent_id!=row.parent_id||file.remote_path!=row.remote_path||file.bytes!=row.bytes{bail!("Reviewed file identity changed");}
+            if !rules.path_selected(row.parent_id,&row.remote_path){bail!("File is already excluded or shares a selected exclusion path");}
+            rules.set_path(row.parent_id,&row.remote_path,false);
+        }
+        c.scope=rules.scope();c.validate()?;
+        for row in group{if c.allows_file(row.parent_id,&row.remote_path)?{bail!("Exclusion did not take effect");}}
+    }
+    let selections:Vec<_>=ordered.into_iter().map(|r|r.selection).collect();
     progress::checkpoint()?;
-    check_selections(project,rev,std::slice::from_ref(selection))?;
+    check_selections(project,rev,&selections)?;
     crate::project::save_revision(project,rev,&p)
 }
 pub fn propose_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Result<Proposal>{
@@ -212,7 +231,14 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
             progress::checkpoint()?;
             if file.state!=crate::media_api::FileState::Ready||file.modified.is_none(){bail!("Selected media contains unavailable or unsafe files; resolve inventory issues first");}
             if selections.len()>=MAX_BATCH{bail!("Initial mixed review exceeds {MAX_BATCH} media candidates; narrow the source selection. No candidates were silently omitted");}
-            metadata.insert((c.instance.to_ascii_lowercase(),file.file_id),(file.parent_id,file.remote_path.clone()));
+            let scope_issue=if view.historical.iter().any(|e|e.change.kind!=inv::Kind::AddedCandidate&&(e.change.before_id==Some(file.file_id)||e.change.after_id==Some(file.file_id))){
+                Some("Unresolved version or availability change; use version review or refine selection".to_owned())
+            }else if !view.baseline_ids.contains(&file.file_id)&&!view.unresolved.iter().any(|e|e.change.kind==inv::Kind::AddedCandidate&&e.change.after_id==Some(file.file_id)&&e.change.after_path.as_deref()==Some(file.remote_path.as_str())){
+                Some("Not an eligible baseline or new-file candidate".into())
+            }else if !p.extensions.is_empty()&&!file.local_path.as_ref().and_then(|path|path.extension()).and_then(|ext|ext.to_str()).is_some_and(|ext|p.extensions.iter().any(|e|e.trim_start_matches('.').eq_ignore_ascii_case(ext))){
+                Some("File extension does not match project filter".into())
+            }else{None};
+            metadata.insert((c.instance.to_ascii_lowercase(),file.file_id),(file.parent_id,file.remote_path.clone(),scope_issue));
             selections.push(Selection{settings:c.clone(),observation_id:id,file_id:file.file_id});
         }
     }
@@ -230,9 +256,9 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
         let key=(bytes,evidence.sha256.to_ascii_lowercase());
         let local_duplicates=local_hashes.get(&key).copied().unwrap_or(0);
         let media_duplicates=media_hashes.get(&key).copied().unwrap_or(0).saturating_sub(1);
-        if local_duplicates>0||media_duplicates>0||!eligible(&evidence){
-            let (parent_id,remote_path)=metadata.remove(&(selection.settings.instance.to_ascii_lowercase(),selection.file_id)).context("Reviewed source missing")?;
-            rows.push(ReviewHold{selection:selection.clone(),parent_id,remote_path,bytes,local_duplicates,media_duplicates,evidence});
+        let (parent_id,remote_path,scope_issue)=metadata.remove(&(selection.settings.instance.to_ascii_lowercase(),selection.file_id)).context("Reviewed source missing")?;
+        if local_duplicates>0||media_duplicates>0||!eligible(&evidence)||scope_issue.is_some(){
+            rows.push(ReviewHold{selection:selection.clone(),parent_id,remote_path,bytes,local_duplicates,media_duplicates,evidence,scope_issue});
         }
     }
     if !rows.is_empty(){return Ok(CombinedReview::Held(CombinedHold{revision:rev.into(),rows}));}
@@ -785,7 +811,7 @@ mod tests{
         let project=root.join("held.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
         crate::project::create_managed(&project,&p).unwrap();let (_,rev)=crate::project::load_revision(&project).unwrap();
         let mut files=vec![];
-        for id in [1,2]{
+        for id in [1,2,3]{
             let name=format!("{id}.bin");let path=media.join(&name);std::fs::write(&path,b"same").unwrap();
             files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:id,remote_path:format!("/tv/{name}"),bytes:4,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(path).unwrap().modified().unwrap())});
         }
@@ -793,16 +819,21 @@ mod tests{
         inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
         let before=std::fs::read(&project).unwrap();
         let CombinedReview::Held(hold)=review_all_saved_scopes(&project,&rev,None).unwrap() else{panic!("duplicate review must hold");};
-        assert_eq!(hold.revision,rev);assert_eq!(hold.rows.len(),2);
-        assert!(hold.rows.iter().all(|r|r.media_duplicates==1&&r.local_duplicates==0));
-        assert_eq!(hold.rows.iter().map(|r|r.selection.file_id).collect::<Vec<_>>(),vec![1,2]);
+        assert_eq!(hold.revision,rev);assert_eq!(hold.rows.len(),3);
+        assert!(hold.rows.iter().all(|r|r.media_duplicates==2&&r.local_duplicates==0));
+        assert_eq!(hold.rows.iter().map(|r|r.selection.file_id).collect::<Vec<_>>(),vec![1,2,3]);
         assert_eq!(std::fs::read(&project).unwrap(),before);
         let mut invalid=hold.rows[0].clone();invalid.parent_id=99;
         assert!(exclude_held_file(&project,&rev,&invalid).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
-        let next=exclude_held_file(&project,&rev,&hold.rows[0]).unwrap();
+        let mut invalid_second=hold.rows[1].clone();invalid_second.parent_id=99;
+        assert!(exclude_held_files(&project,&rev,&[hold.rows[0].clone(),invalid_second]).is_err());
+        assert_eq!(std::fs::read(&project).unwrap(),before);
+        assert!(exclude_held_files(&project,&rev,&[hold.rows[0].clone(),hold.rows[0].clone()]).is_err());
+        let next=exclude_held_files(&project,&rev,&hold.rows[..2]).unwrap();
         let saved=crate::project::load(&project).unwrap();
         assert!(!saved.media_connections[0].allows_file(1,"/tv/1.bin").unwrap());
-        assert!(saved.media_connections[0].allows_file(1,"/tv/2.bin").unwrap());
+        assert!(!saved.media_connections[0].allows_file(1,"/tv/2.bin").unwrap());
+        assert!(saved.media_connections[0].allows_file(1,"/tv/3.bin").unwrap());
         assert!(saved.media_connections[0].allows_file(2,"/tv/1.bin").unwrap());
         assert!(saved.plan.is_none());assert!(media.join("1.bin").is_file());
         assert!(inv::load(&project,&next,&saved.media_connections[0]).unwrap().stale);
