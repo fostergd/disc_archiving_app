@@ -54,7 +54,38 @@ fn planning_base(p:&crate::project::Project,history:&crate::jobs::Snapshot)->Res
 fn eligible(r:&media_match::MatchReport)->bool{
     r.confirmed_readbacks==0&&r.owner_declarations==0&&r.imported_declarations==0&&!r.folder_overlap&&!r.other_mapping_overlap&&!r.planned_overlap&&!r.same_snapshot_alias&&r.unresolved_roots==0
 }
-fn candidate(c:&ConnectionSettings,id:i64,file:&crate::media_api::MediaFile,view:&inv::View,evidence:inv::SavedEvidence,fresh:media_match::MatchReport,p:&crate::project::Project,history:&crate::jobs::Snapshot,known:&HashMap<u64,HashSet<String>>)->Result<(inv::SavedEvidence,refresh::Addition,Provenance)>{
+#[derive(PartialEq,Eq)]
+struct ExistingPaths{archives:HashSet<String>,sources:HashSet<String>}
+fn existing_paths(p:&crate::project::Project,history:&crate::jobs::Snapshot)->Result<ExistingPaths>{
+    let mut index=ExistingPaths{archives:HashSet::new(),sources:HashSet::new()};
+    let mut add=|archive:&str,source:&Path|->Result<()>{
+        progress::checkpoint()?;
+        index.archives.insert(archive.to_ascii_lowercase());
+        index.sources.insert(media_match::path_key(source));
+        if let Ok(path)=source.canonicalize(){index.sources.insert(media_match::path_key(&path));}
+        Ok(())
+    };
+    for e in &p.inventory.as_ref().context("Missing inventory")?.files{add(&e.archive,&e.source)?;}
+    for mark in &p.manual_archive{add(&mark.entry.archive,&mark.entry.source)?;}
+    for record in &history.records{if let Some(manifest)=&record.manifest{for e in &manifest.files{add(&e.archive,&e.source)?;}}}
+    Ok(index)
+}
+type UnknownHashes=HashMap<u64,Vec<(PathBuf,std::time::SystemTime,String)>>;
+fn unknown_hashes(p:&crate::project::Project,size:u64,cache:&mut UnknownHashes)->Result<()>{
+    if cache.contains_key(&size){return Ok(());}
+    let mut rows=vec![];
+    for e in &p.inventory.as_ref().context("Missing inventory")?.files{
+        if e.bytes==size&&e.sha256.is_none(){
+            progress::checkpoint()?;
+            let before=refresh::file_stamp(e)?;
+            let hash=digest_stage(&e.source,"Checking same-size existing inventory content",e.bytes)?;
+            if refresh::file_stamp(e)?!=before{bail!("Existing file changed during duplicate review");}
+            rows.push((e.source.clone(),before,hash));
+        }
+    }
+    cache.insert(size,rows);Ok(())
+}
+fn candidate(c:&ConnectionSettings,id:i64,file:&crate::media_api::MediaFile,view:&inv::View,evidence:inv::SavedEvidence,fresh:media_match::MatchReport,p:&crate::project::Project,paths:&ExistingPaths,known:&HashMap<u64,HashSet<String>>,unknown:&mut UnknownHashes)->Result<(inv::SavedEvidence,refresh::Addition,Provenance)>{
     let file_id=file.file_id;
     if fresh!=evidence.report{bail!("Checksum or archive evidence changed; repeat review");}
     if !eligible(&fresh){bail!("Matching archive evidence or source overlap requires separate reconciliation");}
@@ -83,20 +114,11 @@ fn candidate(c:&ConnectionSettings,id:i64,file:&crate::media_api::MediaFile,view
     if !p.extensions.is_empty()&&!source.extension().and_then(|s|s.to_str()).is_some_and(|ext|p.extensions.iter().any(|e|e.trim_start_matches('.').eq_ignore_ascii_case(ext))){bail!("Selected file does not match project extensions");}
     let entry=Entry{source,archive,bytes:file.bytes,sha256:Some(sha.clone())};
     if known.get(&entry.bytes).is_some_and(|h|h.contains(&sha)){bail!("Matching known content; review before adding");}
-    // Unknown same-size content must be compared, not silently assumed distinct.
-    for e in &inventory.files{
-        if e.bytes==entry.bytes&&e.sha256.is_none(){
-            let before=refresh::file_stamp(e)?;
-            let h=digest_stage(&e.source,"Checking same-size existing inventory content",e.bytes)?;
-            if refresh::file_stamp(e)?!=before{bail!("Existing file changed during duplicate review");}
-            if h.eq_ignore_ascii_case(&sha){bail!("Matching existing inventory content");}
-        }
-    }
-    let overlaps=|e:&Entry|e.archive.eq_ignore_ascii_case(&entry.archive)||media_match::path_key(&e.source)==media_match::path_key(&entry.source)||e.source.canonicalize().is_ok_and(|v|media_match::path_key(&v)==media_match::path_key(&entry.source));
-    if inventory.files.iter().any(&overlaps)||p.manual_archive.iter().any(|m|overlaps(&m.entry)){bail!("Existing inventory or declaration overlaps candidate");}
-    for record in &history.records{if let Some(m)=&record.manifest{for f in &m.files{
-        if overlaps(&Entry{source:f.source.clone(),archive:f.archive.clone(),bytes:f.bytes,sha256:Some(f.sha256.clone())}){bail!("Historical manifest overlaps candidate");}
-    }}}
+    // Compare each existing unknown-size bucket once per proposal, not
+    // once per media file. Final recheck below binds the cached evidence.
+    unknown_hashes(p,entry.bytes,unknown)?;
+    if unknown[&entry.bytes].iter().any(|(_,_,h)|h.eq_ignore_ascii_case(&sha)){bail!("Matching existing inventory content");}
+    if paths.archives.contains(&entry.archive.to_ascii_lowercase())||paths.sources.contains(&media_match::path_key(&entry.source)){bail!("Existing inventory, declaration or historical manifest overlaps candidate");}
     let provenance=Provenance{entry:entry.clone(),settings:c.clone(),observation_id:id,parent_id:file.parent_id,file_id,
         remote_path:file.remote_path.clone(),modified,reviewed_utc_ms:evidence.reviewed_utc_ms,recovered:false,supersedes:None};
     Ok((evidence,refresh::Addition{entry,modified},provenance))
@@ -152,21 +174,37 @@ pub fn propose_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Re
         }
     }
     if selections.is_empty(){bail!("No selected media files in saved observations");}
-    review_selections(project,rev,&selections,shared)?;
+    let reviewed=review_selections(project,rev,&selections,shared)?;
+    let local=p.inventory.as_ref().map(|i|i.files.as_slice()).unwrap_or(&[]);
+    let mut local_hashes=HashSet::new();for e in local{if let Some(h)=&e.sha256{local_hashes.insert((e.bytes,h.to_ascii_lowercase()));}}
+    let mut media_hashes=HashSet::new();let mut duplicate=0usize;let mut overlap=0usize;
+    for (bytes,report) in reviewed{
+        let key=(bytes,report.sha256.to_ascii_lowercase());
+        if local_hashes.contains(&key)||!media_hashes.insert(key){duplicate+=1;}
+        if !eligible(&report){overlap+=1;}
+    }
+    if duplicate>0||overlap>0{bail!("Combined review held: {duplicate} duplicate content candidates; {overlap} candidates with archive evidence or source overlap. Counts may overlap. Refine selection or review evidence; no plan applied");}
     propose_selections(project,rev,&selections)
 }
-pub fn review_selections(project:&Path,rev:&str,selections:&[Selection],shared:Option<&Path>)->Result<()>{
+pub fn review_selections(project:&Path,rev:&str,selections:&[Selection],shared:Option<&Path>)->Result<Vec<(u64,media_match::MatchReport)>>{
     if selections.is_empty()||selections.len()>MAX_BATCH{bail!("Select 1 to {MAX_BATCH} media candidates");}
     let mut ordered=selections.to_vec();ordered.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     let mut seen=HashSet::new();
     for s in &ordered{if !seen.insert((s.settings.instance.to_ascii_lowercase(),s.file_id)){bail!("Repeated candidate ID");}}
+    let mut reviewed=Vec::new();
     for group in ordered.chunk_by(|a,b|a.settings.instance.eq_ignore_ascii_case(&b.settings.instance)&&a.observation_id==b.observation_id){
         let first=&group[0];
         if group.iter().any(|s|s.settings!=first.settings){bail!("Inconsistent provider selection");}
         let files:Vec<_>=group.iter().map(|s|s.file_id).collect();
-        inv::review_batch_and_store(project,rev,&first.settings,first.observation_id,&files,shared)?;
+        let view=inv::load(project,rev,&first.settings)?;
+        if view.stale||view.snapshot_id!=Some(first.observation_id){bail!("Media observation changed");}
+        let snapshot=view.snapshot.context("No saved observation")?;
+        let sizes:HashMap<_,_>=snapshot.review.files.iter().map(|f|(f.file_id,f.bytes)).collect();
+        for e in inv::review_batch_and_store(project,rev,&first.settings,first.observation_id,&files,shared)?{
+            reviewed.push((*sizes.get(&e.report.file_id).context("Reviewed candidate missing")?,e.report));
+        }
     }
-    check_selections(project,rev,&ordered)
+    check_selections(project,rev,&ordered)?;Ok(reviewed)
 }
 pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)->Result<Proposal>{
     propose_batch(project,rev,c,id,&[file_id])
@@ -191,6 +229,7 @@ pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Resul
     let mut paths=HashSet::new();let mut hashes=HashSet::new();let mut names=HashSet::new();
     let mut physical=HashSet::new();
     let known=refresh::known_hashes(&p,&history);
+    let existing=existing_paths(&p,&history)?;let mut unknown=UnknownHashes::new();
     for group in ordered.chunk_by(|a,b|a.settings.instance.eq_ignore_ascii_case(&b.settings.instance)&&a.observation_id==b.observation_id){
         let first=&group[0];
         if group.iter().any(|s|s.settings!=first.settings){bail!("Inconsistent provider selection");}
@@ -210,7 +249,7 @@ pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Resul
         progress::checkpoint()?;progress::report("Reviewing selected candidates",additions.len() as u64,Some(ordered.len() as u64),progress::Unit::Files);
         let file=*by_id.get(&s.file_id).context("Selected file absent")?;
         let fresh=reports.remove(&s.file_id).context("Missing fresh review")?;
-        let (e,a,pr)=candidate(&s.settings,s.observation_id,file,&view,receipt,fresh,&p,&history,&known)?;
+        let (e,a,pr)=candidate(&s.settings,s.observation_id,file,&view,receipt,fresh,&p,&existing,&known,&mut unknown)?;
         if let Some(identity)=media_match::file_identity(&a.entry.source)?{if !physical.insert(identity){bail!("Selected batch aliases the same physical file");}}
         if !paths.insert(media_match::path_key(&a.entry.source))||!hashes.insert((a.entry.bytes,e.report.sha256.clone()))||!names.insert(a.entry.archive.to_lowercase()){
             bail!("Selected batch contains overlapping paths or duplicate content");
@@ -219,6 +258,11 @@ pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Resul
         }
     }
     progress::checkpoint()?;
+    if existing_paths(&p,&history)?!=existing{bail!("Existing source path identity changed during review");}
+    for (size,rows) in &unknown{for (path,stamp,hash) in rows{
+        let entry=Entry{source:path.clone(),archive:String::new(),bytes:*size,sha256:None};
+        if refresh::file_stamp(&entry)?!=*stamp||digest_stage(path,"Rechecking existing inventory content",*size)?!=*hash||refresh::file_stamp(&entry)?!=*stamp{bail!("Existing content changed during batch review");}
+    }}
     let (new_discs,unassigned)=refresh::append_plan(project,&p,&history,&planned_additions(&p,initial,&additions)?)?;
     if crate::project::load_revision(project)?.1!=rev{bail!("Project changed during proposal");}
     check_selections(project,rev,&ordered)?;

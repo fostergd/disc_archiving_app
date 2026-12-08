@@ -110,6 +110,35 @@ pub fn begin(project:&Path,revision:&str,c:&ConnectionSettings)->Result<Attempt>
     let id=tx.last_insert_rowid();tx.commit()?;
     Ok(Attempt{id,project:project.canonicalize()?,revision:revision.into(),settings:c.clone()})
 }
+/// Register every explicitly requested provider in one transaction before
+/// starting network work. Unchecked providers cannot masquerade as fresh
+/// after cancellation, including after reopening the project.
+pub fn begin_group(project:&Path,revision:&str,connections:&[ConnectionSettings])->Result<Vec<Attempt>>{
+    if connections.is_empty(){return Ok(vec![]);}
+    crate::media::validate_connections(connections)?;
+    let (p,actual)=crate::project::load_revision(project)?;
+    if actual!=revision||p.media_connections!=connections{bail!("Saved provider selection changed");}
+    let canonical=project.canonicalize()?;
+    let mut db=open(project,true)?.context("Media inventory database missing")?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if crate::project::load_revision(project)?.1!=revision{bail!("Saved project changed");}
+    let mut attempts=Vec::with_capacity(connections.len());
+    for c in connections{
+        tx.execute("UPDATE attempts SET state=2 WHERE instance=?1 AND state=0",params![instance(c)])?;
+        tx.execute("INSERT INTO attempts(instance,settings,revision,state,observed) VALUES(?1,?2,?3,0,?4)",params![instance(c),fingerprint(c)?,revision,timestamp()?])?;
+        attempts.push(Attempt{id:tx.last_insert_rowid(),project:canonical.clone(),revision:revision.into(),settings:c.clone()});
+    }
+    if crate::project::load_revision(project)?.1!=revision{bail!("Saved project changed during group preparation");}
+    tx.commit()?;Ok(attempts)
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct SourceCounts{pub files:usize,pub bytes:u64,pub ready:usize,pub blocked:usize,pub changes:usize}
+impl SourceCounts{
+    pub fn from_snapshot(s:&Snapshot)->Self{
+        let ready=s.review.files.iter().filter(|f|f.state==FileState::Ready&&f.modified.is_some()).count();
+        Self{files:s.review.files.len(),bytes:s.review.files.iter().fold(0u64,|n,f|n.saturating_add(f.bytes)),ready,blocked:s.review.files.len()-ready,changes:s.changes.len()}
+    }
+}
 fn validate_review(c:&ConnectionSettings,r:&Review)->Result<()>{
     c.validate()?;
     if r.version.application!=c.service.label()||r.version.api!=match c.service{crate::media::Service::Lidarr=>"v1",_=>"v3"}||r.files.len()>MAX_FILES{bail!("Invalid media review identity or size");}
@@ -571,4 +600,24 @@ mod tests{
         assert!(finish(&a,review(vec![file(&c,1,1,"a",1),file(&c,1,1,"b",1)])).is_err());
         assert!(load(&p,&r,&c).unwrap().snapshot.is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn group_attempts_make_unchecked_providers_stale_without_discarding_observations(){
+    use crate::media::{Service,Scope};
+    let t=tempfile::tempdir().unwrap();let project=t.path().join("group.json.das");
+    let a=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let b=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let mut p=crate::project::Project::default();p.media_connections=vec![a.clone(),b.clone()];
+    crate::project::create_managed(&project,&p).unwrap();let (_,rev)=crate::project::load_revision(&project).unwrap();
+    let review=|c:&ConnectionSettings|Review{version:crate::media_api::Version{application:c.service.label().into(),version:"4.0".into(),api:if c.service==Service::Lidarr{"v1".into()}else{"v3".into()}},files:vec![]};
+    for c in [&a,&b]{let attempt=begin(&project,&rev,c).unwrap();finish(&attempt,review(c)).unwrap();}
+    let original=load(&project,&rev,&b).unwrap().snapshot_id;
+    assert!(begin_group(&project,&rev,std::slice::from_ref(&a)).is_err());
+    assert!(!load(&project,&rev,&b).unwrap().stale);
+    let attempts=begin_group(&project,&rev,&[a.clone(),b.clone()]).unwrap();
+    finish(&attempts[0],review(&a)).unwrap();fail(&attempts[1]).unwrap();
+    assert!(!load(&project,&rev,&a).unwrap().stale);
+    let retained=load(&project,&rev,&b).unwrap();assert!(retained.stale);assert_eq!(retained.snapshot_id,original);assert!(retained.snapshot.is_some());
 }
