@@ -64,7 +64,7 @@ mod native_io{
     // A single lazy watcher per cancellation scope, not one thread per file.
     // The target handle is to this worker, not a reusable thread ID.
     #[derive(Default)]
-    struct State{depth:usize,#[cfg(test)] successful:usize}
+    struct State{depth:usize,suspended:bool,#[cfg(test)] successful:usize,#[cfg(test)] polls:usize,#[cfg(test)] attempts:usize}
     struct Watcher{state:Arc<Mutex<State>>,stop:mpsc::Sender<()>,join:Option<thread::JoinHandle<()>>}
     impl Watcher{
         fn new(flag:Arc<AtomicBool>)->anyhow::Result<Self>{
@@ -82,7 +82,11 @@ mod native_io{
                     // call can race into a later unrelated worker operation.
                     #[allow(unused_mut)]
                     let mut state=shared.lock().unwrap_or_else(|e|e.into_inner());
-                    if state.depth!=0{
+                    #[cfg(test)]
+                    {state.polls+=1;}
+                    if state.depth!=0&&!state.suspended{
+                        #[cfg(test)]
+                        {state.attempts+=1;}
                         let ok=unsafe{CancelSynchronousIo(handle.as_raw_handle())};
                         #[cfg(test)]
                         if ok!=0{state.successful+=1;}
@@ -101,11 +105,22 @@ mod native_io{
     }
     thread_local!{static WATCH:RefCell<Option<Watcher>>=const{RefCell::new(None)};}
     pub(super) struct Scope(Option<Watcher>);
-    impl Scope{pub(super) fn new()->Self{Self(WATCH.with(|w|w.borrow_mut().take()))}}
+    impl Scope{
+        pub(super) fn new()->Self{
+            let prior=WATCH.with(|w|w.borrow_mut().take());
+            // Moving the outer watcher out of TLS is not sufficient: its
+            // thread would still see an armed outer boundary. Suspend under
+            // the same lock used by CancelSynchronousIo before inner work.
+            if let Some(w)=&prior{w.state.lock().unwrap_or_else(|e|e.into_inner()).suspended=true;}
+            Self(prior)
+        }
+    }
     impl Drop for Scope{
         fn drop(&mut self){
-            let current=WATCH.with(|w|w.replace(self.0.take()));
-            drop(current); // join before the cancellation scope returns
+            let current=WATCH.with(|w|w.borrow_mut().take());
+            drop(current); // join inner watcher before restoring the outer
+            if let Some(w)=&self.0{w.state.lock().unwrap_or_else(|e|e.into_inner()).suspended=false;}
+            WATCH.with(|w|*w.borrow_mut()=self.0.take());
         }
     }
     pub(super) struct Arm(Arc<Mutex<State>>);
@@ -121,6 +136,46 @@ mod native_io{
             state.lock().unwrap_or_else(|e|e.into_inner()).depth+=1;
             Ok(Some(Arm(state)))
         })
+    }
+    #[cfg(test)]
+    pub(super) fn isolation_regression(){
+        fn observe_poll(state:&Arc<Mutex<State>>){
+            let before=state.lock().unwrap().polls;
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while state.lock().unwrap().polls==before{
+                assert!(Instant::now()<deadline,"Watcher did not observe cancellation");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let outer=Arc::new(AtomicBool::new(false));let inner=Arc::new(AtomicBool::new(false));
+        assert!(WATCH.with(|w|w.borrow().is_none()));
+        cancellable(outer.clone(),||{
+            let start=Instant::now();
+            for _ in 0..100_000{assert_eq!(io_boundary(||Ok(7)).unwrap().unwrap(),7);}
+            println!("NATIVE_IO_BOUNDARY_MEASUREMENT operations=100000 elapsed_us={}",start.elapsed().as_micros());
+            let arm=arm().unwrap().unwrap();let state=arm.0.clone();
+            assert_eq!(state.lock().unwrap().depth,1);
+            cancellable(inner.clone(),||{
+                outer.store(true,Ordering::Relaxed);
+                observe_poll(&state);
+                {let s=state.lock().unwrap();assert!(s.suspended);assert_eq!(s.attempts,0);}
+                assert!(checkpoint().is_ok());
+                let inner_arm=self::arm().unwrap().unwrap();let inner_state=inner_arm.0.clone();
+                assert!(!Arc::ptr_eq(&inner_state,&state));
+                drop(inner_arm);
+                inner.store(true,Ordering::Relaxed);
+                observe_poll(&inner_state);
+                {let s=inner_state.lock().unwrap();assert_eq!(s.depth,0);assert_eq!(s.attempts,0);}
+                assert!(checkpoint().is_err());
+            });
+            // Parent cancellation is restored. Disarm immediately; the
+            // parent is permitted to target only its own armed boundary.
+            drop(arm);
+            assert!(checkpoint().is_err());
+            let s=state.lock().unwrap();assert!(!s.suspended);assert_eq!(s.depth,0);
+        });
+        assert!(WATCH.with(|w|w.borrow().is_none()));assert!(checkpoint().is_ok());
+        println!("NATIVE_IO_SCOPE_ISOLATION_PASS nested=true disarmed=true joined=true");
     }
     #[cfg(test)]
     pub(super) fn successful()->usize{
@@ -231,6 +286,8 @@ mod tests{
         assert_eq!(io_boundary(||Ok(7)).unwrap().unwrap(),7);
         assert_eq!(io_boundary::<()>(||Err(std::io::ErrorKind::NotFound.into())).unwrap().unwrap_err().kind(),std::io::ErrorKind::NotFound);
     }
+    #[cfg(windows)]
+    #[test]fn native_scope_suspends_outer_and_disarmed_watchers(){native_io::isolation_regression();}
     #[cfg(windows)]
     #[test]fn armed_synchronous_native_read_cancels_without_closing_fixture(){
         use std::{ffi::c_void,fs::{File,OpenOptions},io,os::windows::io::{AsRawHandle,FromRawHandle},ptr::{null,null_mut},sync::{Arc,atomic::{AtomicBool,Ordering},mpsc}};
