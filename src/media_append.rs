@@ -2,7 +2,7 @@
 use super::*;
 use crate::{media::ConnectionSettings,media_inventory as inv,media_match,refresh};
 /// Bounded explicit review transaction size, not a library-size limit.
-pub const MAX_BATCH:usize=40_000;
+pub const MAX_BATCH:usize=44_000;
 pub const MAX_METADATA_ISSUES:usize=8192;
 /// Conservative serialized-payload estimate for retained transaction data,
 /// not an allocator or total process working-set guarantee.
@@ -22,6 +22,30 @@ fn selection_budget_with_limit(rows:&[Selection],limit:usize)->Result<()>{
         charge_budget(&mut used,estimate,limit)?;
     }
     Ok(())
+}
+/// Merge explicitly selected file IDs into a queue, without quadratic
+/// per-file removal or allocating a replacement before checking its bounds.
+pub fn merge_selection_queue(queue:&[Selection],c:&ConnectionSettings,id:i64,files:&std::collections::BTreeSet<u64>)->Result<Vec<Selection>>{
+    if files.is_empty()||id<=0||files.contains(&0){bail!("Choose files from a complete saved observation");}
+    c.validate()?;
+    let keep=|s:&&Selection|!s.settings.instance.eq_ignore_ascii_case(&c.instance)||!files.contains(&s.file_id);
+    let mut used=0usize;let mut total=files.len();
+    if total>MAX_BATCH{bail!("Selection exceeds {MAX_BATCH} media candidates");}
+    charge_budget(&mut used,settings_estimate(c)?.saturating_mul(total),MAX_TRANSACTION_DRAFT_BYTES)?;
+    let mut last:Option<&ConnectionSettings>=None;let mut estimate=0usize;
+    for row in queue.iter().filter(keep){
+        progress::checkpoint()?;
+        if row.settings.instance.eq_ignore_ascii_case(&c.instance)&&(row.settings!=*c||row.observation_id!=id){
+            bail!("Queued files belong to an earlier provider observation; clear the queue and select again");
+        }
+        total+=1;if total>MAX_BATCH{bail!("Selection exceeds {MAX_BATCH} media candidates");}
+        if last!=Some(&row.settings){estimate=settings_estimate(&row.settings)?;last=Some(&row.settings);}
+        charge_budget(&mut used,estimate,MAX_TRANSACTION_DRAFT_BYTES)?;
+    }
+    let mut next=Vec::with_capacity(total);
+    next.extend(queue.iter().filter(keep).cloned());
+    next.extend(files.iter().map(|&file_id|Selection{settings:c.clone(),observation_id:id,file_id}));
+    Ok(next)
 }
 /// Metadata diagnostics may inspect a larger selection without authorizing a plan.
 pub const MAX_PREFLIGHT:usize=100_000;
@@ -353,7 +377,7 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
         selections.push(Selection{settings:c.clone(),observation_id:id,file_id});
     }
     let reviewed=review_selections(project,rev,&selections,shared)?;
-    selections.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
+    selections.sort_by_cached_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     if reviewed.len()!=selections.len(){bail!("Incomplete combined review");}
     let local=prepared.inventory.as_ref().map(|i|i.files.as_slice()).unwrap_or(&[]);
     let mut local_hashes=HashMap::new();for e in local{if let Some(h)=&e.sha256{*local_hashes.entry((e.bytes,h.to_ascii_lowercase())).or_insert(0usize)+=1;}}
@@ -377,7 +401,8 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
 pub fn review_selections(project:&Path,rev:&str,selections:&[Selection],shared:Option<&Path>)->Result<Vec<(u64,media_match::MatchReport)>>{
     if selections.is_empty()||selections.len()>MAX_BATCH{bail!("Select 1 to {MAX_BATCH} media candidates");}
     selection_budget(selections)?;
-    let mut ordered=selections.to_vec();ordered.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
+    // Sort references, not copies of potentially large provider scopes.
+    let mut ordered:Vec<_>=selections.iter().collect();ordered.sort_by_cached_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     let mut seen=HashSet::new();
     for s in &ordered{if !seen.insert((s.settings.instance.to_ascii_lowercase(),s.file_id)){bail!("Repeated candidate ID");}}
     let mut reviewed=Vec::new();
@@ -393,7 +418,7 @@ pub fn review_selections(project:&Path,rev:&str,selections:&[Selection],shared:O
             reviewed.push((*sizes.get(&e.report.file_id).context("Reviewed candidate missing")?,e.report));
         }
     }
-    check_selections(project,rev,&ordered)?;Ok(reviewed)
+    check_selections(project,rev,selections)?;Ok(reviewed)
 }
 pub fn propose(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file_id:u64)->Result<Proposal>{
     propose_batch(project,rev,c,id,&[file_id])
@@ -411,7 +436,7 @@ pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Resul
     if selections.is_empty()||selections.len()>MAX_BATCH{bail!("Select 1 to {MAX_BATCH} media candidates");}
     selection_budget(selections)?;
     let mut ordered=selections.to_vec();
-    ordered.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
+    ordered.sort_by_cached_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     let mut identities=HashSet::new();
     for s in &ordered{if !identities.insert((s.settings.instance.to_ascii_lowercase(),s.file_id)){bail!("Repeated candidate ID");}}
     let (saved,actual)=crate::project::load_revision(project)?;
@@ -987,6 +1012,21 @@ mod tests{
         assert!(!saved.media_connections[0].allows_file(1,"/other/lost.bin").unwrap());
         assert!(saved.media_connections[0].allows_file(1,"/tv/skip.bin").unwrap());
         assert!(path.is_file());assert!(inv::load(&project,&next,&saved.media_connections[0]).unwrap().stale);
+    }
+    #[test]fn queue_merge_is_bounded_and_refuses_mixed_observations(){
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![]};
+        let mut other=c.clone();other.instance="other".into();
+        let queue=vec![Selection{settings:c.clone(),observation_id:1,file_id:1},Selection{settings:c.clone(),observation_id:1,file_id:2},Selection{settings:other.clone(),observation_id:2,file_id:1}];
+        let files=std::collections::BTreeSet::from([1,3]);
+        let next=merge_selection_queue(&queue,&c,1,&files).unwrap();
+        assert_eq!(next.len(),4);assert_eq!(next[0],queue[1]);assert_eq!(next[1],queue[2]);
+        assert_eq!(next[2].file_id,1);assert_eq!(next[3].file_id,3);
+        assert!(merge_selection_queue(&queue,&c,3,&files).is_err());
+        let huge=(1..=MAX_BATCH as u64).collect();
+        assert!(merge_selection_queue(&queue,&c,1,&huge).is_err());
+        let mut large=c.clone();large.scope=crate::media::Scope::Selected{roots:vec![],parent_ids:(1..=20_000).collect()};
+        assert!(merge_selection_queue(&[],&large,1,&huge).is_err());
+        assert_eq!(queue.len(),3);
     }
     #[test]fn retained_draft_budget_refuses_overflow_and_excessive_settings(){
         let mut used=0usize;

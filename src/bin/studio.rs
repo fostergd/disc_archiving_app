@@ -2939,10 +2939,16 @@ impl Studio{
             if let Some(proposal)=&self.media_proposal{
                 egui::Window::new("Review proposed disc assignments").id(egui::Id::new("media_proposal_window")).resizable(true).show(ui.ctx(),|ui|{
                     ui.label(format!("Reviewed proposal: {} files; {} new discs",proposal.additions.len(),proposal.new_discs.len()));
-                    egui::ScrollArea::vertical().id_salt("media_proposal_details").max_height(300.).show(ui,|ui|{
-                        for a in &proposal.additions{copyable_label(ui,a.entry.archive.clone());}
-                        for d in &proposal.new_discs{copyable_label(ui,format!("{} | {} files",d.label,d.files.len()));}
-                        for e in &proposal.unassigned{copyable_label(ui,format!("Unassigned: {}",e.archive));}
+                    ui.weak(format!("{} additions | {} new discs | {} unassigned",proposal.additions.len(),proposal.new_discs.len(),proposal.unassigned.len()));
+                    let n=proposal.additions.len();let discs=proposal.new_discs.len();
+                    egui::ScrollArea::vertical().id_salt("media_proposal_details").max_height(300.).show_rows(ui,24.,n+discs+proposal.unassigned.len(),|ui,range|{
+                        for index in range{
+                            let text=if index<n{proposal.additions[index].entry.archive.clone()}
+                                else if index<n+discs{let d=&proposal.new_discs[index-n];format!("{} | {} files",d.label,d.files.len())}
+                                else{format!("Unassigned: {}",proposal.unassigned[index-n-discs].archive)};
+                            let response=ui.add_sized([ui.available_width(),24.],egui::Label::new(&text).truncate()).on_hover_text(&text);
+                            response.context_menu(|ui|{if ui.button("Copy text").clicked(){ui.ctx().copy_text(text.clone());ui.close_menu();}});
+                        }
                     });
                     ui.checkbox(&mut self.media_apply_confirm,"Confirm reviewed append-only plan");
                     if ui.add_enabled(!self.dirty&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty(),egui::Button::new("Apply reviewed media proposal")).clicked(){apply_request=Some(proposal.clone());}
@@ -3286,12 +3292,10 @@ impl Studio{
                             if ui.button("Clear media selection").clicked(){self.media_selected.clear();self.media_proposal=None;self.media_apply_confirm=false;}
                             if ui.add_enabled(saved&&!self.media_result_stale&&!self.media_selected.is_empty(),egui::Button::new("Add selected to cross-instance batch")).clicked(){
                                 if let Some(id)=self.media_observation_id{
-                                    let mut next=self.media_queue.clone();
-                                    for file in &self.media_selected{
-                                        next.retain(|s|!s.settings.instance.eq_ignore_ascii_case(&settings.instance)||s.file_id!=*file);
-                                        next.push(disc_archive::media_append::Selection{settings:settings.clone(),observation_id:id,file_id:*file});
+                                    match disc_archive::media_append::merge_selection_queue(&self.media_queue,&settings,id,&self.media_selected){
+                                        Ok(next)=>{self.media_queue=next;self.media_proposal=None;self.media_apply_confirm=false;self.status=format!("{} files queued for explicit review",self.media_queue.len());self.status_error=false;}
+                                        Err(e)=>{self.status=e.to_string();self.status_error=true;}
                                     }
-                                    if next.len()<=disc_archive::media_append::MAX_BATCH{self.media_queue=next;self.media_proposal=None;self.media_apply_confirm=false;}
                                 }
                             }
                             if ui.add_enabled(saved&&!self.media_result_stale&&!self.media_selected.is_empty()&&self.burn_requests.is_empty(),egui::Button::new("Checksum selected files and propose batch")).clicked(){
@@ -3356,7 +3360,7 @@ impl Studio{
                 if !self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty(){
                     if let Some(path)=self.project_path.clone(){
                         self.media_apply_confirm=false;self.media_proposal=None;self.invalidate_burn_preview();
-                        self.spawn_named(ui.ctx(),"Apply reviewed media append",move||{disc_archive::media_append::apply(&path,&proposal)?;open_project_work(path)});
+                        self.spawn_media_review(ui.ctx(),"Apply reviewed media append",move||{disc_archive::media_append::apply(&path,&proposal)?;open_project_work(path)});
                     }
                 }
             }
