@@ -147,6 +147,15 @@ pub fn create_managed(path:&Path,p:&Project)->Result<()>{
     if p.recording_history.is_some()||p.inventory.is_some()||p.plan.is_some()||!p.sources.is_empty(){
         bail!("Create a managed project from an empty workspace; link the original journal for an existing archive");
     }
+    create_managed_from_selection(path,p)
+}
+/// Create a fresh journal for an explicitly new, unscanned selection draft.
+/// Never use this to adopt an existing project or any archive evidence.
+pub fn create_managed_from_selection(path:&Path,p:&Project)->Result<()>{
+    p.validate()?;
+    if p.recording_history.is_some()||p.inventory.is_some()||p.plan.is_some()||!p.manual_archive.is_empty()||!p.media_appended.is_empty()||!p.media_provenance.is_empty()||!p.media_relocations.is_empty()||!p.prepared_images.is_empty(){
+        bail!("New managed selection must not contain archive evidence; link the original journal for an existing archive");
+    }
     match std::fs::symlink_metadata(path){
         Ok(_)=>bail!("Project already exists"),
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
@@ -307,6 +316,28 @@ mod tests{
         std::fs::write(&occupied,b"existing evidence").unwrap();
         assert!(create_managed(&other,&p).is_err());
         assert!(!other.exists());assert_eq!(std::fs::read(occupied).unwrap(),b"existing evidence");
+    }
+    #[test]fn managed_selection_draft_preserves_sources_and_never_replaces_evidence(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();let path=root.join("fresh.json.das");
+        let source=root.join("not-yet-scanned");
+        let mut p=Project::default();p.sources.push(source.clone());p.refreshable_sources.push(source.clone());
+        p.source_selection.push(crate::refresh::SourceSelectionRule{source:source.clone(),relative:"excluded".into(),include:false});
+        let c=crate::media::ConnectionSettings{instance:"fixture".into(),service:crate::media::Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![]};
+        p.media_connections.push(c);
+        assert!(create_managed(&path,&p).is_err());assert!(!path.exists());
+        create_managed_from_selection(&path,&p).unwrap();
+        let mut actual=load(&path).unwrap();let link=actual.recording_history.take().unwrap();
+        assert!(link.snapshot().unwrap().records.is_empty());
+        assert_eq!(serde_json::to_value(&actual).unwrap(),serde_json::to_value(&p).unwrap());
+        let bytes=std::fs::read(&path).unwrap();
+        assert!(create_managed_from_selection(&path,&p).is_err());assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        let rejected=root.join("rejected.json.das");
+        p.inventory=Some(Inventory::default());assert!(create_managed_from_selection(&rejected,&p).is_err());
+        p.inventory=None;p.prepared_images.push(root.join("existing.iso"));assert!(create_managed_from_selection(&rejected,&p).is_err());
+        p.prepared_images.clear();p.recording_history=Some(link);assert!(create_managed_from_selection(&rejected,&p).is_err());
+        assert!(!rejected.exists());assert!(!root.join("rejected.json.das.jobs.sqlite.daj").exists());
+        let occupied=root.join("occupied.json.das.jobs.sqlite.daj");std::fs::write(&occupied,b"existing evidence").unwrap();
+        p.recording_history=None;assert!(create_managed_from_selection(&root.join("occupied.json.das"),&p).is_err());assert_eq!(std::fs::read(occupied).unwrap(),b"existing evidence");
     }
     #[test]fn prepared_image_references_survive_reopen_and_legacy_load(){
         let t=tempfile::tempdir().unwrap();
