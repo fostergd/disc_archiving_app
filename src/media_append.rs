@@ -294,6 +294,7 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
     let mut local_hashes=HashMap::new();
     if let Some(local)=&prepared.inventory{for e in &local.files{progress::checkpoint()?;if let Some(h)=&e.sha256{*local_hashes.entry((e.bytes,h.to_ascii_lowercase())).or_insert(0usize)+=1;}}}
     drop(prepared);
+    drop(history);
     // Keep compact references until the entire metadata set fits both limits.
     // A large provider scope is not cloned per file during preflight.
     let mut pending=Vec::new();
@@ -384,6 +385,7 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
         metadata.insert((c.instance.to_ascii_lowercase(),file_id),(parent_id,remote_path));
         selections.push(Selection{settings:c.clone(),observation_id:id,file_id});
     }
+    drop(p);
     let reviewed=review_selections(project,rev,&selections,shared)?;
     selections.sort_by_cached_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     if reviewed.len()!=selections.len(){bail!("Incomplete combined review");}
@@ -402,7 +404,8 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
         }
     }
     if !rows.is_empty(){return Ok(CombinedReview::Held(CombinedHold{revision:rev.into(),rows}));}
-    Ok(CombinedReview::Ready(propose_selections(project,rev,&selections)?))
+    drop((metadata,local_hashes,media_hashes));
+    Ok(CombinedReview::Ready(propose_selections_inner(project,rev,std::borrow::Cow::Owned(selections))?))
 }
 
 pub fn review_selections(project:&Path,rev:&str,selections:&[Selection],shared:Option<&Path>)->Result<Vec<(u64,media_match::MatchReport)>>{
@@ -412,6 +415,7 @@ pub fn review_selections(project:&Path,rev:&str,selections:&[Selection],shared:O
     let mut ordered:Vec<_>=selections.iter().collect();ordered.sort_by_cached_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     let mut seen=HashSet::new();
     for s in &ordered{if !seen.insert((s.settings.instance.to_ascii_lowercase(),s.file_id)){bail!("Repeated candidate ID");}}
+    drop(seen);
     let mut reviewed=Vec::new();
     for group in ordered.chunk_by(|a,b|a.settings.instance.eq_ignore_ascii_case(&b.settings.instance)&&a.observation_id==b.observation_id){
         let first=&group[0];
@@ -421,6 +425,8 @@ pub fn review_selections(project:&Path,rev:&str,selections:&[Selection],shared:O
         if view.stale||view.snapshot_id!=Some(first.observation_id){bail!("Media observation changed");}
         let snapshot=view.snapshot.context("No saved observation")?;
         let sizes:HashMap<_,_>=snapshot.review.files.iter().map(|f|(f.file_id,f.bytes)).collect();
+        // The next review loads and validates its own complete observation.
+        drop(snapshot);
         for e in inv::review_batch_and_store(project,rev,&first.settings,first.observation_id,&files,shared)?{
             reviewed.push((*sizes.get(&e.report.file_id).context("Reviewed candidate missing")?,e.report));
         }
@@ -437,15 +443,21 @@ pub fn propose_batch(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,files:&
     let mut used=0usize;
     charge_budget(&mut used,estimate.saturating_mul(files.len()),MAX_TRANSACTION_DRAFT_BYTES)?;
     let selections=files.iter().map(|&file_id|Selection{settings:c.clone(),observation_id:id,file_id}).collect::<Vec<_>>();
-    propose_selections(project,rev,&selections)
+    propose_selections_inner(project,rev,std::borrow::Cow::Owned(selections))
 }
 pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Result<Proposal>{
+    propose_selections_inner(project,rev,std::borrow::Cow::Borrowed(selections))
+}
+fn propose_selections_inner(project:&Path,rev:&str,selections:std::borrow::Cow<'_,[Selection]>)->Result<Proposal>{
     if selections.is_empty()||selections.len()>MAX_BATCH{bail!("Select 1 to {MAX_BATCH} media candidates");}
-    selection_budget(selections)?;
-    let mut ordered=selections.to_vec();
+    selection_budget(&selections)?;
+    // Owned callers transfer their selections; borrowed callers retain
+    // the previous budget-before-clone and exact validation behavior.
+    let mut ordered=selections.into_owned();
     ordered.sort_by_cached_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     let mut identities=HashSet::new();
     for s in &ordered{if !identities.insert((s.settings.instance.to_ascii_lowercase(),s.file_id)){bail!("Repeated candidate ID");}}
+    drop(identities);
     let (saved,actual)=crate::project::load_revision(project)?;
     if actual!=rev{bail!("Project changed; reopen and review");}
     let initial=saved.plan.is_none();
@@ -495,7 +507,11 @@ pub fn propose_selections(project:&Path,rev:&str,selections:&[Selection])->Resul
         let entry=Entry{source:path.clone(),archive:String::new(),bytes:*size,sha256:None};
         if refresh::file_stamp(&entry)?!=*stamp||digest_stage(path,"Rechecking existing inventory content",*size)?!=*hash||refresh::file_stamp(&entry)?!=*stamp{bail!("Existing content changed during batch review");}
     }}
+    // All duplicate and existing-source checks are complete. Release
+    // indexes before constructing the plan and rereading the project.
+    drop((paths,hashes,names,physical,known,existing,unknown_index,unknown,accepted,glob));
     let (new_discs,unassigned)=refresh::append_plan(project,&p,&history,&planned_additions(&p,initial,&additions)?)?;
+    drop((p,history));
     if crate::project::load_revision(project)?.1!=rev{bail!("Project changed during proposal");}
     check_selections(project,rev,&ordered)?;
     let first=&ordered[0];
@@ -512,27 +528,40 @@ fn check_selections(project:&Path,rev:&str,selections:&[Selection])->Result<()>{
     Ok(())
 }
 pub fn apply(project:&Path,proposal:&Proposal)->Result<String>{
+    apply_inner(project,std::borrow::Cow::Borrowed(proposal))
+}
+/// Consume an explicitly approved GUI proposal. After complete equality
+/// verification, release its redundant owned copies before reconstructing.
+pub fn apply_owned(project:&Path,proposal:Proposal)->Result<String>{
+    apply_inner(project,std::borrow::Cow::Owned(proposal))
+}
+fn apply_inner(project:&Path,proposal:std::borrow::Cow<'_,Proposal>)->Result<String>{
     progress::checkpoint()?;
     let current=propose_selections(project,&proposal.revision,&proposal.selections)?;
     if current.evidence!=proposal.evidence||current.additions!=proposal.additions||current.provenance!=proposal.provenance||current.initial!=proposal.initial||
         current.new_discs!=proposal.new_discs||current.unassigned!=proposal.unassigned{bail!("Reviewed proposal changed; repeat review");}
-    // The fresh proposal has been compared in full. Its duplicate
-    // evidence, selections and preview assignments are no longer needed.
-    let Proposal{additions,provenance,initial,revision,settings,observation_id:_,file_ids,selections,evidence,new_discs,unassigned}=current;
-    drop((revision,settings,file_ids,selections,evidence,new_discs,unassigned));
+    // The fresh proposal has been compared in full. It retains the
+    // same validated selection identities and exact preview assignments.
+    // Release the approved owned proposal and unused fresh evidence.
+    drop(proposal);
+    let Proposal{additions,provenance,initial,revision,settings,observation_id:_,file_ids,selections,evidence,new_discs,unassigned:preview_unassigned}=current;
+    drop((settings,file_ids,evidence));
     let (saved,rev)=crate::project::load_revision(project)?;
-    if rev!=proposal.revision{bail!("Project changed");}
+    if rev!=revision{bail!("Project changed");}
     let history=refresh::bound_history(&saved)?;
     let mut p=planning_base(saved,&history)?;
     let (discs,unassigned)=refresh::append_plan(project,&p,&history,&planned_additions(&p,initial,&additions)?)?;
-    if discs!=proposal.new_discs||unassigned!=proposal.unassigned{bail!("Plan delta changed");}
+    if discs!=new_discs||unassigned!=preview_unassigned{bail!("Plan delta changed");}
+    drop((new_discs,preview_unassigned));
     let known=refresh::known_hashes(&p,&history);
     for a in &additions{
         progress::checkpoint()?;
         if refresh::file_stamp(&a.entry)?!=a.modified{bail!("Candidate changed");}
         if known.get(&a.entry.bytes).is_some_and(|h|h.contains(a.entry.sha256.as_ref().unwrap())){bail!("New matching known content; repeat review");}
     }
-    check_selections(project,&rev,&proposal.selections)?;
+    drop((known,history));
+    check_selections(project,&rev,&selections)?;
+    drop(selections);
     let inventory=p.inventory.as_mut().context("Missing inventory")?;
     for a in additions{progress::checkpoint()?;p.media_appended.push(a.entry.clone());inventory.files.push(a.entry);}
     p.media_provenance.extend(provenance);
@@ -783,8 +812,8 @@ mod tests{
         assert_eq!(std::fs::read(&project).unwrap(),before);
         assert_eq!(inv::load(&project,&rev,&c).unwrap().snapshot_id,Some(id));
         let mut tampered=proposal.clone();tampered.new_discs[0].locked=!tampered.new_discs[0].locked;
-        assert!(apply(&project,&tampered).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
-        apply(&project,&proposal).unwrap();
+        assert!(apply_owned(&project,tampered).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
+        apply_owned(&project,proposal.clone()).unwrap();
         let (mut p,latest)=crate::project::load_revision(&project).unwrap();assert_eq!(p.media_appended.len(),1);
         let plan=p.plan.clone().unwrap();
         p.media_appended.clear();

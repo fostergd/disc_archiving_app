@@ -212,6 +212,10 @@ pub(crate) fn inspect_many(project:&Path,revision:&str,c:&ConnectionSettings,obs
         if checked_file(f)?!=(path.clone(),stamp)||file_identity(&path)?!=identity{bail!("Mapped source changed during batch review");}
     }
     if crate::manual_archive::collect_evidence(project)?!=evidence||collect_shared(shared,&evidence.project)?!=shared_before{bail!("Archive evidence changed during batch review");}
+    // The full snapshot and indexes have passed their exact rechecks.
+    // Do not retain them while loading the final observation identity.
+    drop((selected,by_id,index,matches,sizes,seen));
+    drop((snapshot,p,evidence,shared_before));
     let now=crate::media_inventory::load(project,revision,c)?;
     if now.stale||now.snapshot_id!=Some(observation_id){bail!("Media observation changed during batch review");}
     Ok(reports)

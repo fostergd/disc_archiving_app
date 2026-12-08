@@ -156,13 +156,17 @@ impl GetTransport for WindowsGet{
         headers.extend(self.key.as_str().encode_utf16());headers.extend("\r\n".encode_utf16());
         let sent=unsafe{WinHttpSendRequest(request.0,headers.as_ptr(),headers.len() as u32,null_mut(),0,0,0)};
         for b in &mut headers{unsafe{std::ptr::write_volatile(b,0)}}
+        // Clear the header first, then preserve a cancellation that
+        // arrived while a synchronous native call was blocked.
+        crate::progress::checkpoint()?;
         success(sent,"Media API request could not be sent")?;
+        let received=unsafe{WinHttpReceiveResponse(request.0,null_mut())};
         crate::progress::checkpoint()?;
-        success(unsafe{WinHttpReceiveResponse(request.0,null_mut())},"Media API response unavailable")?;
-        crate::progress::checkpoint()?;
+        success(received,"Media API response unavailable")?;
         let mut status=0u32;let mut len=4u32;
-        success(unsafe{WinHttpQueryHeaders(request.0,19|0x20000000,null(),(&mut status as *mut u32).cast(),&mut len,null_mut())},"Could not read media API status")?;
+        let queried=unsafe{WinHttpQueryHeaders(request.0,19|0x20000000,null(),(&mut status as *mut u32).cast(),&mut len,null_mut())};
         crate::progress::checkpoint()?;
+        success(queried,"Could not read media API status")?;
         if status!=200{bail!("Media API returned HTTP {status}; redirects are not followed");}
         let mut body=vec![];let mut chunk=[0u8;8192];
         let started=std::time::Instant::now();
@@ -170,8 +174,9 @@ impl GetTransport for WindowsGet{
             crate::progress::checkpoint()?;
             if started.elapsed()>std::time::Duration::from_secs(90){bail!("Media API response exceeded time limit");}
             let mut n=0u32;
-            success(unsafe{WinHttpReadData(request.0,chunk.as_mut_ptr().cast(),chunk.len() as u32,&mut n)},"Media API response read failed")?;
+            let read=unsafe{WinHttpReadData(request.0,chunk.as_mut_ptr().cast(),chunk.len() as u32,&mut n)};
             crate::progress::checkpoint()?;
+            success(read,"Media API response read failed")?;
             if n==0{break;}
             if n as usize>chunk.len()||n as usize>MAX_BODY-body.len(){bail!("Media API response exceeded size limit");}
             body.extend_from_slice(&chunk[..n as usize]);

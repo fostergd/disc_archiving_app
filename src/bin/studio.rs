@@ -3401,7 +3401,7 @@ impl Studio{
                 if !self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty()&&!self.exit_authorized&&!self.close_prompt{
                     if let Some((path,proposal))=self.project_path.clone().and_then(|path|self.media_proposal.take().map(|proposal|(path,proposal))){
                         self.media_apply_confirm=false;self.invalidate_burn_preview();
-                        self.spawn_media_review(ui.ctx(),"Apply reviewed media append",move||{disc_archive::media_append::apply(&path,&proposal)?;open_project_work(path)});
+                        self.spawn_media_review(ui.ctx(),"Apply reviewed media append",move||{disc_archive::media_append::apply_owned(&path,proposal)?;open_project_work(path)});
                     }
                 }
             }
