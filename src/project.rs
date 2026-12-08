@@ -223,8 +223,18 @@ fn present(path:&Path)->Result<bool>{
 }
 fn protect_plan(path:&Path,old:&Project,next:&Project)->Result<()>{
     if !next.media_relocations.starts_with(&old.media_relocations){bail!("Cannot discard media relocation history");}
-    if old.media_provenance.iter().any(|pr|!next.media_provenance.contains(pr)){bail!("Cannot discard saved media source provenance");}
-    if old.media_appended.iter().any(|e|!next.media_appended.contains(e)){bail!("Cannot discard explicit media additions from this saved project");}
+    // Index by exact archive identity, then compare the complete saved
+    // record. Preserve the old contains semantics even for repeated keys.
+    let mut provenance:HashMap<&str,Vec<&crate::media_append::Provenance>>=HashMap::new();
+    for pr in &next.media_provenance{provenance.entry(pr.entry.archive.as_str()).or_default().push(pr);}
+    for pr in &old.media_provenance{
+        if !provenance.get(pr.entry.archive.as_str()).is_some_and(|rows|rows.contains(&pr)){bail!("Cannot discard saved media source provenance");}
+    }
+    let mut additions:HashMap<&str,Vec<&Entry>>=HashMap::new();
+    for entry in &next.media_appended{additions.entry(entry.archive.as_str()).or_default().push(entry);}
+    for entry in &old.media_appended{
+        if !additions.get(entry.archive.as_str()).is_some_and(|rows|rows.contains(&entry)){bail!("Cannot discard explicit media additions from this saved project");}
+    }
     if old.prepared_images.iter().any(|img|!next.prepared_images.contains(img)){bail!("Cannot discard prepared image references from this saved project");}
     let Some(prior)=&old.plan else{return Ok(());};
     let changed:Vec<_>=prior.discs.iter().filter(|d|!next.plan.as_ref().is_some_and(|p|

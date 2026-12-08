@@ -2927,7 +2927,7 @@ impl Studio{
                 }
             });
             });}
-            let mut checksum_request=None;let mut ack_request=None;let mut propose_request=None;let mut apply_request=None;let mut queue_request=false;let mut version_request=None;let mut version_propose=None;let mut version_apply=None;
+            let mut checksum_request=None;let mut ack_request=None;let mut propose_request=None;let mut apply_request=false;let mut queue_request=false;let mut version_request=None;let mut version_propose=None;let mut version_apply=None;
             if !self.media_config_open{
             ui.collapsing(format!("Cross-instance selection ({} of {})",self.media_queue.len(),disc_archive::media_append::MAX_BATCH),|ui|{
                 egui::ScrollArea::vertical().id_salt("media_queue_rows").max_height(160.).show_rows(ui,22.,self.media_queue.len(),|ui,range|{
@@ -2951,7 +2951,7 @@ impl Studio{
                         }
                     });
                     ui.checkbox(&mut self.media_apply_confirm,"Confirm reviewed append-only plan");
-                    if ui.add_enabled(!self.dirty&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty(),egui::Button::new("Apply reviewed media proposal")).clicked(){apply_request=Some(proposal.clone());}
+                    if ui.add_enabled(!self.dirty&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty(),egui::Button::new("Apply reviewed media proposal")).clicked(){apply_request=true;}
                 });
             }
             }
@@ -3356,10 +3356,10 @@ impl Studio{
             else if let Some((c,id))=checksum_request{self.review_media_checksum(ui.ctx(),c,id);}
             else if let Some((c,event,ack))=ack_request{self.acknowledge_media(ui.ctx(),c,event,ack);}
             else if let Some((c,ids,review))=propose_request{self.propose_media(ui.ctx(),c,ids,review);}
-            else if let Some(proposal)=apply_request{
-                if !self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty(){
-                    if let Some(path)=self.project_path.clone(){
-                        self.media_apply_confirm=false;self.media_proposal=None;self.invalidate_burn_preview();
+            else if apply_request{
+                if !self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty()&&!self.exit_authorized&&!self.close_prompt{
+                    if let Some((path,proposal))=self.project_path.clone().and_then(|path|self.media_proposal.take().map(|proposal|(path,proposal))){
+                        self.media_apply_confirm=false;self.invalidate_burn_preview();
                         self.spawn_media_review(ui.ctx(),"Apply reviewed media append",move||{disc_archive::media_append::apply(&path,&proposal)?;open_project_work(path)});
                     }
                 }

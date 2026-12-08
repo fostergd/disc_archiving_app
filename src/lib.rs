@@ -175,7 +175,7 @@ pub fn duplicates(files: &[Entry]) -> Vec<Vec<String>> {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Strategy { Sequential, Folder, Maximum, Hybrid }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Disc {
     pub number: usize,
     #[serde(default)]

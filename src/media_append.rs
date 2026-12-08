@@ -505,25 +505,30 @@ fn check_selections(project:&Path,rev:&str,selections:&[Selection])->Result<()>{
     Ok(())
 }
 pub fn apply(project:&Path,proposal:&Proposal)->Result<String>{
+    progress::checkpoint()?;
     let current=propose_selections(project,&proposal.revision,&proposal.selections)?;
     if current.evidence!=proposal.evidence||current.additions!=proposal.additions||current.provenance!=proposal.provenance||current.initial!=proposal.initial||
-        serde_json::to_value((&current.new_discs,&current.unassigned))?!=serde_json::to_value((&proposal.new_discs,&proposal.unassigned))?{bail!("Reviewed proposal changed; repeat review");}
+        current.new_discs!=proposal.new_discs||current.unassigned!=proposal.unassigned{bail!("Reviewed proposal changed; repeat review");}
+    // The fresh proposal has been compared in full. Its duplicate
+    // evidence, selections and preview assignments are no longer needed.
+    let Proposal{additions,provenance,initial,revision,settings,observation_id:_,file_ids,selections,evidence,new_discs,unassigned}=current;
+    drop((revision,settings,file_ids,selections,evidence,new_discs,unassigned));
     let (saved,rev)=crate::project::load_revision(project)?;
     if rev!=proposal.revision{bail!("Project changed");}
     let history=refresh::bound_history(&saved)?;
     let mut p=planning_base(&saved,&history)?;
-    let (discs,unassigned)=refresh::append_plan(project,&p,&history,&planned_additions(&p,current.initial,&current.additions)?)?;
-    if serde_json::to_value((&discs,&unassigned))?!=serde_json::to_value((&proposal.new_discs,&proposal.unassigned))?{bail!("Plan delta changed");}
+    let (discs,unassigned)=refresh::append_plan(project,&p,&history,&planned_additions(&p,initial,&additions)?)?;
+    if discs!=proposal.new_discs||unassigned!=proposal.unassigned{bail!("Plan delta changed");}
     let known=refresh::known_hashes(&p,&history);
-    for a in &current.additions{
+    for a in &additions{
         progress::checkpoint()?;
         if refresh::file_stamp(&a.entry)?!=a.modified{bail!("Candidate changed");}
         if known.get(&a.entry.bytes).is_some_and(|h|h.contains(a.entry.sha256.as_ref().unwrap())){bail!("New matching known content; repeat review");}
     }
     check_selections(project,&rev,&proposal.selections)?;
     let inventory=p.inventory.as_mut().context("Missing inventory")?;
-    for a in current.additions{p.media_appended.push(a.entry.clone());inventory.files.push(a.entry);}
-    p.media_provenance.extend(current.provenance);
+    for a in additions{progress::checkpoint()?;p.media_appended.push(a.entry.clone());inventory.files.push(a.entry);}
+    p.media_provenance.extend(provenance);
     sort_entries(&mut inventory.files);
     let plan=p.plan.as_mut().context("Missing plan")?;
     plan.discs.extend(discs);plan.oversized.extend(unassigned);
@@ -761,7 +766,18 @@ mod tests{
         assert!(propose(&project,&rev,&c,id,1).is_err());
         let before=std::fs::read(&project).unwrap();inv::review_and_store(&project,&rev,&c,id,1,None).unwrap();
         let proposal=propose(&project,&rev,&c,id,1).unwrap();assert_eq!(std::fs::read(&project).unwrap(),before);
-        assert_eq!(proposal.new_discs.len(),1);apply(&project,&proposal).unwrap();
+        assert_eq!(proposal.new_discs.len(),1);
+        let flag=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trigger=flag.clone();
+        let cancelled=progress::scoped(move|event|{
+            if event.stage=="Reviewing selected candidates"{trigger.store(true,std::sync::atomic::Ordering::Relaxed);}
+        },||progress::cancellable(flag,||apply(&project,&proposal)));
+        assert!(cancelled.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(std::fs::read(&project).unwrap(),before);
+        assert_eq!(inv::load(&project,&rev,&c).unwrap().snapshot_id,Some(id));
+        let mut tampered=proposal.clone();tampered.new_discs[0].locked=!tampered.new_discs[0].locked;
+        assert!(apply(&project,&tampered).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
+        apply(&project,&proposal).unwrap();
         let (mut p,latest)=crate::project::load_revision(&project).unwrap();assert_eq!(p.media_appended.len(),1);
         let plan=p.plan.clone().unwrap();
         p.media_appended.clear();
