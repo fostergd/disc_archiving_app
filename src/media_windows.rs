@@ -35,6 +35,8 @@ extern "system"{
     fn WinHttpQueryHeaders(h:Handle,level:u32,name:*const u16,buffer:*mut c_void,len:*mut u32,index:*mut u32)->Bool;
     fn WinHttpReadData(h:Handle,buffer:*mut c_void,len:u32,read:*mut u32)->Bool;
     fn WinHttpCloseHandle(h:Handle)->Bool;
+    #[cfg(test)]
+    fn WinHttpWriteData(h:Handle,buffer:*const c_void,len:u32,written:*mut u32)->Bool;
     fn WinHttpAddRequestHeaders(h:Handle,headers:*const u16,len:u32,modifiers:u32)->Bool;
     fn WinHttpSetStatusCallback(h:Handle,callback:Option<unsafe extern "system" fn(Handle,usize,u32,*mut c_void,u32)>,flags:u32,reserved:usize)->usize;
 }
@@ -134,6 +136,8 @@ const READ_COMPLETE:u32=0x80000;
 const REQUEST_ERROR:u32=0x200000;
 const SEND_COMPLETE:u32=0x400000;
 #[cfg(test)]
+const WRITE_COMPLETE:u32=0x100000;
+#[cfg(test)]
 thread_local!{
     static PENDING_HTTP_STAGES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
     static PENDING_HTTP_SIGNAL:std::cell::RefCell<Option<(u32,std::sync::mpsc::Sender<()>)>>=const{std::cell::RefCell::new(None)};
@@ -167,11 +171,25 @@ impl AsyncRequest{
         // Set a nonzero context before installing the callback; failure
         // during setup needs no callback drain because none was installed.
         success(unsafe{WinHttpSetOption(handle.0,45,(&value as *const usize).cast(),std::mem::size_of::<usize>() as u32)},"Could not bind HTTP request context")?;
-        let previous=unsafe{WinHttpSetStatusCallback(handle.0,Some(http_notice),0x400|HANDLE_CLOSING|HEADERS_AVAILABLE|READ_COMPLETE|REQUEST_ERROR|SEND_COMPLETE,0)};
+        let flags=0x400|HANDLE_CLOSING|HEADERS_AVAILABLE|READ_COMPLETE|REQUEST_ERROR|SEND_COMPLETE;
+        #[cfg(test)]
+        let flags=flags|WRITE_COMPLETE;
+        let previous=unsafe{WinHttpSetStatusCallback(handle.0,Some(http_notice),flags,0)};
         if previous==usize::MAX{bail!("Could not register HTTP completion callback");}
         Ok(Self{handle:Some(handle),context:Some(context),notices:rx,chunk:Box::new([0;8192])})
     }
     fn raw(&self)->Handle{self.handle.as_ref().unwrap().0}
+    fn receive_headers(&self,deadline:std::time::Instant)->Result<()>{
+        #[cfg(test)]
+        trace_http(format_args!("receive enter"));
+        let received=unsafe{WinHttpReceiveResponse(self.raw(),null_mut())};
+        #[cfg(test)]
+        trace_http(format_args!("receive return ok={received}"));
+        crate::progress::checkpoint()?;
+        success(received,"Media API response unavailable")?;
+        self.wait(HEADERS_AVAILABLE,deadline,"Media API response unavailable")?;
+        Ok(())
+    }
     fn wait(&self,expected:u32,deadline:std::time::Instant,message:&'static str)->Result<u32>{
         #[cfg(test)]
         trace_http(format_args!("wait stage={expected:#x}"));
@@ -267,14 +285,7 @@ impl WindowsGet{
         crate::progress::checkpoint()?;
         success(sent,"Media API request could not be sent")?;
         request.wait(SEND_COMPLETE,deadline,"Media API request could not be sent")?;
-        #[cfg(test)]
-        trace_http(format_args!("receive enter"));
-        let received=unsafe{WinHttpReceiveResponse(request.raw(),null_mut())};
-        #[cfg(test)]
-        trace_http(format_args!("receive return ok={received}"));
-        crate::progress::checkpoint()?;
-        success(received,"Media API response unavailable")?;
-        request.wait(HEADERS_AVAILABLE,deadline,"Media API response unavailable")?;
+        request.receive_headers(deadline)?;
         let mut status=0u32;let mut len=4u32;
         let queried=unsafe{WinHttpQueryHeaders(request.raw(),19|0x20000000,null(),(&mut status as *mut u32).cast(),&mut len,null_mut())};
         crate::progress::checkpoint()?;
@@ -376,6 +387,39 @@ mod tests{
     #[test]fn async_transport_cancels_pending_send(){assert_pending_http_cancel(SEND_COMPLETE,"send");}
     #[test]fn async_transport_cancels_pending_headers(){assert_pending_http_cancel(HEADERS_AVAILABLE,"headers");}
     #[test]fn async_transport_cancels_pending_body(){assert_pending_http_cancel(READ_COMPLETE,"body");}
+    // This harness is compiled only into unit tests. It cannot accept an
+    // external address or real credential. A streamed one-byte POST makes
+    // send completion observable before the entire request has been sent;
+    // it exercises the same native receive_headers/wait/Drop as production.
+    // Production provider requests remain bodyless GET only.
+    fn streamed_loopback_headers(port:u16)->Result<Vec<u8>>{
+        static PAYLOAD:[u8;1]=[b'x'];
+        let session=Internet::new(unsafe{WinHttpOpen(wide("DiscArchiveStudioTest").as_ptr(),1,null(),null(),0x10000000)})?;
+        success(unsafe{WinHttpSetTimeouts(session.0,5000,5000,10000,15000)},"Fixture timeout setup failed")?;
+        let connection=Internet::new(unsafe{WinHttpConnect(session.0,wide("127.0.0.1").as_ptr(),port,0)})?;
+        let raw=Internet::new(unsafe{WinHttpOpenRequest(connection.0,wide("POST").as_ptr(),wide("/fixture").as_ptr(),null(),null(),null(),0)})?;
+        let disable:u32=1|2|4;
+        success(unsafe{WinHttpSetOption(raw.0,63,(&disable as *const u32).cast(),4)},"Fixture feature setup failed")?;
+        let high:u32=2;
+        success(unsafe{WinHttpSetOption(raw.0,77,(&high as *const u32).cast(),4)},"Fixture logon setup failed")?;
+        let request=AsyncRequest::new(raw)?;
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
+        let context=(&**request.context.as_ref().unwrap() as *const Notices) as usize;
+        trace_http(format_args!("stream send enter"));
+        let sent=unsafe{WinHttpSendRequest(request.raw(),null(),0,null_mut(),0,1,context)};
+        trace_http(format_args!("stream send return ok={sent}"));
+        success(sent,"Fixture send failed")?;
+        request.wait(SEND_COMPLETE,deadline,"Fixture send completion failed")?;
+        trace_http(format_args!("stream write enter"));
+        let written=unsafe{WinHttpWriteData(request.raw(),PAYLOAD.as_ptr().cast(),1,null_mut())};
+        trace_http(format_args!("stream write return ok={written}"));
+        success(written,"Fixture write failed")?;
+        if request.wait(WRITE_COMPLETE,deadline,"Fixture write completion failed")?!=4{
+            bail!("Unexpected fixture write completion notification size");
+        }
+        request.receive_headers(deadline)?;
+        Ok(Vec::new())
+    }
     fn assert_pending_http_cancel(stage:u32,label:&'static str){
         use std::{io::{Read,Write},net::TcpListener,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::{Duration,Instant}};
         {
@@ -390,19 +434,31 @@ mod tests{
                 let (mut stream,_)=loop{match server.accept(){Ok(v)=>break v,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&start.elapsed()<Duration::from_secs(10)=>std::thread::sleep(Duration::from_millis(20)),Err(_)=>panic!("Loopback fixture accept failed")}};
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut request=Vec::new();let mut b=[0;1024];
-                while !request.ends_with(b"\r\n\r\n"){let n=stream.read(&mut b).unwrap();assert!(n>0);request.extend_from_slice(&b[..n]);assert!(request.len()<16384);}
-                let received=String::from_utf8(request).unwrap().to_ascii_lowercase();
-                assert!(received.contains("x-api-key: synthetic-fixture"));
-                assert!(received.starts_with("get /arr/api/v3/system/status http/"));
+                let header_end=loop{
+                    if let Some(end)=request.windows(4).position(|v|v==b"\r\n\r\n"){break end+4;}
+                    let n=stream.read(&mut b).unwrap();assert!(n>0);request.extend_from_slice(&b[..n]);assert!(request.len()<16384);
+                };
+                let received=String::from_utf8(request[..header_end].to_vec()).unwrap().to_ascii_lowercase();
+                if stage==HEADERS_AVAILABLE{
+                    assert!(received.starts_with("post /fixture http/"));
+                    assert!(received.contains("content-length: 1"));
+                    assert!(!received.contains("x-api-key:"));
+                    if request.len()==header_end{let mut payload=[0u8;1];stream.read_exact(&mut payload).unwrap();assert_eq!(payload,[b'x']);}
+                    else{assert_eq!(&request[header_end..],b"x");}
+                    eprintln!("NATIVE_HTTP_FIXTURE stage=headers upload_received=true");
+                }else{
+                    assert!(received.contains("x-api-key: synthetic-fixture"));
+                    assert!(received.starts_with("get /arr/api/v3/system/status http/"));
+                }
                 // The previous trace proved a partial final header can
                 // leave SENDREQUEST_COMPLETE pending. Keep that exact
                 // fixture as an independent send-completion regression.
-                // For the later header stage, try a complete informational
-                // response followed by an incomplete final response.
+                // For the later header stage, the independent streamed
+                // loopback fixture has received its one-byte payload.
                 // Never equate the send wait with HEADERS_AVAILABLE.
                 let prefix:&[u8]=match stage{
                     SEND_COMPLETE=>b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\n",
-                    HEADERS_AVAILABLE=>b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 16384\r\n",
+                    HEADERS_AVAILABLE=>b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\n",
                     READ_COMPLETE=>b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n",
                     _=>unreachable!(),
                 };
@@ -424,6 +480,7 @@ mod tests{
             HTTP_CLOSE_DRAINED.with(|count|count.set(0));
             PENDING_HTTP_SIGNAL.with(|slot|*slot.borrow_mut()=Some((stage,pending_tx)));
             let result=crate::progress::cancellable(flag,||{
+                if stage==HEADERS_AVAILABLE{return streamed_loopback_headers(port);}
                 let mut get=WindowsGet::new(&c,ApiKey::new("synthetic-fixture").unwrap(),true)?;
                 assert!(get.asynchronous);
                 get.get(Request::Status)
