@@ -35,6 +35,7 @@ extern "system"{
     fn WinHttpQueryHeaders(h:Handle,level:u32,name:*const u16,buffer:*mut c_void,len:*mut u32,index:*mut u32)->Bool;
     fn WinHttpReadData(h:Handle,buffer:*mut c_void,len:u32,read:*mut u32)->Bool;
     fn WinHttpCloseHandle(h:Handle)->Bool;
+    fn WinHttpAddRequestHeaders(h:Handle,headers:*const u16,len:u32,modifiers:u32)->Bool;
     fn WinHttpSetStatusCallback(h:Handle,callback:Option<unsafe extern "system" fn(Handle,usize,u32,*mut c_void,u32)>,flags:u32,reserved:usize)->usize;
 }
 fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(std::iter::once(0)).collect()}
@@ -133,7 +134,11 @@ const READ_COMPLETE:u32=0x80000;
 const REQUEST_ERROR:u32=0x200000;
 const SEND_COMPLETE:u32=0x400000;
 #[cfg(test)]
-thread_local!{static PENDING_HTTP_STAGES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};}
+thread_local!{
+    static PENDING_HTTP_STAGES:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+    static PENDING_HTTP_SIGNAL:std::cell::RefCell<Option<(u32,std::sync::mpsc::Sender<()>)>>=const{std::cell::RefCell::new(None)};
+    static HTTP_CLOSE_DRAINED:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+}
 struct Notice{status:u32,len:u32}
 type Notices=std::sync::mpsc::Sender<Notice>;
 unsafe extern "system" fn http_notice(_h:Handle,context:usize,status:u32,_info:*mut c_void,len:u32){
@@ -149,7 +154,6 @@ struct AsyncRequest{
     // Heap storage stays stable when this owner is moved.
     context:Option<Box<Notices>>,
     notices:std::sync::mpsc::Receiver<Notice>,
-    headers:Vec<u16>,
     chunk:Box<[u8;8192]>,
 }
 impl AsyncRequest{
@@ -162,7 +166,7 @@ impl AsyncRequest{
         success(unsafe{WinHttpSetOption(handle.0,45,(&value as *const usize).cast(),std::mem::size_of::<usize>() as u32)},"Could not bind HTTP request context")?;
         let previous=unsafe{WinHttpSetStatusCallback(handle.0,Some(http_notice),0x400|HANDLE_CLOSING|HEADERS_AVAILABLE|READ_COMPLETE|REQUEST_ERROR|SEND_COMPLETE,0)};
         if previous==usize::MAX{bail!("Could not register HTTP completion callback");}
-        Ok(Self{handle:Some(handle),context:Some(context),notices:rx,headers:Vec::new(),chunk:Box::new([0;8192])})
+        Ok(Self{handle:Some(handle),context:Some(context),notices:rx,chunk:Box::new([0;8192])})
     }
     fn raw(&self)->Handle{self.handle.as_ref().unwrap().0}
     fn wait(&self,expected:u32,deadline:std::time::Instant,message:&'static str)->Result<u32>{
@@ -176,13 +180,20 @@ impl AsyncRequest{
                 Ok(_)=>{},
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{
                     #[cfg(test)]
-                    PENDING_HTTP_STAGES.with(|stages|stages.set(stages.get()|expected));
+                    {
+                        PENDING_HTTP_STAGES.with(|stages|stages.set(stages.get()|expected));
+                        PENDING_HTTP_SIGNAL.with(|signal|{
+                            let mut slot=signal.borrow_mut();
+                            if slot.as_ref().is_some_and(|(stage,_)|*stage==expected){
+                                if let Some((_,tx))=slot.take(){let _=tx.send(());}
+                            }
+                        });
+                    }
                 },
                 Err(_)=>bail!("HTTP completion channel unavailable"),
             }
         }
     }
-    fn clear_headers(&mut self){for b in &mut self.headers{unsafe{std::ptr::write_volatile(b,0)}}self.headers.clear();}
 }
 impl Drop for AsyncRequest{
     fn drop(&mut self){
@@ -193,18 +204,20 @@ impl Drop for AsyncRequest{
             std::mem::forget(handle);
             let closed=unsafe{WinHttpCloseHandle(h)};
             if closed!=0{
-                while let Ok(n)=self.notices.recv(){if n.status==HANDLE_CLOSING{break;}}
+                while let Ok(n)=self.notices.recv(){if n.status==HANDLE_CLOSING{
+                    #[cfg(test)]
+                    HTTP_CLOSE_DRAINED.with(|count|count.set(count.get()+1));
+                    break;
+                }}
             }else{
                 // Cannot prove that native access ended. Prefer leaking these
                 // request-local allocations to freeing live callback buffers.
                 // Do not retry close on a potentially recycled handle.
                 if let Some(context)=self.context.take(){std::mem::forget(context);}
-                std::mem::forget(std::mem::take(&mut self.headers));
                 std::mem::forget(std::mem::replace(&mut self.chunk,Box::new([0;8192])));
                 return;
             }
         }
-        self.clear_headers();
     }
 }
 pub struct WindowsGet{service:Service,ep:Endpoint,key:ApiKey,session:Internet,started:std::time::Instant,asynchronous:bool}
@@ -221,16 +234,23 @@ impl WindowsGet{
     fn get_async(&self,request:Internet)->Result<Vec<u8>>{
         let mut request=AsyncRequest::new(request)?;
         let deadline=self.started+std::time::Duration::from_secs(300);
-        request.headers.reserve_exact(64+self.key.0.len());
-        request.headers.extend("Accept: application/json\r\nX-Api-Key: ".encode_utf16());
-        request.headers.extend(self.key.as_str().encode_utf16());request.headers.extend("\r\n".encode_utf16());
         crate::progress::checkpoint()?;
+        // WinHttpAddRequestHeaders is synchronous even on an async session.
+        // The native request holds its own header copy. Clear the caller's
+        // temporary secret buffer before any asynchronous operation starts.
+        let mut headers=Vec::with_capacity(64+self.key.0.len());
+        headers.extend("Accept: application/json\r\nX-Api-Key: ".encode_utf16());
+        headers.extend(self.key.as_str().encode_utf16());headers.extend("\r\n".encode_utf16());
+        let added=unsafe{WinHttpAddRequestHeaders(request.raw(),headers.as_ptr(),headers.len() as u32,0x20000000)};
+        for b in &mut headers{unsafe{std::ptr::write_volatile(b,0)}}
+        drop(headers);
+        crate::progress::checkpoint()?;
+        success(added,"Could not add media API request headers")?;
         let context=(&**request.context.as_ref().unwrap() as *const Notices) as usize;
-        let sent=unsafe{WinHttpSendRequest(request.raw(),request.headers.as_ptr(),request.headers.len() as u32,null_mut(),0,0,context)};
+        let sent=unsafe{WinHttpSendRequest(request.raw(),null(),0,null_mut(),0,0,context)};
         crate::progress::checkpoint()?;
         success(sent,"Media API request could not be sent")?;
         request.wait(SEND_COMPLETE,deadline,"Media API request could not be sent")?;
-        request.clear_headers();
         let received=unsafe{WinHttpReceiveResponse(request.raw(),null_mut())};
         crate::progress::checkpoint()?;
         success(received,"Media API response unavailable")?;
@@ -337,33 +357,45 @@ mod tests{
             server.set_nonblocking(true).unwrap();
             let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();
             let (done,wait)=mpsc::channel::<()>();
+            let (pending_tx,pending_rx)=mpsc::channel::<()>();
             let worker=std::thread::spawn(move||{
                 let start=Instant::now();
                 let (mut stream,_)=loop{match server.accept(){Ok(v)=>break v,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&start.elapsed()<Duration::from_secs(10)=>std::thread::sleep(Duration::from_millis(20)),Err(_)=>panic!("Loopback fixture accept failed")}};
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut request=Vec::new();let mut b=[0;1024];
                 while !request.ends_with(b"\r\n\r\n"){let n=stream.read(&mut b).unwrap();assert!(n>0);request.extend_from_slice(&b[..n]);assert!(request.len()<16384);}
-                if body{stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n{}").unwrap();}
-                // Hold the response incomplete until the worker has returned.
-                std::thread::sleep(Duration::from_millis(250));
-                cancel.store(true,Ordering::Relaxed);
+                let received=String::from_utf8(request).unwrap().to_ascii_lowercase();
+                assert!(received.contains("x-api-key: synthetic-fixture"));
+                if body{stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n").unwrap();}
+                // Do not cancel until the request worker has actually timed
+                // out waiting for the specific expected completion callback.
+                // The fallback still releases the fixture on failure.
+                let pending=pending_rx.recv_timeout(Duration::from_secs(10)).is_ok();
                 let at=Instant::now();
+                cancel.store(true,Ordering::Relaxed);
                 let returned=wait.recv_timeout(Duration::from_secs(5)).is_ok();
-                (returned,at.elapsed())
+                (pending,returned,at.elapsed())
             });
             let c=ConnectionSettings{instance:"synthetic".into(),service:Service::Sonarr,base_url:format!("http://127.0.0.1:{port}/arr"),scope:crate::media::Scope::All,mappings:vec![]};
+            let stage=if body{READ_COMPLETE}else{HEADERS_AVAILABLE};
             PENDING_HTTP_STAGES.with(|stages|stages.set(0));
+            HTTP_CLOSE_DRAINED.with(|count|count.set(0));
+            PENDING_HTTP_SIGNAL.with(|slot|*slot.borrow_mut()=Some((stage,pending_tx)));
             let result=crate::progress::cancellable(flag,||{
                 let mut get=WindowsGet::new(&c,ApiKey::new("synthetic-fixture").unwrap(),true)?;
                 assert!(get.asynchronous);
                 get.get(Request::Status)
             });
+            PENDING_HTTP_SIGNAL.with(|slot|{slot.borrow_mut().take();});
             let _=done.send(());
-            let (returned,elapsed)=worker.join().unwrap();
+            let (pending,returned,elapsed)=worker.join().unwrap();
+            let label=if body{"body"}else{"headers"};
+            assert!(pending,"Expected genuinely pending HTTP operation at {label}");
             assert!(result.unwrap_err().to_string().contains("cancelled"));
-            assert!(returned,"Native HTTP did not cancel before fixture closed");
-            assert!(PENDING_HTTP_STAGES.with(|stages|stages.get()&if body{READ_COMPLETE}else{HEADERS_AVAILABLE})!=0,"Expected genuinely pending HTTP operation");
-            println!("NATIVE_HTTP_CANCEL_MEASUREMENT stage={} elapsed_ms={}",if body{"body"}else{"headers"},elapsed.as_millis());
+            assert!(returned,"Native HTTP did not cancel before fixture closed at {label}");
+            assert_ne!(PENDING_HTTP_STAGES.with(|stages|stages.get()&stage),0);
+            assert_eq!(HTTP_CLOSE_DRAINED.with(|count|count.get()),1,"Expected final HANDLE_CLOSING drain at {label}");
+            println!("NATIVE_HTTP_CANCEL_MEASUREMENT stage={label} elapsed_ms={} close_drained=true",elapsed.as_millis());
         }
     }
     #[test]fn native_transport_gets_loopback_and_refuses_redirect(){
