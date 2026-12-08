@@ -156,6 +156,14 @@ unsafe extern "system" fn http_notice(_h:Handle,context:usize,status:u32,_info:*
     let sender=unsafe{(&*(context as *const Notices)).clone()};
     let _=sender.send(Notice{status,len});
 }
+// A failed native close is exceptional. Do not retry an invalid/recycled
+// handle or allow repeated requests to accumulate unresolved allocations.
+static ASYNC_CLOSE_FAILED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+fn check_async_close_health()->Result<()>{
+    if ASYNC_CLOSE_FAILED.load(std::sync::atomic::Ordering::Acquire){
+        bail!("Native HTTP cleanup could not be confirmed; restart Disc Archive Studio before another media review");
+    }Ok(())
+}
 struct AsyncRequest{
     handle:Option<Internet>,
     // Heap storage stays stable when this owner is moved.
@@ -165,6 +173,7 @@ struct AsyncRequest{
 }
 impl AsyncRequest{
     fn new(handle:Internet)->Result<Self>{
+        check_async_close_health()?;
         let (tx,rx)=std::sync::mpsc::channel();
         let context=Box::new(tx);
         let value=(&*context as *const Notices) as usize;
@@ -221,8 +230,9 @@ impl AsyncRequest{
         }
     }
 }
-impl Drop for AsyncRequest{
-    fn drop(&mut self){
+impl AsyncRequest{
+    fn close(&mut self)->Result<()>{
+        let mut confirmed=true;
         if let Some(handle)=self.handle.take(){
             let h=handle.0;
             // Consume the RAII handle without its ordinary synchronous drop;
@@ -234,21 +244,27 @@ impl Drop for AsyncRequest{
             #[cfg(test)]
             trace_http(format_args!("close return ok={closed}"));
             if closed!=0{
+                confirmed=false;
                 while let Ok(n)=self.notices.recv(){if n.status==HANDLE_CLOSING{
                     #[cfg(test)]
                     {HTTP_CLOSE_DRAINED.with(|count|count.set(count.get()+1));trace_http(format_args!("close drained"));}
-                    break;
+                    confirmed=true;break;
                 }}
-            }else{
-                // Cannot prove that native access ended. Prefer leaking these
-                // request-local allocations to freeing live callback buffers.
-                // Do not retry close on a potentially recycled handle.
-                if let Some(context)=self.context.take(){std::mem::forget(context);}
-                std::mem::forget(std::mem::replace(&mut self.chunk,Box::new([0;8192])));
-                return;
-            }
+            }else{confirmed=false;}
         }
+        if !confirmed{
+            ASYNC_CLOSE_FAILED.store(true,std::sync::atomic::Ordering::Release);
+            // Cannot prove that native access ended. Retain the allocations,
+            // refuse subsequent async requests, and do not retry the handle.
+            if let Some(context)=self.context.take(){std::mem::forget(context);}
+            std::mem::forget(std::mem::replace(&mut self.chunk,Box::new([0;8192])));
+            bail!("Native HTTP cleanup could not be confirmed; restart Disc Archive Studio before another media review");
+        }
+        Ok(())
     }
+}
+impl Drop for AsyncRequest{
+    fn drop(&mut self){let _=self.close();}
 }
 pub struct WindowsGet{service:Service,ep:Endpoint,key:ApiKey,session:Internet,started:std::time::Instant,asynchronous:bool}
 impl WindowsGet{
@@ -257,6 +273,7 @@ impl WindowsGet{
         let ep=endpoint(c,allow_http)?;
         // Direct connection, no implicit proxy or alternate destination.
         let asynchronous=crate::progress::cancellation_active();
+        if asynchronous{check_async_close_health()?;}
         let session=Internet::new(unsafe{WinHttpOpen(wide("DiscArchiveStudio").as_ptr(),1,null(),null(),if asynchronous{0x10000000}else{0})})?;
         success(unsafe{WinHttpSetTimeouts(session.0,5000,5000,10000,15000)},"Could not configure HTTP timeouts")?;
         Ok(Self{service:c.service,ep,key,session,started:std::time::Instant::now(),asynchronous})
@@ -309,6 +326,9 @@ impl WindowsGet{
             body.extend_from_slice(&request.chunk[..n]);
         }
         crate::progress::checkpoint()?;
+        let closed=request.close();
+        crate::progress::checkpoint()?;
+        closed?;
         Ok(body)
     }
 }
@@ -316,6 +336,7 @@ impl GetTransport for WindowsGet{
     fn get(&mut self,r:Request)->Result<Vec<u8>>{
         crate::progress::checkpoint()?;
         if matches!(r,Request::Files(0)){bail!("Invalid file request");}
+        if self.asynchronous{check_async_close_health()?;}
         if self.started.elapsed()>std::time::Duration::from_secs(300){bail!("Media API review exceeded time limit");}
         let connection=Internet::new(unsafe{WinHttpConnect(self.session.0,wide(&self.ep.host).as_ptr(),self.ep.port,0)})?;
         crate::progress::checkpoint()?;

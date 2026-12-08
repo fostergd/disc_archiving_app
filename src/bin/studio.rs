@@ -600,6 +600,31 @@ impl Studio{
         self.inventory=inventory;
         self.inventory_filter=InventoryFilter::default();
     }
+    // One readiness predicate for rendering and dispatch. Confirmation is
+    // never transferred across a stale revision or unsaved source draft.
+    fn media_proposal_ready(&self)->bool{
+        !self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.burn_requests.is_empty()
+            &&self.project_path.is_some()&&!self.initial_source_drafts_pending()
+            &&!self.exit_authorized&&!self.close_prompt
+            &&self.media_proposal.as_ref().is_some_and(|p|self.project_revision.as_ref()==Some(&p.revision))
+    }
+    fn synchronize_media_confirmation(&mut self)->bool{
+        let ready=self.media_proposal_ready();
+        if !ready{self.media_apply_confirm=false;}
+        ready
+    }
+    fn discard_media_proposal(&mut self)->bool{
+        if self.worker.is_some()||self.media_proposal.is_none(){return false;}
+        self.media_proposal=None;self.media_apply_confirm=false;
+        self.status="Proposal discarded; selections and archive unchanged".into();
+        self.status_error=false;true
+    }
+    fn take_confirmed_media_proposal(&mut self)->Option<(PathBuf,disc_archive::media_append::Proposal)>{
+        if !self.synchronize_media_confirmation()||!self.media_apply_confirm{return None;}
+        let path=self.project_path.clone()?;
+        let proposal=self.media_proposal.take()?;
+        self.media_apply_confirm=false;Some((path,proposal))
+    }
     fn initial_review_ready(&self)->bool{
         if self.plan.is_some()||self.media_connections.is_empty()||self.dirty||self.initial_source_drafts_pending()
             ||self.project_path.is_none()||self.project_revision.is_none()||self.worker.is_some()
@@ -2978,10 +3003,8 @@ impl Studio{
                 if ui.add_enabled(!self.dirty&&self.worker.is_none()&&!self.media_queue.is_empty()&&self.burn_requests.is_empty(),egui::Button::new("Review cross-instance batch")).clicked(){queue_request=true;}
             });
             let mut discard_proposal=false;
+            let can_confirm=self.synchronize_media_confirmation();
             if let Some(proposal)=&self.media_proposal{
-                let can_confirm=!self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.burn_requests.is_empty()
-                    &&self.project_path.is_some()&&self.project_revision.as_ref()==Some(&proposal.revision)
-                    &&!self.exit_authorized&&!self.close_prompt;
                 egui::Window::new("Review proposed disc assignments").id(egui::Id::new("media_proposal_window")).resizable(true).show(ui.ctx(),|ui|{
                     ui.strong(format!("{} additions | {} new discs | {} unassigned",proposal.additions.len(),proposal.new_discs.len(),proposal.unassigned.len()));
                     ui.weak("Review the proposed assignments. Nothing is added to the archive until you explicitly apply.");
@@ -2996,7 +3019,6 @@ impl Studio{
                             response.context_menu(|ui|{if ui.button("Copy text").clicked(){ui.ctx().copy_text(text.clone());ui.close_menu();}});
                         }
                     });
-                    if !can_confirm{self.media_apply_confirm=false;}
                     ui.add_enabled(can_confirm,egui::Checkbox::new(&mut self.media_apply_confirm,"Confirm reviewed append-only plan"));
                     ui.horizontal_wrapped(|ui|{
                         if ui.add_enabled(can_confirm&&self.media_apply_confirm,primary_button(ui,"Apply reviewed media proposal")).clicked(){apply_request=true;}
@@ -3004,7 +3026,7 @@ impl Studio{
                     });
                 });
             }
-            if discard_proposal{self.media_proposal=None;self.media_apply_confirm=false;apply_request=false;self.status="Proposal discarded; selections and archive unchanged".into();}
+            if discard_proposal{self.discard_media_proposal();apply_request=false;}
             }
             let before=(self.media_service,self.media_instance.clone(),self.media_url.clone(),self.media_mappings.clone(),self.media_scope_all,self.media_scope_roots.clone(),self.media_scope_ids.clone(),self.media_scope_paths.clone(),self.media_scope_excluded.clone(),self.media_scope_empty,self.media_hierarchy.clone());
             if self.media_config_open{
@@ -3408,12 +3430,9 @@ impl Studio{
             else if let Some((c,event,ack))=ack_request{self.acknowledge_media(ui.ctx(),c,event,ack);}
             else if let Some((c,ids,review))=propose_request{self.propose_media(ui.ctx(),c,ids,review);}
             else if apply_request{
-                if !self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.media_apply_confirm&&self.burn_requests.is_empty()&&!self.exit_authorized&&!self.close_prompt
-                    &&self.media_proposal.as_ref().is_some_and(|p|self.project_revision.as_ref()==Some(&p.revision)){
-                    if let Some((path,proposal))=self.project_path.clone().and_then(|path|self.media_proposal.take().map(|proposal|(path,proposal))){
-                        self.media_apply_confirm=false;self.invalidate_burn_preview();
-                        self.spawn_media_review(ui.ctx(),"Apply reviewed media append",move||{disc_archive::media_append::apply_owned(&path,proposal)?;open_project_work(path)});
-                    }
+                if let Some((path,proposal))=self.take_confirmed_media_proposal(){
+                    self.invalidate_burn_preview();
+                    self.spawn_media_review(ui.ctx(),"Apply reviewed media append",move||{disc_archive::media_append::apply_owned(&path,proposal)?;open_project_work(path)});
                 }
             }
             if let Some(instance)=remove_request{
@@ -4887,6 +4906,36 @@ mod redesigned_workspace_smoke_tests{
         assert!(!s.global_http);assert!(s.global_edit_id.is_none());assert!(s.worker.is_none());assert!(!s.dirty);
         assert_eq!(s.media_connections,vec![old.clone()]);assert_eq!(s.media_http_trust,vec![HttpTrust::for_connection(&old)]);
         assert_eq!(s.tab,14);
+    }
+    #[test]
+    fn media_proposal_confirmation_requires_current_revision_and_explicit_action(){
+        use disc_archive::media::{ConnectionSettings,Scope,Service};
+        use disc_archive::media_append::Proposal;
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("proposal.json.das");
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+        let mut p=disc_archive::project::Project::default();p.media_connections=vec![c.clone()];
+        disc_archive::project::create_managed(&path,&p).unwrap();
+        let (_,rev)=disc_archive::project::load_revision(&path).unwrap();
+        let before=std::fs::read(&path).unwrap();
+        let proposal=||Proposal{revision:rev.clone(),settings:c.clone(),observation_id:1,file_ids:vec![7],selections:vec![],evidence:vec![],additions:vec![],provenance:vec![],new_discs:vec![],unassigned:vec![],initial:true};
+        let mut s=Studio::default();s.project_path=Some(path.clone());s.project_revision=Some(rev.clone());
+        s.media_result_stale=false;s.media_connections=vec![c.clone()];s.media_proposal=Some(proposal());
+        assert!(s.synchronize_media_confirmation());assert!(s.take_confirmed_media_proposal().is_none());
+        s.media_apply_confirm=true;s.project_revision=Some("different".into());
+        assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);assert!(s.media_proposal.is_some());
+        s.project_revision=Some(rev.clone());s.media_apply_confirm=true;s.global_selection_dirty=true;
+        assert!(!s.synchronize_media_confirmation());assert!(!s.media_apply_confirm);s.global_selection_dirty=false;
+        s.media_apply_confirm=true;s.dirty=true;assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);s.dirty=false;
+        s.media_apply_confirm=true;s.close_prompt=true;assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);s.close_prompt=false;
+        s.media_apply_confirm=true;s.media_result_stale=true;assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);s.media_result_stale=false;
+        s.media_queue.push(disc_archive::media_append::Selection{settings:c.clone(),observation_id:1,file_id:7});
+        s.media_apply_confirm=true;assert!(s.discard_media_proposal());assert!(!s.media_apply_confirm);assert!(s.media_proposal.is_none());
+        assert_eq!(s.media_queue.len(),1);assert_eq!(s.media_queue[0].file_id,7);assert_eq!(s.media_connections,vec![c.clone()]);
+        assert_eq!(std::fs::read(&path).unwrap(),before);assert!(s.worker.is_none());
+        s.media_proposal=Some(proposal());assert!(s.take_confirmed_media_proposal().is_none());
+        s.media_apply_confirm=true;let (taken_path,taken)=s.take_confirmed_media_proposal().unwrap();
+        assert_eq!(taken_path,path);assert_eq!(taken.revision,rev);assert_eq!(taken.file_ids,vec![7]);assert!(!s.media_apply_confirm);assert!(s.media_proposal.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(),before);assert!(s.worker.is_none());
     }
     #[test]
     fn membership_draft_revert_and_apply_preserve_exact_saved_scope(){
