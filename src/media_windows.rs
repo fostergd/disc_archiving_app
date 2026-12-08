@@ -159,10 +159,28 @@ unsafe extern "system" fn http_notice(_h:Handle,context:usize,status:u32,_info:*
 // A failed native close is exceptional. Do not retry an invalid/recycled
 // handle or allow repeated requests to accumulate unresolved allocations.
 static ASYNC_CLOSE_FAILED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
-fn check_async_close_health()->Result<()>{
-    if ASYNC_CLOSE_FAILED.load(std::sync::atomic::Ordering::Acquire){
-        bail!("Native HTTP cleanup could not be confirmed; restart Disc Archive Studio before another media review");
-    }Ok(())
+const CLOSE_FAILURE:&str="Native HTTP cleanup could not be confirmed; restart Disc Archive Studio before another media review";
+fn check_close_health(health:&std::sync::atomic::AtomicBool)->Result<()>{
+    if health.load(std::sync::atomic::Ordering::Acquire){bail!("{CLOSE_FAILURE}");}Ok(())
+}
+fn check_async_close_health()->Result<()>{check_close_health(&ASYNC_CLOSE_FAILED)}
+// A bounded wait is NOT evidence that native access ended. If the final
+// notice is absent, the caller must keep the context and buffer alive.
+fn confirm_close(closed:bool,notices:&std::sync::mpsc::Receiver<Notice>,health:&std::sync::atomic::AtomicBool,timeout:std::time::Duration)->bool{
+    if closed{
+        let deadline=std::time::Instant::now()+timeout;
+        loop{
+            let remaining=deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero(){break;}
+            match notices.recv_timeout(remaining){
+                Ok(n) if n.status==HANDLE_CLOSING=>return true,
+                Ok(_)=>continue,
+                Err(_)=>break,
+            }
+        }
+    }
+    health.store(true,std::sync::atomic::Ordering::Release);
+    false
 }
 struct AsyncRequest{
     handle:Option<Internet>,
@@ -243,22 +261,16 @@ impl AsyncRequest{
             let closed=unsafe{WinHttpCloseHandle(h)};
             #[cfg(test)]
             trace_http(format_args!("close return ok={closed}"));
-            if closed!=0{
-                confirmed=false;
-                while let Ok(n)=self.notices.recv(){if n.status==HANDLE_CLOSING{
-                    #[cfg(test)]
-                    {HTTP_CLOSE_DRAINED.with(|count|count.set(count.get()+1));trace_http(format_args!("close drained"));}
-                    confirmed=true;break;
-                }}
-            }else{confirmed=false;}
+            confirmed=confirm_close(closed!=0,&self.notices,&ASYNC_CLOSE_FAILED,std::time::Duration::from_secs(10));
+            #[cfg(test)]
+            if confirmed{HTTP_CLOSE_DRAINED.with(|count|count.set(count.get()+1));trace_http(format_args!("close drained"));}
         }
         if !confirmed{
-            ASYNC_CLOSE_FAILED.store(true,std::sync::atomic::Ordering::Release);
             // Cannot prove that native access ended. Retain the allocations,
             // refuse subsequent async requests, and do not retry the handle.
             if let Some(context)=self.context.take(){std::mem::forget(context);}
             std::mem::forget(std::mem::replace(&mut self.chunk,Box::new([0;8192])));
-            bail!("Native HTTP cleanup could not be confirmed; restart Disc Archive Studio before another media review");
+            bail!("{CLOSE_FAILURE}");
         }
         Ok(())
     }
@@ -404,6 +416,30 @@ mod tests{
         let flag=Arc::new(AtomicBool::new(true));
         let result=crate::progress::cancellable(flag,||get.get(Request::Status));
         assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
+    #[test]fn close_confirmation_requires_final_notice_and_latches_failure(){
+        use std::{sync::{atomic::AtomicBool,mpsc},time::Duration};
+        let healthy=AtomicBool::new(false);
+        let (tx,rx)=mpsc::channel();
+        tx.send(Notice{status:REQUEST_ERROR,len:0}).unwrap();
+        tx.send(Notice{status:HANDLE_CLOSING,len:0}).unwrap();
+        assert!(confirm_close(true,&rx,&healthy,Duration::from_secs(1)));
+        assert!(check_close_health(&healthy).is_ok());
+        // Even a queued notice does not turn a failed native close into success.
+        let failed=AtomicBool::new(false);
+        tx.send(Notice{status:HANDLE_CLOSING,len:0}).unwrap();
+        assert!(!confirm_close(false,&rx,&failed,Duration::from_secs(1)));
+        assert!(check_close_health(&failed).unwrap_err().to_string().contains("restart"));
+        assert_eq!(rx.try_recv().unwrap().status,HANDLE_CLOSING);
+        let timed_out=AtomicBool::new(false);
+        tx.send(Notice{status:REQUEST_ERROR,len:0}).unwrap();
+        assert!(!confirm_close(true,&rx,&timed_out,Duration::from_millis(5)));
+        assert!(check_close_health(&timed_out).is_err());
+        let disconnected=AtomicBool::new(false);drop(tx);
+        assert!(!confirm_close(true,&rx,&disconnected,Duration::from_secs(1)));
+        assert!(check_close_health(&disconnected).is_err());
+        // Local latches only: never poison the process-global native tests.
+        assert!(check_async_close_health().is_ok());
     }
     #[test]fn async_transport_cancels_pending_send(){assert_pending_http_cancel(SEND_COMPLETE,"send");}
     #[test]fn async_transport_cancels_pending_headers(){assert_pending_http_cancel(HEADERS_AVAILABLE,"headers");}

@@ -603,10 +603,10 @@ impl Studio{
     // One readiness predicate for rendering and dispatch. Confirmation is
     // never transferred across a stale revision or unsaved source draft.
     fn media_proposal_ready(&self)->bool{
-        !self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.burn_requests.is_empty()
-            &&self.project_path.is_some()&&!self.initial_source_drafts_pending()
-            &&!self.exit_authorized&&!self.close_prompt
-            &&self.media_proposal.as_ref().is_some_and(|p|self.project_revision.as_ref()==Some(&p.revision))
+        self.media_proposal.as_ref().is_some_and(|p|self.project_revision.as_ref()==Some(&p.revision))
+            &&!self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.burn_requests.is_empty()
+            &&self.project_path.is_some()&&!self.exit_authorized&&!self.close_prompt
+            &&!self.initial_source_drafts_pending()
     }
     fn synchronize_media_confirmation(&mut self)->bool{
         let ready=self.media_proposal_ready();
@@ -4925,6 +4925,11 @@ mod redesigned_workspace_smoke_tests{
         assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);assert!(s.media_proposal.is_some());
         s.project_revision=Some(rev.clone());s.media_apply_confirm=true;s.global_selection_dirty=true;
         assert!(!s.synchronize_media_confirmation());assert!(!s.media_apply_confirm);s.global_selection_dirty=false;
+        // Exercise a cached provider scope draft separately from membership.
+        s.activate_inline_tree(c.clone());s.media_hierarchy.as_mut().unwrap().set_parent(7,None,false);s.stash_inline_tree();
+        s.media_proposal=Some(proposal());s.media_result_stale=false;s.media_apply_confirm=true;
+        assert!(s.provider_scope_drafts_pending());assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);
+        s.inline_cache.clear();assert!(!s.provider_scope_drafts_pending());assert!(s.media_proposal_ready());
         s.media_apply_confirm=true;s.dirty=true;assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);s.dirty=false;
         s.media_apply_confirm=true;s.close_prompt=true;assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);s.close_prompt=false;
         s.media_apply_confirm=true;s.media_result_stale=true;assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);s.media_result_stale=false;

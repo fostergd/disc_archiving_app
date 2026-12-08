@@ -114,7 +114,7 @@ fn mapped(c:&ConnectionSettings,path:&str,bytes:u64)->Result<(Option<PathBuf>,Fi
     // into another tree. No payload reads or hashes in inventory discovery.
     let ancestors:Vec<_>=local.ancestors().filter(|p|!p.as_os_str().is_empty()).collect();
     for p in ancestors.into_iter().rev(){
-        let m=match std::fs::symlink_metadata(p){
+        let m=match progress::io_boundary(||std::fs::symlink_metadata(p))?{
             Ok(m)=>m,
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
                 // Windows network failures are not evidence that a media file vanished.
@@ -195,7 +195,7 @@ fn network_root(path:&Path)->bool{
 }
 #[cfg(windows)]
 fn root_metadata(path:&Path)->Result<()>{
-    match std::fs::symlink_metadata(path){
+    match progress::io_boundary(||std::fs::symlink_metadata(path))?{
         Ok(m) if m.is_dir()&&!redirected(&m)=>Ok(()),
         Ok(_)=>bail!("Mapped network root is not a regular directory"),
         Err(e)=>{let detail=format!("Mapped network root inaccessible ({:?}, OS error {:?}); retain previous observation",e.kind(),e.raw_os_error());Err(anyhow::Error::new(e).context(detail))}

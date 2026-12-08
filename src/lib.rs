@@ -66,10 +66,11 @@ pub(crate) fn digest_counted(path:&Path,mut on_bytes:impl FnMut(u64))->Result<St
     if progress::cancellation_active(){
         return cancellable_read::digest(path,on_bytes);
     }
-    let mut f = File::open(path)?;
+    let mut f = progress::io_boundary(||File::open(path))??;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
-    loop { progress::checkpoint()?;let n = f.read(&mut buf)?; if n == 0 { break; } h.update(&buf[..n]);on_bytes(n as u64); }
+    loop { let n = progress::io_boundary(||f.read(&mut buf))??; if n == 0 { break; } h.update(&buf[..n]);on_bytes(n as u64); }
+    progress::checkpoint()?;
     Ok(format!("{:x}", h.finalize()))
 }
 pub(crate) fn digest_stage(path:&Path,name:&'static str,total:u64)->Result<String>{
@@ -124,9 +125,9 @@ pub(crate) fn scan_filtered(roots:&[PathBuf],options:&ScanOptions,visit:impl Fn(
     let mut inventory=Inventory::default();
     let mut canonical=Vec::new();
     for input in roots{
-        let metadata=std::fs::symlink_metadata(input).with_context(||format!("Source unavailable: {}",input.display()))?;
+        let metadata=progress::io_boundary(||std::fs::symlink_metadata(input))?.with_context(||format!("Source unavailable: {}",input.display()))?;
         if redirected(&metadata){inventory.excluded.push(format!("Redirected source: {}",input.display()));continue;}
-        let root=input.canonicalize().with_context(||format!("Source unavailable: {}",input.display()))?;
+        let root=progress::io_boundary(||input.canonicalize())?.with_context(||format!("Source unavailable: {}",input.display()))?;
         canonical.push(root);
     }
     // Parent selections take precedence regardless of input order.
@@ -140,12 +141,15 @@ pub(crate) fn scan_filtered(roots:&[PathBuf],options:&ScanOptions,visit:impl Fn(
     let mut paths=HashSet::new();
     for root in selected{
         let mut walker=WalkDir::new(&root).follow_links(false).into_iter();
-        while let Some(item)=walker.next(){
-            let item=match item{Ok(v)=>v,Err(e)=>{inventory.errors.push(e.to_string());continue;}};
+        loop{
             progress::checkpoint()?;
+            let item=walker.next();
+            progress::checkpoint()?;
+            let Some(item)=item else{break;};
+            let item=match item{Ok(v)=>v,Err(e)=>{inventory.errors.push(e.to_string());continue;}};
             if !visit(item.path(),item.file_type().is_dir()){if item.file_type().is_dir(){walker.skip_current_dir();}continue;}
             let archive=archive_path(&root,item.path())?;
-            let metadata=match std::fs::symlink_metadata(item.path()){
+            let metadata=match progress::io_boundary(||std::fs::symlink_metadata(item.path()))?{
                 Ok(m)=>m,Err(e)=>{if item.file_type().is_dir(){walker.skip_current_dir();} inventory.errors.push(format!("{archive}: {e}"));continue;}
             };
             if redirected(&metadata)||excludes.is_match(&archive){
@@ -163,12 +167,15 @@ pub(crate) fn scan_filtered(roots:&[PathBuf],options:&ScanOptions,visit:impl Fn(
                 }else{None};
                 Ok(Entry{source:item.path().to_owned(),archive:archive.clone(),bytes:metadata.len(),sha256})
             })();
+            progress::checkpoint()?;
             match result{Ok(e)=>inventory.files.push(e),Err(e)=>inventory.errors.push(format!("{archive}: {e:#}"))}
             if !options.hash{progress::report("Scanning source files",inventory.files.len() as u64,None,progress::Unit::Files);}
         }
     }
+    progress::checkpoint()?;
     progress::stage("Sorting inventory");
     sort_entries(&mut inventory.files);
+    progress::checkpoint()?;
     inventory.excluded.sort();inventory.errors.sort();
     Ok(inventory)
 }

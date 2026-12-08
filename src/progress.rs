@@ -31,6 +31,15 @@ pub(crate) fn cancellation_active()->bool{CANCEL.with(|s|s.borrow().is_some())}
 pub fn checkpoint()->anyhow::Result<()>{
     if CANCEL.with(|s|s.borrow().as_ref().is_some_and(|f|f.load(std::sync::atomic::Ordering::Relaxed))){anyhow::bail!("Media review cancelled");}Ok(())
 }
+// Observe cancellation before and immediately after a synchronous native
+// read-only I/O call. This cannot interrupt an in-flight open/metadata call.
+// Keep the original I/O error for callers that distinguish missing/unsafe paths.
+pub(crate) fn io_boundary<T>(operation:impl FnOnce()->std::io::Result<T>)->anyhow::Result<std::io::Result<T>>{
+    checkpoint()?;
+    let result=operation();
+    checkpoint()?;
+    Ok(result)
+}
 pub fn report(stage:&'static str,done:u64,total:Option<u64>,unit:Unit){
     if total.is_some_and(|n|done>n){return;}
     SINK.with(|s|{if let Some(sink)=s.borrow_mut().as_mut(){sink(Event{stage,done,total,unit});}});
@@ -119,6 +128,22 @@ pub(crate) fn run_helper(command:&mut std::process::Command,prefix:&str,name:&'s
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn read_only_io_boundary_preserves_cancel_over_success_and_error(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        for fail in [false,true]{
+            let flag=Arc::new(AtomicBool::new(false));
+            let result=cancellable(flag.clone(),||io_boundary(||{
+                flag.store(true,Ordering::Relaxed);
+                if fail{Err(std::io::Error::from(std::io::ErrorKind::NotFound))}else{Ok(7)}
+            }));
+            assert!(result.unwrap_err().to_string().contains("cancelled"));
+            let mut invoked=false;
+            assert!(cancellable(flag,||io_boundary(||{invoked=true;Ok(7)})).is_err());
+            assert!(!invoked);
+        }
+        assert_eq!(io_boundary(||Ok(7)).unwrap().unwrap(),7);
+        assert_eq!(io_boundary::<()>(||Err(std::io::ErrorKind::NotFound.into())).unwrap().unwrap_err().kind(),std::io::ErrorKind::NotFound);
+    }
     #[test]fn estimates_are_stage_specific_and_expire(){
         let now=Instant::now();
         let event=Event{stage:"Copy",done:0,total:Some(1000),unit:Unit::Bytes};
