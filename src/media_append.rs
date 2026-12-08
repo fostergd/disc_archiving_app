@@ -153,13 +153,28 @@ pub fn save_initial_scan(project:&Path,rev:&str,mut draft:crate::project::Projec
 /// Prepare an initial mixed proposal from every file in the explicitly
 /// selected, saved provider scopes. Never refresh a service implicitly or
 /// silently skip unavailable, duplicate, or over-limit candidates.
+#[derive(Clone)]
+pub struct ReviewHold{
+    pub selection:Selection,pub parent_id:u64,pub remote_path:String,pub bytes:u64,
+    pub local_duplicates:usize,pub media_duplicates:usize,pub evidence:media_match::MatchReport,
+}
+#[derive(Clone)]
+pub struct CombinedHold{pub revision:String,pub rows:Vec<ReviewHold>}
+pub enum CombinedReview{Ready(Proposal),Held(CombinedHold)}
 pub fn propose_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Result<Proposal>{
+    match review_all_saved_scopes(project,rev,shared)?{
+        CombinedReview::Ready(p)=>Ok(p),
+        CombinedReview::Held(h)=>bail!("Combined review held: {} media candidates need duplicate or archive evidence review; no plan applied",h.rows.len()),
+    }
+}
+pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Result<CombinedReview>{
     let (p,actual)=crate::project::load_revision(project)?;
     if actual!=rev||p.plan.is_some(){bail!("Open a saved project without a plan before reviewing initial sources");}
     let history=refresh::bound_history(&p)?;
     // Validate the local inventory before storing any checksum review.
-    planning_base(&p,&history)?;
+    let prepared=planning_base(&p,&history)?;
     let mut selections=Vec::new();
+    let mut metadata=HashMap::new();
     for c in &p.media_connections{
         progress::checkpoint()?;
         let view=inv::load(project,rev,c)?;
@@ -170,22 +185,33 @@ pub fn propose_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Re
             progress::checkpoint()?;
             if file.state!=crate::media_api::FileState::Ready||file.modified.is_none(){bail!("Selected media contains unavailable or unsafe files; resolve inventory issues first");}
             if selections.len()>=MAX_BATCH{bail!("Initial mixed review exceeds {MAX_BATCH} media candidates; narrow the source selection. No candidates were silently omitted");}
+            metadata.insert((c.instance.to_ascii_lowercase(),file.file_id),(file.parent_id,file.remote_path.clone()));
             selections.push(Selection{settings:c.clone(),observation_id:id,file_id:file.file_id});
         }
     }
     if selections.is_empty(){bail!("No selected media files in saved observations");}
     let reviewed=review_selections(project,rev,&selections,shared)?;
-    let local=p.inventory.as_ref().map(|i|i.files.as_slice()).unwrap_or(&[]);
-    let mut local_hashes=HashSet::new();for e in local{if let Some(h)=&e.sha256{local_hashes.insert((e.bytes,h.to_ascii_lowercase()));}}
-    let mut media_hashes=HashSet::new();let mut duplicate=0usize;let mut overlap=0usize;
-    for (bytes,report) in reviewed{
-        let key=(bytes,report.sha256.to_ascii_lowercase());
-        if local_hashes.contains(&key)||!media_hashes.insert(key){duplicate+=1;}
-        if !eligible(&report){overlap+=1;}
+    selections.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
+    if reviewed.len()!=selections.len(){bail!("Incomplete combined review");}
+    let local=prepared.inventory.as_ref().map(|i|i.files.as_slice()).unwrap_or(&[]);
+    let mut local_hashes=HashMap::new();for e in local{if let Some(h)=&e.sha256{*local_hashes.entry((e.bytes,h.to_ascii_lowercase())).or_insert(0usize)+=1;}}
+    let mut media_hashes=HashMap::new();
+    for (bytes,report) in &reviewed{*media_hashes.entry((*bytes,report.sha256.to_ascii_lowercase())).or_insert(0usize)+=1;}
+    let mut rows=Vec::new();
+    for (selection,(bytes,evidence)) in selections.iter().zip(reviewed){
+        if selection.file_id!=evidence.file_id{bail!("Combined review identity mismatch");}
+        let key=(bytes,evidence.sha256.to_ascii_lowercase());
+        let local_duplicates=local_hashes.get(&key).copied().unwrap_or(0);
+        let media_duplicates=media_hashes.get(&key).copied().unwrap_or(0).saturating_sub(1);
+        if local_duplicates>0||media_duplicates>0||!eligible(&evidence){
+            let (parent_id,remote_path)=metadata.remove(&(selection.settings.instance.to_ascii_lowercase(),selection.file_id)).context("Reviewed source missing")?;
+            rows.push(ReviewHold{selection:selection.clone(),parent_id,remote_path,bytes,local_duplicates,media_duplicates,evidence});
+        }
     }
-    if duplicate>0||overlap>0{bail!("Combined review held: {duplicate} duplicate content candidates; {overlap} candidates with archive evidence or source overlap. Counts may overlap. Refine selection or review evidence; no plan applied");}
-    propose_selections(project,rev,&selections)
+    if !rows.is_empty(){return Ok(CombinedReview::Held(CombinedHold{revision:rev.into(),rows}));}
+    Ok(CombinedReview::Ready(propose_selections(project,rev,&selections)?))
 }
+
 pub fn review_selections(project:&Path,rev:&str,selections:&[Selection],shared:Option<&Path>)->Result<Vec<(u64,media_match::MatchReport)>>{
     if selections.is_empty()||selections.len()>MAX_BATCH{bail!("Select 1 to {MAX_BATCH} media candidates");}
     let mut ordered=selections.to_vec();ordered.sort_by_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
@@ -724,6 +750,46 @@ mod tests{
         let prior=std::fs::read(&project).unwrap();
         std::fs::write(media.join("257.bin"),999u64.to_le_bytes()).unwrap();
         assert!(apply(&project,&proposal).is_err());assert_eq!(prior,std::fs::read(&project).unwrap());
+    }
+    #[test]fn combined_review_reports_all_duplicate_participants_without_mutation(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        let media=root.join("media");std::fs::create_dir(&media).unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
+        let project=root.join("held.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
+        crate::project::create_managed(&project,&p).unwrap();let (_,rev)=crate::project::load_revision(&project).unwrap();
+        let mut files=vec![];
+        for id in [1,2]{
+            let name=format!("{id}.bin");let path=media.join(&name);std::fs::write(&path,b"same").unwrap();
+            files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:id,remote_path:format!("/tv/{name}"),bytes:4,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(path).unwrap().modified().unwrap())});
+        }
+        let attempt=inv::begin(&project,&rev,&c).unwrap();
+        inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
+        let before=std::fs::read(&project).unwrap();
+        let CombinedReview::Held(hold)=review_all_saved_scopes(&project,&rev,None).unwrap() else{panic!("duplicate review must hold");};
+        assert_eq!(hold.revision,rev);assert_eq!(hold.rows.len(),2);
+        assert!(hold.rows.iter().all(|r|r.media_duplicates==1&&r.local_duplicates==0));
+        assert_eq!(hold.rows.iter().map(|r|r.selection.file_id).collect::<Vec<_>>(),vec![1,2]);
+        assert_eq!(std::fs::read(&project).unwrap(),before);
+    }
+    #[test]fn full_batch_capacity_measurement(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        let media=root.join("media");std::fs::create_dir(&media).unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:crate::media::Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:media.clone()}]};
+        let project=root.join("full.json.das");let mut p=crate::project::Project::default();p.media_connections=vec![c.clone()];
+        crate::project::create_managed(&project,&p).unwrap();let (_,rev)=crate::project::load_revision(&project).unwrap();
+        let mut files=Vec::new();
+        for n in 1..=MAX_BATCH as u64{
+            let name=format!("{n}.bin");let path=media.join(&name);std::fs::write(&path,n.to_le_bytes()).unwrap();
+            files.push(MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:n,remote_path:format!("/tv/{name}"),bytes:8,local_path:Some(path.clone()),state:FileState::Ready,modified:Some(std::fs::metadata(path).unwrap().modified().unwrap())});
+        }
+        let attempt=inv::begin(&project,&rev,&c).unwrap();
+        inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
+        let before=std::fs::read(&project).unwrap();
+        let start=std::time::Instant::now();
+        let CombinedReview::Ready(proposal)=review_all_saved_scopes(&project,&rev,None).unwrap() else{panic!("distinct full batch held");};
+        assert_eq!(proposal.additions.len(),MAX_BATCH);
+        println!("FULL_BATCH_MEASUREMENT candidates={} elapsed_ms={}",MAX_BATCH,start.elapsed().as_millis());
+        assert_eq!(std::fs::read(&project).unwrap(),before);
     }
     #[test]fn initial_media_batch_and_duplicate_hold_are_atomic(){
         let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
