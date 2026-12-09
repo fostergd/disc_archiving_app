@@ -809,6 +809,15 @@ impl Studio{
         });
         self.worker=Some(rx);self.status_error=false;self.status=name.into();
     }
+    fn start_confirmed_media_append(&mut self,ctx:&egui::Context){
+        if let Some((path,proposal))=self.take_confirmed_media_proposal(){
+            self.invalidate_burn_preview();
+            self.spawn_media_review(ctx,"Apply reviewed media append",move||{
+                disc_archive::media_append::apply_owned(&path,proposal)?;
+                open_project_work(path)
+            });
+        }
+    }
     fn spawn_media_review(&mut self,ctx:&egui::Context,name:&'static str,f:impl FnOnce()->anyhow::Result<Work>+Send+'static){
         if self.worker.is_some()||self.exit_authorized||self.close_prompt{return;}
         let flag=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1014,6 +1023,18 @@ impl Studio{
         self.clear_catalog_results();
         self.spawn(ctx,move||{let db=disc_archive::catalog::Catalog::open(&path,false)?;Ok(Work::CatalogResults(db.search(&term,project,101,offset)?,offset,term,project))});
     }
+    // Navigation only: never apply a proposal, scan a provider or start
+    // image/recording work simply because the next task is suggested.
+    fn next_workspace(&self)->(usize,&'static str){
+        if self.media_proposal.is_some(){return (13,"Review prepared media proposal");}
+        if let Some(plan)=&self.plan{
+            if self.dirty||self.inventory_stale||!plan.oversized.is_empty()||plan.discs.is_empty(){return (1,"Review disc assignments");}
+            return (7,"Review image preparation");
+        }
+        if self.inventory_ready()&&self.media_connections.is_empty(){return (1,"Plan disc distribution");}
+        if self.initial_review_ready(){return (0,"Review checked sources");}
+        (0,"Select and check sources")
+    }
     fn overview_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         workspace_heading(ui,"ARCHIVE WORKSPACE","Your archive workspace","Create a new optical archive or continue a saved project.");
         studio_card(ui,|ui|{
@@ -1025,7 +1046,8 @@ impl Studio{
             ui.horizontal_wrapped(|ui|{
                 let new_project=self.can_create_managed();
                 if ui.add_enabled(new_project,egui::Button::new("Create managed project")).clicked(){self.create_managed_project_dialog(ctx);}
-                if ui.add(primary_button(ui,"Start selecting files").min_size(egui::vec2(180.0,40.0))).clicked(){self.tab=0;}
+                let (next,label)=self.next_workspace();
+                if ui.add_enabled(self.worker.is_none(),primary_button(ui,label).min_size(egui::vec2(180.0,40.0))).clicked(){self.tab=next;}
                 let can_open=!self.dirty&&self.plan.is_none()&&self.inventory.is_none();
                 if ui.add_enabled(can_open,egui::Button::new("Open saved project").min_size(egui::vec2(170.0,40.0))).clicked(){
                     if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){
@@ -1036,7 +1058,7 @@ impl Studio{
                 if ui.button("Save new project revision (Save As)").clicked(){self.save_project_dialog(ctx);}
             });
         });
-        studio_card(ui,|ui|self.archive_history_ui(ui));
+        ui.collapsing("Recording history and evidence",|ui|studio_card(ui,|ui|self.archive_history_ui(ui)));
         ui.add_space(8.0);
         let metrics=[
             ("SOURCE PROVIDERS",(self.sources.len()+self.media_connections.len()).to_string()),
@@ -3453,10 +3475,7 @@ impl Studio{
             else if let Some((c,event,ack))=ack_request{self.acknowledge_media(ui.ctx(),c,event,ack);}
             else if let Some((c,ids,review))=propose_request{self.propose_media(ui.ctx(),c,ids,review);}
             else if apply_request{
-                if let Some((path,proposal))=self.take_confirmed_media_proposal(){
-                    self.invalidate_burn_preview();
-                    self.spawn_media_review(ui.ctx(),"Apply reviewed media append",move||{disc_archive::media_append::apply_owned(&path,proposal)?;open_project_work(path)});
-                }
+                self.start_confirmed_media_append(ui.ctx());
             }
             if let Some(instance)=remove_request{
                 self.media_connections.retain(|c|c.instance!=instance);self.media_http_trust.retain(|t|t.instance!=instance);
@@ -4801,7 +4820,9 @@ mod redesigned_workspace_smoke_tests{
     // Isolate actual Studio project reload and idle rendering from the
     // parallel GUI tests. This is not a GPU/native window memory measure.
     #[cfg(windows)]
-    fn gui_memory_sample(stage:&str){
+    fn gui_memory_sample(stage:&str){gui_process_memory_sample("GUI_RELOAD_MEMORY",stage);}
+    #[cfg(windows)]
+    fn gui_process_memory_sample(marker:&str,stage:&str){
         #[repr(C)]
         struct Counters{cb:u32,faults:u32,peak_working:usize,working:usize,peak_paged:usize,paged:usize,peak_nonpaged:usize,nonpaged:usize,pagefile:usize,peak_pagefile:usize}
         #[link(name="kernel32")]
@@ -4811,7 +4832,7 @@ mod redesigned_workspace_smoke_tests{
         let mut c=Counters{cb:std::mem::size_of::<Counters>() as u32,faults:0,peak_working:0,working:0,peak_paged:0,paged:0,peak_nonpaged:0,nonpaged:0,pagefile:0,peak_pagefile:0};
         let size=c.cb;assert_ne!(unsafe{GetProcessMemoryInfo(GetCurrentProcess(),&mut c,size)},0);
         assert!(c.working>0&&c.peak_working>=c.working);
-        println!("GUI_RELOAD_MEMORY stage={stage} working_set_bytes={} lifetime_peak_working_set_bytes={} pagefile_bytes={} lifetime_peak_pagefile_bytes={}",c.working,c.peak_working,c.pagefile,c.peak_pagefile);
+        println!("{marker} stage={stage} working_set_bytes={} lifetime_peak_working_set_bytes={} pagefile_bytes={} lifetime_peak_pagefile_bytes={}",c.working,c.peak_working,c.pagefile,c.peak_pagefile);
     }
     #[cfg(windows)]
     #[test]
@@ -4865,6 +4886,94 @@ mod redesigned_workspace_smoke_tests{
         drop(studio);drop(ctx);
         gui_memory_sample("after_drop");
         let (_,after)=disc_archive::project::load_revision(&path).unwrap();assert_eq!(after,revision);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn isolated_gui_append_worker_memory_measurement(){
+        use disc_archive::media::{ConnectionSettings,Mapping,Scope,Service};
+        use disc_archive::media_api::{Review,Version,MediaFile,FileState};
+        use disc_archive::media_inventory as inv;
+        const CHILD:&str="DAS_TEST_GUI_APPEND_MEMORY_CHILD";
+        if std::env::var_os(CHILD).is_none(){
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","redesigned_workspace_smoke_tests::isolated_gui_append_worker_memory_measurement","--nocapture","--test-threads=1"])
+                .env(CHILD,"1").output().unwrap();
+            let stdout=String::from_utf8_lossy(&output.stdout);println!("{stdout}");
+            eprintln!("{}",String::from_utf8_lossy(&output.stderr));
+            assert!(output.status.success(),"Isolated GUI append failed");
+            assert!(stdout.contains("GUI_APPEND_MEMORY stage=after_drop")&&stdout.contains("test result: ok. 1 passed"));
+            return;
+        }
+        let sample=|stage:&str|gui_process_memory_sample("GUI_APPEND_MEMORY",stage);
+        sample("before_fixture");
+        let t=tempfile::tempdir().unwrap();let root=t.path().canonicalize().unwrap();
+        let old=root.join("old");let new=root.join("media");std::fs::create_dir(&old).unwrap();std::fs::create_dir(&new).unwrap();
+        std::fs::write(old.join("old.bin"),b"old").unwrap();
+        let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![Mapping{remote_root:"/tv".into(),local_root:new.clone()}]};
+        let path=root.join("append.json.das");
+        disc_archive::project::create_managed(&path,&disc_archive::project::Project::default()).unwrap();
+        let (mut p,revision)=disc_archive::project::load_revision(&path).unwrap();p.sources=vec![old];p.media_connections=vec![c.clone()];
+        p.inventory=Some(disc_archive::scan(&p.sources,&ScanOptions::default()).unwrap());
+        let mut plan=plan_mixed(&p.inventory.as_ref().unwrap().files,&p.capacities,p.reserve,p.strategy).unwrap();
+        plan.discs[0].locked=true;let original=serde_json::to_value(&plan.discs[0]).unwrap();p.plan=Some(plan);
+        let revision=disc_archive::project::save_revision(&path,&revision,&p).unwrap();drop(p);
+        let files=(1..=257u64).map(|id|{
+            let local=new.join(format!("{id}.bin"));let bytes=id.to_le_bytes();std::fs::write(&local,bytes).unwrap();
+            MediaFile{instance:c.instance.clone(),service:c.service,parent_id:1,file_id:id,remote_path:format!("/tv/{id}.bin"),bytes:8,modified:Some(std::fs::metadata(&local).unwrap().modified().unwrap()),local_path:Some(local),state:FileState::Ready}
+        }).collect();
+        let attempt=inv::begin(&path,&revision,&c).unwrap();
+        inv::finish(&attempt,Review{version:Version{application:"Sonarr".into(),version:"4.0".into(),api:"v3".into()},files}).unwrap();
+        let id=inv::load(&path,&revision,&c).unwrap().snapshot_id.unwrap();
+        let selections=(1..=257u64).map(|file_id|disc_archive::media_append::Selection{settings:c.clone(),observation_id:id,file_id}).collect::<Vec<_>>();
+        // Use the real review transaction, not a fabricated approval.
+        for selection in &selections{inv::review_and_store(&path,&revision,&c,id,selection.file_id,None).unwrap();}
+        let mut studio=Studio::default();studio.apply_work(open_project_work(path.clone()).unwrap());
+        sample("before_proposal");
+        let start=std::time::Instant::now();
+        let proposal=disc_archive::media_append::propose_selections(&path,&revision,&selections).unwrap();
+        assert_eq!(proposal.additions.len(),257);
+        let expected=proposal.provenance.clone();drop(selections);
+        studio.media_proposal=Some(proposal);studio.media_result_stale=false;
+        let before=std::fs::read(&path).unwrap();
+        let ctx=egui::Context::default();
+        studio.start_confirmed_media_append(&ctx);assert!(studio.worker.is_none());assert_eq!(std::fs::read(&path).unwrap(),before);
+        sample("before_confirmed_dispatch");
+        studio.media_apply_confirm=true;studio.start_confirmed_media_append(&ctx);
+        assert!(studio.worker.is_some()&&studio.media_proposal.is_none()&&!studio.media_apply_confirm);
+        sample("after_dispatch");
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(120);
+        while studio.worker.is_some(){
+            studio.poll();assert!(std::time::Instant::now()<deadline,"GUI append worker did not return");
+            if studio.worker.is_some(){std::thread::sleep(std::time::Duration::from_millis(10));}
+        }
+        assert!(!studio.status_error,"{}",studio.status);
+        assert_eq!(studio.tab,1);assert!(!studio.dirty);assert_eq!(studio.media_provenance,expected);
+        assert_eq!(studio.inventory.as_ref().unwrap().files.len(),258);
+        assert_eq!(serde_json::to_value(&studio.plan.as_ref().unwrap().discs[0]).unwrap(),original);
+        let (saved,latest)=disc_archive::project::load_revision(&path).unwrap();
+        assert_ne!(latest,revision);assert_eq!(studio.project_revision.as_ref(),Some(&latest));assert_eq!(saved.media_provenance,expected);
+        assert_eq!(inv::load(&path,&latest,&c).unwrap().snapshot_id,Some(id));
+        drop(saved);drop(expected);drop(before);
+        sample("after_worker_reload");
+        for _ in 0..2{
+            let input=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,600.))),..Default::default()};
+            let out=ctx.run(input,|ctx|studio.render(ctx));assert!(!out.shapes.is_empty());assert!(studio.worker.is_none()&&!studio.dirty);
+        }
+        sample("after_idle_render");
+        println!("GUI_APPEND_MEASUREMENT candidates=257 elapsed_ms={}",start.elapsed().as_millis());
+        drop(studio);drop(ctx);sample("after_drop");
+        let (_,after)=disc_archive::project::load_revision(&path).unwrap();assert_eq!(after,latest);
+    }
+    #[test]
+    fn overview_next_workspace_is_navigation_only(){
+        let mut s=Studio::default();assert_eq!(s.next_workspace().0,0);
+        let entry=disc_archive::Entry{source:PathBuf::from("synthetic.bin"),archive:"synthetic.bin".into(),bytes:1,sha256:None};
+        s.replace_inventory(Some(Inventory{files:vec![entry.clone()],..Default::default()}));
+        assert_eq!(s.next_workspace().0,1);
+        s.plan=Some(plan_mixed(&[entry],&[100_000_000],0,Strategy::Hybrid).unwrap());
+        assert_eq!(s.next_workspace().0,7);
+        s.dirty=true;assert_eq!(s.next_workspace().0,1);
+        assert!(s.worker.is_none()&&s.project_revision.is_none()&&s.media_proposal.is_none());
     }
     #[test]
     fn inventory_summary_caches_totals_and_invalidates_equal_length_replacement(){
