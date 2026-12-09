@@ -1696,6 +1696,13 @@ impl Studio{
             });
         }
     }
+    fn managed_image_target(&self,number:usize)->Option<(PathBuf,String,usize)>{
+        if self.dirty||self.inventory_stale||self.worker.is_some()||self.close_prompt||self.exit_authorized{return None;}
+        let plan=self.plan.as_ref()?;
+        let disc=plan.discs.iter().find(|d|d.number==number)?;
+        if disc.files.is_empty()||!disc_archive::jobs::planned_status(disc,plan.reserve,&self.history_records,self.history_error.is_some()).pending(){return None;}
+        Some((self.project_path.clone()?,self.project_revision.clone()?,number))
+    }
     fn image_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         ui.label(egui::RichText::new("03 / CREATE IMAGES").small().weak().strong());
         ui.heading("Prepare verified disc images");
@@ -1717,6 +1724,9 @@ impl Studio{
         }
         if ui.button("Storage settings").clicked(){self.tab=12;}
         });
+        // Managed preparation uses only the saved path/revision/disc; the
+        // worker reloads and validates that revision. No in-memory plan clone.
+        let mut managed=None;
         let mut chosen=None;
         if let Some(p)=self.plan.as_ref(){
             let statuses:std::collections::BTreeMap<_,_>=p.discs.iter().map(|d|(d.number,disc_archive::jobs::planned_status(d,p.reserve,&self.history_records,self.history_error.is_some()))).collect();
@@ -1733,25 +1743,24 @@ impl Studio{
                 let state=statuses[&d.number];
                 if !state.pending(){ui.colored_label(ui.visuals().warn_fg_color,format!("{}; review project disc history before preparing another image.",state.label()));}
                 let can_create=!d.files.is_empty()&&state.pending();
-                let create=ui.add_enabled(can_create&&self.project_path.is_some()&&!self.dirty,primary_button(ui,"Prepare / recover project image")).clicked();
+                let create=ui.add_enabled(self.managed_image_target(d.number).is_some(),primary_button(ui,"Prepare / recover project image")).clicked();
                 ui.collapsing("Manual image destination and manifest export",|ui|{
                     prepare=ui.add_enabled(can_create,egui::Button::new("Save preparation manifest")).clicked();
                     manual=ui.add_enabled(can_create,egui::Button::new("Create image as...")).clicked();
                 });
-                if self.project_path.is_some()&&self.dirty{ui.label("Save project changes before managed image preparation.");}
-                if prepare||create||manual{chosen=Some((p.clone(),d.number,d.label.clone(),create,manual));}
+                if self.project_path.is_some()&&(self.dirty||self.inventory_stale||self.project_revision.is_none()){ui.label("Save current project changes and resolve stale inventory before managed image preparation.");}
+                if create{managed=self.managed_image_target(d.number);}
+                else if prepare||manual{chosen=Some((p.clone(),d.number,d.label.clone(),manual));}
             }
         }else{ui.label("Open or create a disc plan to generate an image.");if ui.button("Go to disc planner").clicked(){self.tab=1;}}
-        if let Some((p,n,label,create,manual))=chosen{
-            if create{
-                let path=self.project_path.clone().unwrap();
-                let revision=self.project_revision.clone().unwrap_or_default();
-                self.image_receipt=None;self.verify_receipt=None;
-                self.spawn_named(ctx,"Preparing project image",move||{
-                    let (receipt,manifest,recovered)=disc_archive::image::prepare_project_image(&path,&revision,n)?;
-                    Ok(Work::ImageCreated(receipt,manifest,recovered))
-                });
-            }else if manual{
+        if let Some((path,revision,n))=managed{
+            self.image_receipt=None;self.verify_receipt=None;
+            self.spawn_named(ctx,"Preparing project image",move||{
+                let (receipt,manifest,recovered)=disc_archive::image::prepare_project_image(&path,&revision,n)?;
+                Ok(Work::ImageCreated(receipt,manifest,recovered))
+            });
+        }else if let Some((p,n,label,manual))=chosen{
+            if manual{
                 let mut dialog=rfd::FileDialog::new().add_filter("UDF image",&["iso"]).set_file_name(format!("{label}.iso"));
                 if let Some(dir)=&self.storage.image_output{dialog=dialog.set_directory(dir);}
                 if let Some(path)=dialog.save_file(){
@@ -2575,7 +2584,8 @@ impl Studio{
                 if ui.add(primary_button(ui,"Go to sources")).clicked(){self.tab=0;}
             }
             if let Some(i)=&self.inventory{
-                ui.label(format!("{} files | {}",i.files.len(),gb(i.files.iter().fold(0u64,|sum,f|sum.saturating_add(f.bytes)))));
+                let bytes=self.inventory_filter.summary(&i.files).bytes;
+                ui.label(format!("{} files | {}",i.files.len(),gb(bytes)));
             }
             ui.separator();
             ui.label(egui::RichText::new("02  Distribution").small().strong().weak());
@@ -2590,7 +2600,6 @@ impl Studio{
         workspace_heading(ui,"02 / DISC PLANNER","Plan your optical archive","Choose media, compare distribution methods and review every assigned file before creating images.");
         ui.horizontal_wrapped(|ui|{
             if ui.button("Library / sources").clicked(){self.tab=0;}
-            if self.plan.is_some()&&ui.button("Prepare images").clicked(){self.tab=7;}
             if ui.button("Review recording history").clicked(){self.tab=9;}
         });
         // The recorder controls must appear in the first visible portion of the planner.
@@ -2610,9 +2619,6 @@ impl Studio{
         let pending=p.discs.iter().filter(|d|!d.files.is_empty()&&statuses[&d.number].pending()).count();
         let verified=statuses.values().filter(|&&v|v==disc_archive::jobs::PlannedStatus::Verified).count();
         ui.label(format!("{verified} historically verified discs | {pending} pending nonempty discs"));
-        if let Some(next)=p.discs.iter().find(|d|!d.files.is_empty()&&statuses[&d.number].pending()){
-            if ui.button(format!("Prepare next pending disc: {}",next.label)).clicked(){self.image_disc=next.number;self.tab=7;}
-        }
         ui.add_space(8.0);
         let assigned:usize=p.discs.iter().map(|d|d.files.len()).sum();
         let used:u128=p.discs.iter().map(|d|d.estimated_used as u128).sum();
@@ -2628,7 +2634,13 @@ impl Studio{
             ui.add(egui::ProgressBar::new(utilization(used,usable)).text(format!("{:.2} / {:.2} GB usable",used as f64/1e9,usable as f64/1e9)));
             ui.label(format!("Current plan: {}. Includes estimated filesystem overhead; reserved space excluded.",strategy_label(p.strategy)));
             if !p.oversized.is_empty(){ui.colored_label(ui.visuals().warn_fg_color,"Resolve unassigned files before archiving the entire collection.");}
-            if ui.add_enabled(p.oversized.is_empty()&&!p.discs.is_empty(),egui::Button::new("Continue to image creation")).clicked(){self.tab=7;}
+            if let Some(next)=p.discs.iter().find(|d|!d.files.is_empty()&&statuses[&d.number].pending()){
+                // Navigation only. The image workspace still performs its own
+                // explicit eligibility checks and requires a separate action.
+                let label=format!("Review image preparation: {}",next.label);
+                if ui.add(primary_button(ui,&label)).clicked(){self.image_disc=next.number;self.tab=7;}
+            }else if ui.button("Review existing images / verify image").clicked(){self.tab=7;}
+            if self.dirty{ui.weak("Save project changes before managed image creation.");}
         });
         ui.collapsing("Disc names and capacity adjustments",|ui|{
             ui.horizontal_wrapped(|ui|{
@@ -4963,6 +4975,26 @@ mod redesigned_workspace_smoke_tests{
         println!("GUI_APPEND_MEASUREMENT candidates=257 elapsed_ms={}",start.elapsed().as_millis());
         drop(studio);drop(ctx);sample("after_drop");
         let (_,after)=disc_archive::project::load_revision(&path).unwrap();assert_eq!(after,latest);
+    }
+    #[test]
+    fn managed_image_target_requires_exact_saved_revision_and_pending_disc(){
+        let mut s=Studio::default();
+        let e=disc_archive::Entry{source:PathBuf::from("synthetic.bin"),archive:"synthetic.bin".into(),bytes:1,sha256:None};
+        s.plan=Some(plan_mixed(&[e],&[100_000_000],0,Strategy::Hybrid).unwrap());
+        let n=s.plan.as_ref().unwrap().discs[0].number;
+        assert!(s.managed_image_target(n).is_none());
+        let path=PathBuf::from("synthetic.json.das");
+        s.project_path=Some(path.clone());assert!(s.managed_image_target(n).is_none());
+        s.project_revision=Some("exact-saved-revision".into());
+        assert_eq!(s.managed_image_target(n),Some((path.clone(),"exact-saved-revision".into(),n)));
+        assert!(s.managed_image_target(usize::MAX).is_none());
+        s.dirty=true;assert!(s.managed_image_target(n).is_none());s.dirty=false;
+        s.inventory_stale=true;assert!(s.managed_image_target(n).is_none());s.inventory_stale=false;
+        s.history_error=Some("unavailable".into());assert!(s.managed_image_target(n).is_none());s.history_error=None;
+        s.close_prompt=true;assert!(s.managed_image_target(n).is_none());s.close_prompt=false;
+        assert!(s.managed_image_target(n).is_some());assert!(s.worker.is_none());
+        assert!(s.image_receipt.is_none()&&s.verify_receipt.is_none());
+        s.plan.as_mut().unwrap().discs[0].files.clear();assert!(s.managed_image_target(n).is_none());
     }
     #[test]
     fn overview_next_workspace_is_navigation_only(){
