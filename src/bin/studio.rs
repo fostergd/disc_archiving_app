@@ -15,8 +15,31 @@ impl SourceCheckRow{
 struct InventoryFilter{
     query:String,
     rows:Vec<usize>,
+    summary:Option<InventorySummary>,
+    roots:Option<Vec<(String,usize,u64)>>,
+}
+struct InventorySummary{bytes:u64,all_hashed:bool}
+impl InventorySummary{
+    fn from_files(files:&[disc_archive::Entry])->Self{
+        let mut bytes=0u64;let mut all_hashed=true;
+        for f in files{bytes=bytes.saturating_add(f.bytes);all_hashed&=f.sha256.is_some();}
+        Self{bytes,all_hashed}
+    }
 }
 impl InventoryFilter{
+    fn summary(&mut self,files:&[disc_archive::Entry])->&InventorySummary{
+        self.summary.get_or_insert_with(||InventorySummary::from_files(files))
+    }
+    fn root_totals(&mut self,files:&[disc_archive::Entry])->&[(String,usize,u64)]{
+        self.roots.get_or_insert_with(||{
+            let mut totals=std::collections::BTreeMap::<&str,(usize,u64)>::new();
+            for f in files{
+                let root=f.archive.split('/').next().unwrap_or(&f.archive);
+                let value=totals.entry(root).or_default();value.0+=1;value.1=value.1.saturating_add(f.bytes);
+            }
+            totals.into_iter().map(|(name,(count,bytes))|(name.to_owned(),count,bytes)).collect()
+        })
+    }
     fn refresh(&mut self,files:&[disc_archive::Entry],query:&str){
         let query=query.to_lowercase();
         if self.query==query{return;}
@@ -2008,17 +2031,10 @@ impl Studio{
         if !editable{ui.label("This plan uses the current inventory. Close the plan explicitly before changing its sources.");}
         ui.add_enabled_ui(editable,|ui|{
             ui.add_space(8.0);
-            studio_card(ui,|ui|{
-                ui.set_min_height(126.0);
-                ui.vertical_centered(|ui|{
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Drop files or folders here").size(20.0).strong());
-                    ui.label("Local drives, mapped drives and network shares");
-                    ui.horizontal_wrapped(|ui|{
-                        if ui.add(primary_button(ui,"Browse folders")).clicked(){if let Some(v)=rfd::FileDialog::new().pick_folders(){for p in v{self.add(p);}}}
-                        if ui.button("Browse files").clicked(){if let Some(v)=rfd::FileDialog::new().pick_files(){for p in v{self.add(p);}}}
-                    });
-                });
+            ui.weak("Drop files or folders here, or add paths using the toolbar.");
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("Add folders").clicked(){if let Some(v)=rfd::FileDialog::new().pick_folders(){for p in v{self.add(p);}}}
+                if ui.button("Add files").clicked(){if let Some(v)=rfd::FileDialog::new().pick_files(){for p in v{self.add(p);}}}
             });
             ui.horizontal_wrapped(|ui|{
                 let response=ui.add(egui::TextEdit::singleline(&mut self.source_text).hint_text("Enter a local or UNC path").desired_width(340.0));
@@ -2031,7 +2047,7 @@ impl Studio{
                 ui.strong(format!("{} selected local/network roots",self.sources.len()));
                 if ui.add_enabled(!self.sources.is_empty(),egui::Button::new("Clear all local/network selections")).clicked(){self.sources.clear();self.refreshable_sources.clear();self.subtree_refresh.clear();self.source_selection.clear();self.source_changed();}
             });
-            self.source_browser_tools_ui(ui);
+            ui.collapsing("Browse roots and cache",|ui|self.source_browser_tools_ui(ui));
         });
     }
     fn source_options_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
@@ -2219,7 +2235,10 @@ impl Studio{
                         });
                     }
                 }
-                ui.weak(format!("Review all saved sources uses complete saved observations without contacting services or applying a plan. Metadata preflight supports up to {} files; checksum and plan transactions remain limited to {} candidates. File issues are listed before checksums; failed or stale checks must be repeated.",disc_archive::media_append::MAX_PREFLIGHT,disc_archive::media_append::MAX_BATCH));
+                ui.weak("Review uses saved observations offline. Nothing is added to the archive until you explicitly apply a reviewed plan.");
+                ui.collapsing("Review limits and details",|ui|{
+                    ui.label(format!("Metadata preflight: up to {} files. Checksum and plan transactions: up to {} candidates. File issues are listed before checksums; failed or stale checks must be repeated.",disc_archive::media_append::MAX_PREFLIGHT,disc_archive::media_append::MAX_BATCH));
+                });
                 let review_button=if can_review{primary_button(ui,"Review all saved sources")}else{egui::Button::new("Review all saved sources")};
                 if ui.add_enabled(can_review,review_button).clicked(){
                     if let (Some(path),Some(rev))=(self.project_path.clone(),self.project_revision.clone()){
@@ -2235,22 +2254,27 @@ impl Studio{
         self.physical_summary_ui(ui,ctx);
         let mut duplicates=None;
         if let Some(i)=&self.inventory{
+            let summary=self.inventory_filter.summary(&i.files);
+            let (total_bytes,all_hashed)=(summary.bytes,summary.all_hashed);
             ui.separator();
             ui.heading(if self.inventory_stale{"Previous scan results"}else{"Scan results"});
             ui.horizontal_wrapped(|ui|{
                 ui.strong(format!("{} files",i.files.len()));
                 ui.separator();ui.label(format!("{} excluded",i.excluded.len()));
                 ui.separator();ui.label(format!("{} errors",i.errors.len()));
-                ui.separator();ui.label(gb(i.files.iter().fold(0u64,|sum,f|sum.saturating_add(f.bytes))));
+                ui.separator();ui.label(gb(total_bytes));
             });
             ui.collapsing("Local inventory by archive root",|ui|{
-                let mut totals=std::collections::BTreeMap::<&str,(usize,u64)>::new();
-                for f in &i.files{let root=f.archive.split('/').next().unwrap_or(&f.archive);let value=totals.entry(root).or_default();value.0+=1;value.1=value.1.saturating_add(f.bytes);}
+                let totals=self.inventory_filter.root_totals(&i.files);
                 ui.weak("Grouped by saved archive root name; same-named roots are combined.");
-                egui::ScrollArea::vertical().id_salt("local_root_totals").max_height(180.).show(ui,|ui|{
-                    egui::Grid::new("local_root_summary").striped(true).show(ui,|ui|{
-                        for (name,(count,bytes)) in totals{ui.label(name);ui.label(format!("{count} files"));ui.label(gb(bytes));ui.end_row();}
-                    });
+                egui::ScrollArea::vertical().id_salt("local_root_totals").max_height(180.).show_rows(ui,24.,totals.len(),|ui,range|{
+                    for j in range{
+                        let (name,count,bytes)=&totals[j];
+                        ui.horizontal(|ui|{
+                            ui.label(format!("{count} files | {}",gb(*bytes)));
+                            ui.add(egui::Label::new(name.as_str()).truncate()).on_hover_text(name.as_str());
+                        });
+                    }
                 });
             });
             if !self.duplicate_groups.is_empty(){ui.weak(format!("{} previously reviewed local duplicate groups",self.duplicate_groups.len()));}
@@ -2259,13 +2283,12 @@ impl Studio{
             if i.errors.len()>20{ui.label("Save inventory for the complete error report.");}
             ui.horizontal_wrapped(|ui|{
                 if self.plan.is_none()&&!self.media_connections.is_empty(){
-                    if ui.add_enabled(ready,egui::Button::new("Detailed media observations").min_size(egui::vec2(200.0,36.0))).clicked(){self.tab=13;}
-                    ui.weak("Use the initial mixed-source review above for the combined plan. Detailed observations remain available for individual media changes.");
+                    ui.weak("Use the initial mixed-source review above for a combined plan.");
                 }
                 if ui.add_enabled(ready,egui::Button::new(if self.plan.is_none()&&!self.media_connections.is_empty(){"Plan local files only"}else{"Continue to disc planner"}).min_size(egui::vec2(200.0,36.0))).clicked(){self.tab=1;}
-                if ui.add_enabled(ready&&i.files.iter().all(|f|f.sha256.is_some()),egui::Button::new("Review duplicate content")).clicked(){duplicates=Some(i.files.clone());}
+                if ui.add_enabled(ready&&all_hashed,egui::Button::new("Review duplicate content")).clicked(){duplicates=Some(i.files.clone());}
             });
-            if i.files.iter().any(|f|f.sha256.is_none()){ui.label("For duplicate review, scan with file checksums enabled.");}
+            if !all_hashed{ui.label("For duplicate review, scan with file checksums enabled.");}
             ui.add(egui::TextEdit::singleline(&mut self.inventory_search).hint_text("Search archive paths").desired_width(340.0));
             self.inventory_filter.refresh(&i.files,&self.inventory_search);
             let count=self.inventory_filter.count(i.files.len());
@@ -3619,7 +3642,7 @@ impl Studio{
         ui.horizontal_wrapped(|ui|{
             if ui.button("Configure services").clicked(){self.tab=14;}
             if ui.add_enabled(!self.global_selection_dirty,egui::Button::new("Reload configured services")).clicked(){self.reload_global_registry();}
-            if ui.add_enabled(!self.provider_scope_drafts_pending()&&!self.global_selection_dirty,egui::Button::new("Open inventory review")).clicked(){self.tab=13;}
+            if ui.add_enabled(!self.provider_scope_drafts_pending()&&!self.global_selection_dirty,egui::Button::new("Detailed media observations")).clicked(){self.tab=13;}
         });
         if self.global_registry.is_none(){ui.weak("Global settings unavailable; existing project connections remain visible.");}
         if self.provider_scope_drafts_pending(){ui.weak("Review pending scopes together below. Membership changes require applied or discarded scopes.");}
@@ -4842,6 +4865,33 @@ mod redesigned_workspace_smoke_tests{
         drop(studio);drop(ctx);
         gui_memory_sample("after_drop");
         let (_,after)=disc_archive::project::load_revision(&path).unwrap();assert_eq!(after,revision);
+    }
+    #[test]
+    fn inventory_summary_caches_totals_and_invalidates_equal_length_replacement(){
+        let mut s=Studio::default();
+        let entry=|name:String,bytes:u64,hashed:bool|disc_archive::Entry{source:PathBuf::from(&name),archive:name,bytes,sha256:hashed.then(||"a".repeat(64))};
+        let files=(0..44_000).map(|i|entry(format!("Root{}/{i}.bin",i%1000),2,true)).collect::<Vec<_>>();
+        s.replace_inventory(Some(Inventory{files,..Default::default()}));
+        let files=&s.inventory.as_ref().unwrap().files;
+        let start=std::time::Instant::now();
+        let summary=s.inventory_filter.summary(files);
+        assert_eq!(summary.bytes,88_000);assert!(summary.all_hashed);
+        let roots=s.inventory_filter.root_totals(files);assert_eq!(roots.len(),1000);
+        assert!(roots.iter().all(|(_,n,b)|*n==44&&*b==88));
+        let first=start.elapsed();
+        let start=std::time::Instant::now();
+        for _ in 0..1000{
+            assert_eq!(s.inventory_filter.summary(files).bytes,88_000);
+            assert_eq!(s.inventory_filter.root_totals(files).len(),1000);
+        }
+        println!("INVENTORY_SUMMARY_MEASUREMENT rows=44000 roots=1000 first_us={} cached_1000_us={}",first.as_micros(),start.elapsed().as_micros());
+        let files=(0..44_000).map(|i|entry(format!("Other/{i}.bin"),3,false)).collect::<Vec<_>>();
+        s.replace_inventory(Some(Inventory{files,..Default::default()}));
+        assert!(s.inventory_filter.summary.is_none()&&s.inventory_filter.roots.is_none());
+        let files=&s.inventory.as_ref().unwrap().files;
+        let summary=s.inventory_filter.summary(files);assert_eq!(summary.bytes,132_000);assert!(!summary.all_hashed);
+        assert_eq!(s.inventory_filter.root_totals(files),&[("Other".to_owned(),44_000,132_000)]);
+        s.replace_inventory(None);assert!(s.inventory_filter.summary.is_none()&&s.inventory_filter.roots.is_none());
     }
     #[test]
     fn inventory_filter_caches_query_and_invalidates_same_length_replacement(){
