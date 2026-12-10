@@ -2198,10 +2198,13 @@ impl Studio{
     }
     fn provider_scope_drafts_pending(&self)->bool{
         self.inline_cache.values().any(|cache|cache.rules.as_ref().is_some_and(|rules|!rules.matches_scope(&cache.saved.scope)))
-        ||self.library_inline_id.is_some()&&self.media_hierarchy.as_ref().is_some_and(|rules|self.media_connections.iter().find(|c|c.instance==self.media_instance).is_some_and(|c|!rules.matches_scope(&c.scope)))
+        ||self.library_inline_id.is_some()&&self.media_hierarchy.as_ref().is_some_and(|rules|self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(&self.media_instance)).is_some_and(|c|!rules.matches_scope(&c.scope)))
     }
     fn discard_cached_scope_draft(&mut self,id:&str){
         if self.worker.is_some(){return;}
+        // An active inline draft must be stashed before removing its cache.
+        if self.library_inline_id.as_deref()==Some(id){self.stash_inline_tree();}
+        if !self.inline_cache.contains_key(id){return;}
         // Drop only this provider\'s browse draft, retaining saved membership,
         // settings, observations and all other providers\' cached selections.
         self.inline_cache.remove(id);
@@ -5422,6 +5425,31 @@ mod redesigned_workspace_smoke_tests{
         let changed=s.media_connections.clone();
         assert!(s.apply_provider_scope_drafts().is_err());assert_eq!(s.media_connections,changed);
         assert_eq!(s.inline_cache["tv"].saved,prior[0]);
+    }
+    #[test]
+    fn individual_scope_discard_preserves_other_drafts_and_saved_settings(){
+        use disc_archive::media::{ConnectionSettings,Scope,Service,HttpTrust};
+        let a=ConnectionSettings{instance:"TV".into(),service:Service::Sonarr,base_url:"http://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+        let b=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+        let mut s=Studio::default();s.media_connections=vec![a.clone(),b.clone()];
+        s.media_http_trust=vec![HttpTrust::for_connection(&a)];s.reset_provider_membership();
+        s.activate_inline_tree(b.clone());s.media_hierarchy.as_mut().unwrap().set_parent(2,None,false);s.stash_inline_tree();
+        let other=s.inline_cache["music"].rules.as_ref().unwrap().scope();
+        s.activate_inline_tree(a.clone());s.media_hierarchy.as_mut().unwrap().set_parent(1,None,false);
+        s.inline_expanded.extend(["tv".to_owned(),"music".to_owned()]);s.picker_focus=Some("tv".into());
+        assert!(s.provider_scope_drafts_pending());
+        s.discard_cached_scope_draft("tv");
+        assert!(s.library_inline_id.is_none());assert!(!s.inline_cache.contains_key("tv"));
+        assert!(!s.inline_expanded.contains("tv"));assert!(s.inline_expanded.contains("music"));assert!(s.picker_focus.is_none());
+        assert_eq!(s.inline_cache["music"].rules.as_ref().unwrap().scope(),other);
+        assert_eq!(s.media_connections,vec![a.clone(),b.clone()]);assert_eq!(s.media_http_trust,vec![HttpTrust::for_connection(&a)]);
+        assert!(s.global_selected.contains("tv")&&s.global_selected.contains("music"));assert!(!s.global_selection_dirty&&!s.dirty);
+        assert!(s.provider_scope_drafts_pending());
+        let (_tx,rx)=std::sync::mpsc::channel();s.worker=Some(rx);
+        s.discard_cached_scope_draft("music");assert!(s.inline_cache.contains_key("music"));s.worker=None;
+        s.discard_cached_scope_draft("music");assert!(!s.provider_scope_drafts_pending());
+        s.activate_inline_tree(a.clone());assert!(s.media_hierarchy.as_ref().unwrap().matches_scope(&a.scope));
+        assert_eq!(s.media_connections,vec![a,b]);assert!(!s.dirty);
     }
     #[test]
     fn local_picker_reuses_rows_and_invalidates_on_changes(){
