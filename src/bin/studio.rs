@@ -4464,9 +4464,20 @@ fn workspace_transition_and_appearance_are_project_independent(){
     let ctx=egui::Context::default();let studio=Studio::default();
     for appearance in Appearance::ALL{apply_theme(&ctx,appearance);assert_eq!(current_appearance(&ctx),appearance);assert!(studio.project_path.is_none()&&!studio.dirty);}
 }
-fn has_named_image_reference(disc:&Disc,images:&[PathBuf])->bool{
+fn has_named_image_reference(disc:&disc_archive::Disc,images:&[PathBuf])->bool{
     let expected=format!("{}.iso",disc.label);
     images.iter().any(|p|p.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case(&expected)))
+}
+#[cfg(test)]
+#[test]
+fn named_image_reference_guidance_does_not_require_live_files(){
+    let entries=vec![disc_archive::Entry{source:"fixture.bin".into(),archive:"fixture.bin".into(),bytes:54,sha256:None}];
+    let plan=plan_mixed(&entries,&[700_000_000],50_000_000,Strategy::Hybrid).unwrap();
+    let disc=&plan.discs[0];
+    assert!(!has_named_image_reference(disc,&[]));
+    assert!(!has_named_image_reference(disc,&[PathBuf::from("other.iso")]));
+    assert!(has_named_image_reference(disc,&[PathBuf::from(format!("{}.ISO",disc.label.to_lowercase()))]));
+    // Association is a navigation hint only; no image existence or recording claim.
 }
 fn navigation_width(screen_width:f32)->f32{
     if screen_width<950.0{170.0}else{208.0}
