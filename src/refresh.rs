@@ -261,10 +261,11 @@ pub fn inspect(p:&Project)->Result<Report>{
     for source in &p.sources{
         progress::checkpoint()?;
         let resolved=(||->Result<PathBuf>{
-            let m=std::fs::symlink_metadata(source)?;
+            let m=progress::io_boundary(||std::fs::symlink_metadata(source))??;
             if redirected(&m){bail!("Redirected source");}
-            Ok(source.canonicalize()?)
+            Ok(progress::io_boundary(||source.canonicalize())??)
         })();
+        progress::checkpoint()?;
         match resolved{
             Ok(root)=>roots.push((source,root)),
             Err(e)=>{unresolved=true;report.warnings.push(format!("Source identity unavailable: {}: {e:#}",source.display()));}
@@ -379,6 +380,11 @@ pub(crate) fn file_stamp(e:&Entry)->Result<std::time::SystemTime>{
 }
 fn hash_candidate(e:&Entry)->Result<String>{
     let before=file_stamp(e)?;
+    hash_candidate_at_stamp(e,before)
+}
+// Reuse the caller's immediately preceding identity/stamp check, rather
+// than opening and canonicalizing the same path twice before hashing.
+fn hash_candidate_at_stamp(e:&Entry,before:std::time::SystemTime)->Result<String>{
     let h=digest_stage(&e.source,"Checking candidate file content",e.bytes)?;
     if file_stamp(e)?!=before{bail!("Candidate changed during checksum: {}",e.archive);}
     Ok(h)
@@ -405,7 +411,7 @@ pub(crate) fn known_hashes(p:&Project,history:&crate::jobs::Snapshot)->HashMap<u
     result
 }
 fn occupied(path:&Path)->Result<bool>{
-    match std::fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}
+    match progress::io_boundary(||std::fs::symlink_metadata(path))?{Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}
 }
 pub(crate) fn append_plan(path:&Path,p:&Project,history:&crate::jobs::Snapshot,additions:&[Addition])->Result<(Vec<Disc>,Vec<Entry>)>{
     let prior=p.plan.as_ref().context("Create an initial disc plan before adding files")?;
@@ -471,8 +477,7 @@ pub fn propose_saved(path:&Path,expected:&str,reviewed:&Report)->Result<Proposal
         let modified=file_stamp(&e)?;
         // Explicit plan review binds content even when initial inventory scanning is metadata-only.
         {
-            let hash=hash_candidate(&e)?;
-            if file_stamp(&e)?!=modified{bail!("Candidate changed during review");}
+            let hash=hash_candidate_at_stamp(&e,modified)?;
             if known.get(&e.bytes).is_some_and(|hashes|hashes.contains(&hash)){
                 e.sha256=Some(hash);held_duplicates.push(e);continue;
             }
@@ -504,8 +509,8 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
         progress::checkpoint()?;
         if file_stamp(&a.entry)?!=a.modified{bail!("Candidate modified since review: {}; repeat refresh",a.entry.archive);}
         let h=a.entry.sha256.as_ref().context("New checksum review required; repeat refresh")?;
-        let live=hash_candidate(&a.entry)?;
-        if file_stamp(&a.entry)?!=a.modified||!live.eq_ignore_ascii_case(h){bail!("Candidate content changed since review: {}; repeat refresh",a.entry.archive);}
+        let live=hash_candidate_at_stamp(&a.entry,a.modified)?;
+        if !live.eq_ignore_ascii_case(h){bail!("Candidate content changed since review: {}; repeat refresh",a.entry.archive);}
         if !hashes.entry(a.entry.bytes).or_default().insert(live.to_ascii_lowercase()){bail!("New matching archive history; repeat refresh");}
     }
     for e in &proposal.held_duplicates{
@@ -531,6 +536,16 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
 mod tests{
     use super::*;
     fn put(root:&Path,name:&str,data:&[u8]){std::fs::write(root.join(name),data).unwrap();}
+    #[test]
+    fn reused_candidate_stamp_rejects_changed_metadata_and_matches_full_hash(){
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("candidate.bin");std::fs::write(&path,b"abc").unwrap();
+        let entry=Entry{source:path.canonicalize().unwrap(),archive:"candidate.bin".into(),bytes:3,sha256:None};
+        let stamp=file_stamp(&entry).unwrap();
+        assert_eq!(hash_candidate_at_stamp(&entry,stamp).unwrap(),hash_candidate(&entry).unwrap());
+        let wrong=stamp.checked_sub(std::time::Duration::from_secs(60)).unwrap();
+        assert!(hash_candidate_at_stamp(&entry,wrong).is_err());
+        std::fs::write(&path,b"abcd").unwrap();assert!(hash_candidate_at_stamp(&entry,stamp).is_err());
+    }
     #[test]
     fn refresh_settings_persist_and_legacy_defaults_static(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("source");std::fs::create_dir(&root).unwrap();
