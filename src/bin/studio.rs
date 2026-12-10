@@ -1104,6 +1104,24 @@ impl Studio{
             });
         }
         ui.add_space(12.0);
+        ui.collapsing("Guided archive setup (optional)",|ui|{
+            ui.weak("Use these steps in order, or open any workspace directly. Navigation never scans, applies a plan, creates an image or records a disc.");
+            let steps=[
+                (14,"1. Configure services (optional)",!self.media_connections.is_empty()),
+                (0,"2. Choose sources and save project",self.project_path.is_some()),
+                (0,"3. Check sources and review inventory",self.inventory_ready()||self.initial_review_ready()),
+                (1,"4. Review disc assignments",self.plan.is_some()),
+                (7,"5. Prepare and verify images",!self.prepared_images.is_empty()),
+                (9,"6. Review recording and verification evidence",!self.history_records.is_empty()),
+            ];
+            for (index,(tab,label,has_evidence)) in steps.into_iter().enumerate(){
+                ui.push_id(("guided_setup",index),|ui|ui.horizontal_wrapped(|ui|{
+                    if ui.button(label).clicked(){self.tab=tab;}
+                    if has_evidence{ui.weak("Existing project information available");}
+                }));
+            }
+            ui.weak("Image references and recording attempts are not proof of current verification.");
+        });
         ui.heading("Archive workflow");
         let tiles=[
             (0,"01","Library and inventory","Select files, network shares and media services; scan and review together."),
@@ -1782,7 +1800,7 @@ impl Studio{
             let statuses:std::collections::BTreeMap<_,_>=p.discs.iter().map(|d|(d.number,disc_archive::jobs::planned_status(d,p.reserve,&self.history_records,self.history_error.is_some()))).collect();
             if !p.discs.iter().any(|d|d.number==self.image_disc){self.image_disc=p.discs.iter().find(|d|!d.files.is_empty()&&statuses[&d.number].pending()).or_else(||p.discs.first()).map(|d|d.number).unwrap_or(0);}
             egui::ComboBox::from_label("Disc to prepare").selected_text(format!("Disc {}",self.image_disc)).show_ui(ui,|ui|{
-                for d in &p.discs{let image=if has_named_image_reference(d,&self.prepared_images){" | named image reference"}else{""};ui.selectable_value(&mut self.image_disc,d.number,format!("{} - {} files - {}{}",d.label,d.files.len(),statuses[&d.number].label(),image));}
+                for d in &p.discs{let image=match named_image_reference_count(d,&self.prepared_images){0=>"",1=>" | named image reference",_=>" | ambiguous image references"};ui.selectable_value(&mut self.image_disc,d.number,format!("{} - {} files - {}{}",d.label,d.files.len(),statuses[&d.number].label(),image));}
             });
             if let Some(d)=p.discs.iter().find(|d|d.number==self.image_disc){
                 ui.strong(format!("{} | {} files",d.label,d.files.len()));
@@ -2720,7 +2738,7 @@ impl Studio{
                         if ui.selectable_label(self.selected==Some(d.number),egui::RichText::new(&d.label).strong()).clicked(){self.selected=Some(d.number);}
                         ui.label(format!("{} files",d.files.len()));
                         let state=statuses[&d.number];
-                        if state.pending(){ui.label(state.label());if has_named_image_reference(d,&self.prepared_images){ui.weak("Named image reference; verify before use");}else{ui.weak("No matching image reference");}}else{ui.strong(state.label());}
+                        if state.pending(){ui.label(state.label());match named_image_reference_count(d,&self.prepared_images){0=>{ui.weak("No matching image reference");},1=>{ui.weak("Named image reference; verify before use");},_=>{ui.colored_label(ui.visuals().warn_fg_color,"Ambiguous image references; review before use");}}}else{ui.strong(state.label());}
                         if d.locked{ui.strong("Locked");}
                     });
                     ui.add(egui::ProgressBar::new(utilization(d.estimated_used as u128,available as u128)).text(format!("{} used / {} usable | {} free",gb(d.estimated_used),gb(available),gb(available.saturating_sub(d.estimated_used)))));
@@ -4500,10 +4518,11 @@ fn workspace_transition_and_appearance_are_project_independent(){
     let ctx=egui::Context::default();let studio=Studio::default();
     for appearance in Appearance::ALL{apply_theme(&ctx,appearance);assert_eq!(current_appearance(&ctx),appearance);assert!(studio.project_path.is_none()&&!studio.dirty);}
 }
-fn has_named_image_reference(disc:&disc_archive::Disc,images:&[PathBuf])->bool{
+fn named_image_reference_count(disc:&disc_archive::Disc,images:&[PathBuf])->usize{
     let expected=format!("{}.iso",disc.label);
-    images.iter().any(|p|p.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case(&expected)))
+    images.iter().filter(|p|p.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case(&expected))).count()
 }
+fn has_named_image_reference(disc:&disc_archive::Disc,images:&[PathBuf])->bool{named_image_reference_count(disc,images)==1}
 #[cfg(test)]
 #[test]
 fn named_image_reference_guidance_does_not_require_live_files(){
@@ -4513,7 +4532,9 @@ fn named_image_reference_guidance_does_not_require_live_files(){
     assert!(!has_named_image_reference(disc,&[]));
     assert!(!has_named_image_reference(disc,&[PathBuf::from("other.iso")]));
     assert!(has_named_image_reference(disc,&[PathBuf::from(format!("{}.ISO",disc.label.to_lowercase()))]));
-    // Association is a navigation hint only; no image existence or recording claim.
+    let duplicates=vec![PathBuf::from("a").join(format!("{}.iso",disc.label)),PathBuf::from("b").join(format!("{}.iso",disc.label))];
+    assert_eq!(named_image_reference_count(disc,&duplicates),2);assert!(!has_named_image_reference(disc,&duplicates));
+    // Ambiguous names never suppress the next preparation recommendation.
 }
 fn navigation_width(screen_width:f32)->f32{
     if screen_width<950.0{170.0}else{208.0}
