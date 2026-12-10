@@ -1053,6 +1053,7 @@ impl Studio{
     // Navigation only: never apply a proposal, scan a provider or start
     // image/recording work simply because the next task is suggested.
     fn next_workspace(&self)->(usize,&'static str){
+        if self.initial_source_drafts_pending(){return (0,"Review pending source selections");}
         if self.media_proposal.is_some(){return (13,"Review prepared media proposal");}
         if let Some(plan)=&self.plan{
             if self.dirty||self.inventory_stale||!plan.oversized.is_empty()||plan.discs.is_empty(){return (1,"Review disc assignments");}
@@ -3862,14 +3863,14 @@ impl Studio{
                     }
                     PickerSpan::Services=>{
                         let pending=self.provider_scope_drafts_pending();
-                        let mut all=!pending&&!providers.is_empty()&&providers.keys().all(|id|self.global_whole.contains(id));
-                        let partial=pending||(!all&&providers.keys().any(|id|self.global_selected.contains(id)));
+                        let (mut all,partial)=provider_group_selection(providers.keys(),&self.global_selected,&self.global_whole,pending);
+                        let selected_count=providers.keys().filter(|id|self.global_selected.contains(*id)).count();
                         ui.horizontal(|ui|{ui.set_min_height(26.);
                             if ui.small_button(if self.global_provider_expanded{"v"}else{">"}).clicked(){self.global_provider_expanded=!self.global_provider_expanded;}
-                            if ui.add_enabled(membership_editable&&!providers.is_empty(),egui::Checkbox::new(&mut all,"Services").indeterminate(partial)).changed(){
+                            if ui.add_enabled(membership_editable&&!providers.is_empty(),egui::Checkbox::new(&mut all,format!("Services ({selected_count}/{})",providers.len())).indeterminate(partial)).on_hover_text("Select all currently listed services, including eligible unloaded descendants. Newly configured services are not automatically added to saved projects. Apply membership changes explicitly.").changed(){
                                 self.global_selected.clear();self.global_whole.clear();
                                 if all{self.global_selected.extend(providers.keys().cloned());self.global_whole=self.global_selected.clone();}
-                                self.global_selection_dirty=true;
+                                self.global_selection_dirty=!self.provider_membership_changes().is_empty();
                             }
                         });
                     }
@@ -3891,10 +3892,10 @@ impl Studio{
                             if response.changed(){
                                 if checked{self.global_selected.insert(id.clone());self.global_whole.insert(id.clone());}
                                 else{self.global_selected.remove(id);self.global_whole.remove(id);}
-                                self.global_selection_dirty=true;
+                                self.global_selection_dirty=!self.provider_membership_changes().is_empty();
                             }
                             response.context_menu(|ui|{
-                                if mixed&&ui.add_enabled(membership_editable,egui::Button::new("Deselect")).clicked(){self.global_selected.remove(id);self.global_whole.remove(id);self.global_selection_dirty=true;ui.close_menu();}
+                                if mixed&&ui.add_enabled(membership_editable,egui::Button::new("Deselect")).clicked(){self.global_selected.remove(id);self.global_whole.remove(id);self.global_selection_dirty=!self.provider_membership_changes().is_empty();ui.close_menu();}
                                 if ui.button("Copy service name").clicked(){ui.ctx().copy_text(name.clone());ui.close_menu();}
                             });
                             if ui.add_enabled(existing.is_some()&&!self.global_selection_dirty&&self.worker.is_none(),egui::Button::new("Details").small().selected(self.picker_focus.as_ref()==Some(id))).clicked(){focus=Some(id.clone());}
@@ -4531,6 +4532,29 @@ fn committed_reload_survives_late_cancellation_and_reports_revision_mismatch(){
     let result=reload_committed_project(path.clone(),"wrong-revision".into());
     assert!(matches!(result,Err(e) if e.to_string().contains("Project was saved")));
     assert_eq!(std::fs::read(&path).unwrap(),before);
+}
+fn provider_group_selection<'a>(ids:impl Iterator<Item=&'a String>,selected:&std::collections::BTreeSet<String>,whole:&std::collections::BTreeSet<String>,pending:bool)->(bool,bool){
+    let mut count=0usize;let mut any=false;let mut all=true;
+    for id in ids{count+=1;any|=selected.contains(id);all&=selected.contains(id)&&whole.contains(id);}
+    let all=!pending&&count>0&&all;
+    (all,pending||(!all&&any))
+}
+#[cfg(test)]
+#[test]
+fn provider_group_state_is_explicit_and_ignores_unlisted_providers(){
+    use std::collections::BTreeSet;
+    let ids=vec!["tv".to_owned(),"music".to_owned()];
+    let mut selected=BTreeSet::new();let mut whole=BTreeSet::new();
+    assert_eq!(provider_group_selection(ids.iter(),&selected,&whole,false),(false,false));
+    selected.insert("tv".into());
+    assert_eq!(provider_group_selection(ids.iter(),&selected,&whole,false),(false,true));
+    whole.insert("tv".into());selected.insert("music".into());whole.insert("music".into());
+    assert_eq!(provider_group_selection(ids.iter(),&selected,&whole,false),(true,false));
+    assert_eq!(provider_group_selection(ids.iter(),&selected,&whole,true),(false,true));
+    let mut expanded=ids.clone();expanded.push("new".into());
+    assert_eq!(provider_group_selection(expanded.iter(),&selected,&whole,false),(false,true));
+    assert!(!selected.contains("new"));assert!(!whole.contains("new"));
+    assert_eq!(provider_group_selection(std::iter::empty(),&selected,&whole,false),(false,false));
 }
 fn workspace_scroll_reset(last:Option<usize>,next:usize)->bool{last!=Some(next)}
 #[cfg(test)]
