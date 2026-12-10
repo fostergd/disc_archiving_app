@@ -1,6 +1,6 @@
 #![cfg_attr(target_os="windows", windows_subsystem="windows")]
 use disc_archive::{plan_mixed,ScanOptions,Inventory,Plan,Strategy,MEDIA};
-use disc_archive::editing;
+use disc_archive::{batch,editing};
 use disc_archive::file_kind::Kind;
 use eframe::egui;
 use std::{path::{Path,PathBuf},sync::mpsc::{self,Receiver},fs::File,io::{BufReader,BufWriter,Write}};
