@@ -1057,6 +1057,17 @@ impl Studio{
         if self.media_proposal.is_some(){return (13,"Review prepared media proposal");}
         if let Some(plan)=&self.plan{
             if self.dirty||self.inventory_stale||!plan.oversized.is_empty()||plan.discs.is_empty(){return (1,"Review disc assignments");}
+            if self.history_error.is_some(){return (9,"Review unavailable recording history");}
+            let mut pending=0usize;let mut all_associated=true;
+            let checked=checked_image_associations(self.dirty,self.readiness.as_ref());
+            for d in &plan.discs{
+                if d.files.is_empty(){continue;}
+                if disc_archive::jobs::planned_status(d,plan.reserve,&self.history_records,false).pending(){
+                    pending+=1;all_associated&=checked.get(&d.number).is_some_and(|(_,matched)|*matched);
+                }
+            }
+            if pending==0{return (9,"Review recording and verification evidence");}
+            if all_associated{return (7,"Verify prepared image contents");}
             return (7,"Review image preparation");
         }
         if self.inventory_ready()&&self.media_connections.is_empty(){return (1,"Plan disc distribution");}
@@ -1108,17 +1119,17 @@ impl Studio{
         ui.collapsing("Guided archive setup (optional)",|ui|{
             ui.weak("Use these steps in order, or open any workspace directly. Navigation never scans, applies a plan, creates an image or records a disc.");
             let steps=[
-                (14,"1. Configure services (optional)",!self.media_connections.is_empty()),
-                (0,"2. Choose sources and save project",self.project_path.is_some()),
-                (0,"3. Check sources and review inventory",self.inventory_ready()||self.initial_review_ready()),
-                (1,"4. Review disc assignments",self.plan.is_some()),
-                (7,"5. Prepare and verify images",!self.prepared_images.is_empty()),
-                (9,"6. Review recording and verification evidence",!self.history_records.is_empty()),
+                (14,"1. Configure services (optional)",if self.global_registry.as_ref().is_some_and(|r|!r.services.is_empty())||!self.media_connections.is_empty(){"Provider settings available"}else{"Optional for local-only archives"}),
+                (0,"2. Choose sources and save project",if self.initial_source_drafts_pending(){"Review pending selections"}else if self.dirty{"Unsaved changes"}else if self.project_path.is_some(){"Project saved"}else{"Choose sources and save"}),
+                (0,"3. Check sources and review inventory",if self.inventory_stale{"Inventory needs review"}else if self.inventory_ready()||self.initial_review_ready(){"Inventory information available"}else{"Check selected sources"}),
+                (1,"4. Review disc assignments",if self.plan.is_some(){"Plan exists; review assignments"}else{"Plan not created"}),
+                (7,"5. Prepare and verify images",if !self.prepared_images.is_empty(){"Image references available; verify contents"}else{"No registered images"}),
+                (9,"6. Review recording and verification evidence",if self.history_error.is_some(){"History unavailable"}else if !self.history_records.is_empty(){"Historical evidence available"}else{"No recording attempts loaded"}),
             ];
-            for (index,(tab,label,has_evidence)) in steps.into_iter().enumerate(){
+            for (index,(tab,label,detail)) in steps.into_iter().enumerate(){
                 ui.push_id(("guided_setup",index),|ui|ui.horizontal_wrapped(|ui|{
                     if ui.button(label).clicked(){self.tab=tab;}
-                    if has_evidence{ui.weak("Existing project information available");}
+                    ui.weak(detail);
                 }));
             }
             ui.weak("Image references and recording attempts are not proof of current verification.");
