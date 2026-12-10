@@ -1059,11 +1059,12 @@ impl Studio{
             if self.dirty||self.inventory_stale||!plan.oversized.is_empty()||plan.discs.is_empty(){return (1,"Review disc assignments");}
             if self.history_error.is_some(){return (9,"Review unavailable recording history");}
             let mut pending=0usize;let mut all_associated=true;
-            let checked=checked_image_associations(self.dirty,self.readiness.as_ref());
+            // Borrow checked metadata instead of allocating a map of display strings on each Overview frame.
+            let associated:std::collections::HashSet<usize>=match self.readiness.as_ref(){Some(Ok(list))=>list.discs.iter().filter(|d|d.request.is_some()).map(|d|d.number).collect(),_=>Default::default()};
             for d in &plan.discs{
                 if d.files.is_empty(){continue;}
                 if disc_archive::jobs::planned_status(d,plan.reserve,&self.history_records,false).pending(){
-                    pending+=1;all_associated&=checked.get(&d.number).is_some_and(|(_,matched)|*matched);
+                    pending+=1;all_associated&=associated.contains(&d.number);
                 }
             }
             if pending==0{return (9,"Review recording and verification evidence");}
@@ -5171,9 +5172,19 @@ mod redesigned_workspace_smoke_tests{
         s.replace_inventory(Some(Inventory{files:vec![entry.clone()],..Default::default()}));
         assert_eq!(s.next_workspace().0,1);
         s.plan=Some(plan_mixed(&[entry],&[100_000_000],0,Strategy::Hybrid).unwrap());
-        assert_eq!(s.next_workspace().0,7);
-        s.dirty=true;assert_eq!(s.next_workspace().0,1);
-        assert!(s.worker.is_none()&&s.project_revision.is_none()&&s.media_proposal.is_none());
+        assert_eq!(s.next_workspace(),(7,"Review image preparation"));
+        let d=&s.plan.as_ref().unwrap().discs[0];
+        let request=batch::Request{recorder:String::new(),image:"unrelated-name.iso".into(),manifest:"unrelated-name.json.dam".into(),sha256:"a".repeat(64)};
+        s.readiness=Some(Ok(batch::Readiness{discs:vec![batch::ReadyDisc{number:d.number,label:d.label.clone(),files:d.files.len(),status:"Ready - saved metadata matches".into(),request:Some(request)}],unavailable_images:0}));
+        assert_eq!(s.next_workspace(),(7,"Verify prepared image contents"));
+        if let Some(Ok(list))=&mut s.readiness{list.discs[0].request=None;list.discs[0].status="Attention - multiple matching images".into();}
+        assert_eq!(s.next_workspace(),(7,"Review image preparation"));
+        s.history_error=Some("Unavailable journal".into());assert_eq!(s.next_workspace(),(9,"Review unavailable recording history"));s.history_error=None;
+        s.global_selection_dirty=true;assert_eq!(s.next_workspace(),(0,"Review pending source selections"));s.global_selection_dirty=false;
+        s.inventory_stale=true;assert_eq!(s.next_workspace().0,1);s.inventory_stale=false;
+        s.dirty=true;assert_eq!(s.next_workspace().0,1);s.dirty=false;
+        s.plan.as_mut().unwrap().discs[0].files.clear();assert_eq!(s.next_workspace(),(9,"Review recording and verification evidence"));
+        assert!(s.worker.is_none()&&s.project_revision.is_none()&&s.media_proposal.is_none()&&s.burn_requests.is_empty());
     }
     #[test]
     fn inventory_summary_caches_totals_and_invalidates_equal_length_replacement(){
