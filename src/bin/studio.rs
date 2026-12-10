@@ -1355,15 +1355,7 @@ impl Studio{
         ui.heading("Project discs");
         let refresh=ui.add_enabled(can_inspect,egui::Button::new("Refresh disc readiness")).clicked();
         if can_inspect&&(refresh||self.readiness.is_none()){
-            let path=self.project_path.clone().unwrap();let revision=self.project_revision.clone().unwrap();
-            self.spawn_named(ctx,"Inspecting saved project images",move||{
-                let result=(||->anyhow::Result<_>{
-                    let (project,current)=disc_archive::project::load_revision(&path)?;
-                    if current!=revision{anyhow::bail!("Saved project changed; reopen first");}
-                    batch::project_readiness(&project)
-                })();
-                Ok(Work::ReadyDiscs(result.map_err(|e|format!("{e:#}"))))
-            });return;
+            self.inspect_saved_images(ctx);return;
         }
         if !can_inspect{ui.label("Save the current plan and link its original journal to inspect readiness.");}
         else if let Some(result)=&self.readiness{
@@ -1776,6 +1768,8 @@ impl Studio{
         ui.heading("Prepare verified disc images");
         ui.label("Create UDF 2.01 images and verify their contents. No physical media is written.");
         ui.label(format!("{} prepared image references retained in this project",self.prepared_images.len()));
+        self.image_association_ui(ui,ctx);
+        let associations=checked_image_associations(self.dirty,self.readiness.as_ref());
         ui.horizontal_wrapped(|ui|{
             if ui.button("Disc planner").clicked(){self.tab=1;}
             if ui.button("Recording history").clicked(){self.tab=9;}
@@ -1800,7 +1794,7 @@ impl Studio{
             let statuses:std::collections::BTreeMap<_,_>=p.discs.iter().map(|d|(d.number,disc_archive::jobs::planned_status(d,p.reserve,&self.history_records,self.history_error.is_some()))).collect();
             if !p.discs.iter().any(|d|d.number==self.image_disc){self.image_disc=p.discs.iter().find(|d|!d.files.is_empty()&&statuses[&d.number].pending()).or_else(||p.discs.first()).map(|d|d.number).unwrap_or(0);}
             egui::ComboBox::from_label("Disc to prepare").selected_text(format!("Disc {}",self.image_disc)).show_ui(ui,|ui|{
-                for d in &p.discs{let image=match named_image_reference_count(d,&self.prepared_images){0=>"",1=>" | named image reference",_=>" | ambiguous image references"};ui.selectable_value(&mut self.image_disc,d.number,format!("{} - {} files - {}{}",d.label,d.files.len(),statuses[&d.number].label(),image));}
+                for d in &p.discs{let image=associations.get(&d.number).map(|(label,_)|label.as_str()).unwrap_or("association not checked");ui.selectable_value(&mut self.image_disc,d.number,format!("{} - {} files - {} | {}",d.label,d.files.len(),statuses[&d.number].label(),image));}
             });
             if let Some(d)=p.discs.iter().find(|d|d.number==self.image_disc){
                 ui.strong(format!("{} | {} files",d.label,d.files.len()));
@@ -2646,6 +2640,33 @@ impl Studio{
             ui.weak("The writer independently rechecks inserted media and rejects images that do not fit. Monitoring never writes, ejects, or resizes an existing ISO.");
         });
     }
+    fn can_inspect_saved_images(&self)->bool{
+        self.plan.is_some()&&self.project_path.is_some()&&self.project_revision.is_some()&&!self.dirty&&self.history_link.is_some()&&self.history_error.is_none()&&self.worker.is_none()
+    }
+    fn inspect_saved_images(&mut self,ctx:&egui::Context){
+        if !self.can_inspect_saved_images(){return;}
+        let path=self.project_path.clone().unwrap();let revision=self.project_revision.clone().unwrap();
+        self.readiness=None;
+        self.spawn_named(ctx,"Inspecting saved project images",move||{
+            let result=(||->anyhow::Result<_>{
+                let (project,current)=disc_archive::project::load_revision(&path)?;
+                if current!=revision{anyhow::bail!("Saved project changed; reopen first");}
+                batch::project_readiness(&project)
+            })();
+            Ok(Work::ReadyDiscs(result.map_err(|e|format!("{e:#}"))))
+        });
+    }
+    fn image_association_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        ui.horizontal_wrapped(|ui|{
+            if ui.add_enabled(self.can_inspect_saved_images(),egui::Button::new("Check saved image references")).clicked(){self.inspect_saved_images(ctx);}
+            ui.weak("Checks manifest and receipt metadata only; no image payload verification or recording.");
+        });
+        if self.dirty{ui.weak("Save project changes before checking image associations.");}
+        else if let Some(result)=&self.readiness{match result{
+            Ok(list)=>{ui.label(format!("{} pending discs with matching metadata | {} unavailable or incompatible image references",list.discs.iter().filter(|d|d.request.is_some()).count(),list.unavailable_images));}
+            Err(e)=>{ui.colored_label(ui.visuals().warn_fg_color,e);}
+        }}
+    }
     fn planner_readiness_ui(&mut self,ui:&mut egui::Ui){
         studio_card(ui,|ui|{
             ui.heading("Archive readiness");
@@ -2688,6 +2709,8 @@ impl Studio{
             self.planner_media_ui(ui,ctx);
         }
         self.planner_readiness_ui(ui);
+        self.image_association_ui(ui,ctx);
+        let associations=checked_image_associations(self.dirty,self.readiness.as_ref());
         let Some(p)=self.plan.as_mut() else{return;};
         let history_unavailable=self.history_error.is_some();
         let statuses:std::collections::BTreeMap<_,_>=p.discs.iter().map(|d|(d.number,disc_archive::jobs::planned_status(d,p.reserve,&self.history_records,history_unavailable))).collect();
@@ -2709,7 +2732,7 @@ impl Studio{
             ui.add(egui::ProgressBar::new(utilization(used,usable)).text(format!("{:.2} / {:.2} GB usable",used as f64/1e9,usable as f64/1e9)));
             ui.label(format!("Current plan: {}. Includes estimated filesystem overhead; reserved space excluded.",strategy_label(p.strategy)));
             if !p.oversized.is_empty(){ui.colored_label(ui.visuals().warn_fg_color,"Resolve unassigned files before archiving the entire collection.");}
-            if let Some(next)=p.discs.iter().find(|d|!d.files.is_empty()&&statuses[&d.number].pending()&&!has_named_image_reference(d,&self.prepared_images)){
+            if let Some(next)=p.discs.iter().find(|d|!d.files.is_empty()&&statuses[&d.number].pending()&&!associations.get(&d.number).is_some_and(|(_,ready)|*ready)){
                 // Navigation only. The image workspace still performs its own
                 // explicit eligibility checks and requires a separate action.
                 let label=format!("Review image preparation: {}",next.label);
@@ -2738,7 +2761,7 @@ impl Studio{
                         if ui.selectable_label(self.selected==Some(d.number),egui::RichText::new(&d.label).strong()).clicked(){self.selected=Some(d.number);}
                         ui.label(format!("{} files",d.files.len()));
                         let state=statuses[&d.number];
-                        if state.pending(){ui.label(state.label());match named_image_reference_count(d,&self.prepared_images){0=>{ui.weak("No matching image reference");},1=>{ui.weak("Named image reference; verify before use");},_=>{ui.colored_label(ui.visuals().warn_fg_color,"Ambiguous image references; review before use");}}}else{ui.strong(state.label());}
+                        if state.pending(){ui.label(state.label());if let Some((label,_))=associations.get(&d.number){ui.weak(label);}else{match named_image_reference_count(d,&self.prepared_images){0=>{ui.weak("No named reference; association not checked");},1=>{ui.weak("Named reference only; check association");},_=>{ui.colored_label(ui.visuals().warn_fg_color,"Ambiguous names; check association");}}}}else{ui.strong(state.label());}
                         if d.locked{ui.strong("Locked");}
                     });
                     ui.add(egui::ProgressBar::new(utilization(d.estimated_used as u128,available as u128)).text(format!("{} used / {} usable | {} free",gb(d.estimated_used),gb(available),gb(available.saturating_sub(d.estimated_used)))));
@@ -4522,7 +4545,24 @@ fn named_image_reference_count(disc:&disc_archive::Disc,images:&[PathBuf])->usiz
     let expected=format!("{}.iso",disc.label);
     images.iter().filter(|p|p.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case(&expected))).count()
 }
+#[cfg(test)]
 fn has_named_image_reference(disc:&disc_archive::Disc,images:&[PathBuf])->bool{named_image_reference_count(disc,images)==1}
+// Readiness is a worker snapshot of the saved revision, not current payload evidence.
+fn checked_image_associations(dirty:bool,readiness:Option<&Result<batch::Readiness,String>>)->std::collections::BTreeMap<usize,(String,bool)>{
+    if dirty{return Default::default();}
+    let Some(Ok(list))=readiness else{return Default::default();};
+    list.discs.iter().map(|d|(d.number,(if d.request.is_some(){"Manifest and receipt matched at check; verify content before use".into()}else{d.status.clone()},d.request.is_some()))).collect()
+}
+#[cfg(test)]
+#[test]
+fn image_association_guidance_requires_checked_saved_metadata(){
+    let request=batch::Request{recorder:String::new(),image:"arbitrary-name.iso".into(),manifest:"arbitrary-name.json.dam".into(),sha256:"a".repeat(64)};
+    let snapshot=Ok(batch::Readiness{discs:vec![batch::ReadyDisc{number:1,label:"DISC_001".into(),files:1,status:"Ready - saved metadata matches".into(),request:Some(request)},batch::ReadyDisc{number:2,label:"DISC_002".into(),files:1,status:"Attention - multiple matching images".into(),request:None}],unavailable_images:1});
+    let checked=checked_image_associations(false,Some(&snapshot));
+    assert!(checked[&1].1&&!checked[&2].1);assert!(checked[&1].0.contains("verify content"));
+    assert!(checked_image_associations(true,Some(&snapshot)).is_empty());
+    assert!(checked_image_associations(false,None).is_empty());
+}
 #[cfg(test)]
 #[test]
 fn named_image_reference_guidance_does_not_require_live_files(){
