@@ -735,12 +735,16 @@ pub fn propose_version(project:&Path,rev:&str,s:&Selection)->Result<VersionPropo
     Ok(VersionProposal{revision:rev.into(),selection:s.clone(),receipt,prior,next,observed,relocate,new_discs,unassigned})
 }
 pub fn apply_version(project:&Path,proposal:&VersionProposal)->Result<String>{
+    progress::checkpoint()?;
     let current=propose_version(project,&proposal.revision,&proposal.selection)?;
     if current.receipt!=proposal.receipt||current.prior!=proposal.prior||current.next!=proposal.next||current.observed!=proposal.observed||current.relocate!=proposal.relocate||
         serde_json::to_value((&current.new_discs,&current.unassigned))?!=serde_json::to_value((&proposal.new_discs,&proposal.unassigned))?{bail!("Version proposal changed; repeat review");}
     let (mut p,rev)=crate::project::load_revision(project)?;if rev!=proposal.revision{bail!("Project changed");}
     check_selections(project,&rev,std::slice::from_ref(&proposal.selection))?;
+    progress::checkpoint()?;
     if refresh::file_stamp(&current.next)?!=current.observed.modified{bail!("Version source changed");}
+    let hash=digest_stage(&current.next.source,"Revalidating reviewed version content",current.next.bytes)?;
+    if refresh::file_stamp(&current.next)?!=current.observed.modified||!current.next.sha256.as_ref().is_some_and(|expected|expected.eq_ignore_ascii_case(&hash)){bail!("Version source content changed; repeat review");}
     let inventory=p.inventory.as_mut().context("Missing inventory")?;let plan=p.plan.as_mut().context("Missing plan")?;
     if current.relocate{
         let entry=inventory.files.iter_mut().find(|e|**e==current.prior).context("Original entry absent")?;*entry=current.next.clone();
@@ -751,6 +755,7 @@ pub fn apply_version(project:&Path,proposal:&VersionProposal)->Result<String>{
         p.media_appended.push(current.next);p.media_provenance.push(current.observed);
         plan.discs.extend(current.new_discs);plan.oversized.extend(current.unassigned);
     }
+    progress::checkpoint()?;
     crate::project::save_revision(project,&rev,&p)
 }
 
@@ -937,6 +942,17 @@ mod tests{
         assert!(propose_version(&project,&rev,&second).is_err());
         let (mut p,_)=crate::project::load_revision(&project).unwrap();p.plan.as_mut().unwrap().discs[0].locked=false;rev=crate::project::save_revision(&project,&rev,&p).unwrap();
         review_version(&project,&rev,&second,None).unwrap();let proposal=propose_version(&project,&rev,&second).unwrap();assert!(proposal.relocate);
+        let before=std::fs::read(&project).unwrap();
+        let flag=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let signal=flag.clone();
+        let result=progress::scoped(move|event|{if event.stage=="Revalidating reviewed version content"{signal.store(true,std::sync::atomic::Ordering::Relaxed);}},||progress::cancellable(flag,||apply_version(&project,&proposal)));
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(std::fs::read(&project).unwrap(),before);
+        assert_eq!(crate::project::load_revision(&project).unwrap().1,rev);
+        let source=&proposal.next.source;let stamp=refresh::file_stamp(&proposal.next).unwrap();
+        let restore=|bytes:&[u8]|{std::fs::write(source,bytes).unwrap();File::options().write(true).open(source).unwrap().set_times(std::fs::FileTimes::new().set_modified(stamp)).unwrap();};
+        restore(b"xyz");assert_eq!(refresh::file_stamp(&proposal.next).unwrap(),stamp);
+        assert!(apply_version(&project,&proposal).is_err());assert_eq!(std::fs::read(&project).unwrap(),before);
+        restore(b"abc");
         rev=apply_version(&project,&proposal).unwrap();let p=crate::project::load(&project).unwrap();
         assert_eq!(p.media_appended[0],original);assert_eq!(p.media_relocations.len(),1);
         let prior=serde_json::to_value(&p.plan.as_ref().unwrap().discs[0]).unwrap();
