@@ -371,8 +371,8 @@ fn clean_candidates(report:&Report)->Result<Vec<Entry>>{
     Ok(report.rows.iter().filter(|r|r.kind==Kind::New).map(|r|r.entry.clone()).collect())
 }
 pub(crate) fn file_stamp(e:&Entry)->Result<std::time::SystemTime>{
-    let m=std::fs::symlink_metadata(&e.source)?;
-    if redirected(&m)||!m.is_file()||m.len()!=e.bytes||e.source.canonicalize()?!=e.source{
+    let m=progress::io_boundary(||std::fs::symlink_metadata(&e.source))??;
+    if redirected(&m)||!m.is_file()||m.len()!=e.bytes||progress::io_boundary(||e.source.canonicalize())??!=e.source{
         bail!("Candidate identity changed: {}",e.archive);
     }
     Ok(m.modified()?)
@@ -469,7 +469,8 @@ pub fn propose_saved(path:&Path,expected:&str,reviewed:&Report)->Result<Proposal
     for mut e in candidates{
         progress::checkpoint()?;
         let modified=file_stamp(&e)?;
-        if p.hash||known.contains_key(&e.bytes){
+        // Explicit plan review binds content even when initial inventory scanning is metadata-only.
+        {
             let hash=hash_candidate(&e)?;
             if file_stamp(&e)?!=modified{bail!("Candidate changed during review");}
             if known.get(&e.bytes).is_some_and(|hashes|hashes.contains(&hash)){
@@ -486,6 +487,7 @@ pub fn propose_saved(path:&Path,expected:&str,reviewed:&Report)->Result<Proposal
     Ok(Proposal{revision:rev,additions,held_duplicates,new_discs,unassigned})
 }
 pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
+    progress::checkpoint()?;
     let (mut p,rev)=crate::project::load_revision(path)?;
     if rev!=expected||proposal.revision!=expected{bail!("Project changed; repeat refresh");}
     if proposal.additions.is_empty(){bail!("No reviewed additions");}
@@ -496,12 +498,21 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
     for e in &mut reviewed{e.sha256=None;}
     sort_entries(&mut reviewed);
     if reviewed!=current{bail!("Candidate list changed; repeat refresh");}
-    for a in &proposal.additions{if file_stamp(&a.entry)?!=a.modified{bail!("Candidate modified since review: {}",a.entry.archive);}}
     let history=bound_history(&p)?;
-    let hashes=known_hashes(&p,&history);
+    let mut hashes=known_hashes(&p,&history);
     for a in &proposal.additions{
-        if let Some(h)=&a.entry.sha256{if hashes.get(&a.entry.bytes).is_some_and(|set|set.contains(&h.to_ascii_lowercase())){bail!("New matching archive history; repeat refresh");}}
-        else if hashes.contains_key(&a.entry.bytes)||p.hash{bail!("New checksum review required; repeat refresh");}
+        progress::checkpoint()?;
+        if file_stamp(&a.entry)?!=a.modified{bail!("Candidate modified since review: {}; repeat refresh",a.entry.archive);}
+        let h=a.entry.sha256.as_ref().context("New checksum review required; repeat refresh")?;
+        let live=hash_candidate(&a.entry)?;
+        if file_stamp(&a.entry)?!=a.modified||!live.eq_ignore_ascii_case(h){bail!("Candidate content changed since review: {}; repeat refresh",a.entry.archive);}
+        if !hashes.entry(a.entry.bytes).or_default().insert(live.to_ascii_lowercase()){bail!("New matching archive history; repeat refresh");}
+    }
+    for e in &proposal.held_duplicates{
+        progress::checkpoint()?;
+        let h=e.sha256.as_ref().context("Held candidate checksum missing; repeat refresh")?;
+        let live=hash_candidate(e)?;
+        if !live.eq_ignore_ascii_case(h)||!hashes.get(&e.bytes).is_some_and(|set|set.contains(&live.to_ascii_lowercase())){bail!("Held candidate content or matching history changed since review: {}; repeat refresh",e.archive);}
     }
     let (discs,unassigned)=append_plan(path,&p,&history,&proposal.additions)?;
     if serde_json::to_value((&discs,&unassigned))?!=serde_json::to_value((&proposal.new_discs,&proposal.unassigned))?{bail!("Plan delta changed; repeat review");}
@@ -511,6 +522,8 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
     let plan=p.plan.as_mut().context("Missing plan")?;
     plan.discs.extend(discs);plan.oversized.extend(unassigned);
     p.validate()?;
+    // Cancellation is honored before persistence, never during the atomic save.
+    progress::checkpoint()?;
     crate::project::save_revision(path,expected,&p)
 }
 
@@ -574,6 +587,35 @@ mod tests{
         assert_eq!(saved.plan.as_ref().unwrap().discs.len(),2);
         assert_eq!(saved.inventory.unwrap().files.len(),2);
         assert_ne!(next,rev);assert!(apply_saved(&path,&rev,&proposal).is_err());
+    }
+    #[test]
+    fn same_stamp_mutation_of_addition_or_held_duplicate_rejects_without_save(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("source");std::fs::create_dir(&root).unwrap();
+        put(&root,"original.bin",b"original");
+        let path=t.path().join("project.json.das");crate::project::create_managed(&path,&Project::default()).unwrap();
+        let (mut p,rev)=crate::project::load_revision(&path).unwrap();
+        p.sources=vec![root.clone()];p.refreshable_sources=p.sources.clone();p.hash=true;
+        p.inventory=Some(scan(&p.sources,&ScanOptions{hash:true,..Default::default()}).unwrap());
+        p.plan=Some(plan_mixed(&p.inventory.as_ref().unwrap().files,&p.capacities,p.reserve,p.strategy).unwrap());
+        p.plan.as_mut().unwrap().discs[0].locked=true;
+        let rev=crate::project::save_revision(&path,&rev,&p).unwrap();let before=std::fs::read(&path).unwrap();
+        put(&root,"copy.bin",b"original");put(&root,"new.bin",b"new");
+        let proposal=propose_saved(&path,&rev,&inspect_saved(&path,&rev).unwrap()).unwrap();
+        assert_eq!(proposal.additions.len(),1);assert_eq!(proposal.held_duplicates.len(),1);
+        for e in [&proposal.additions[0].entry,&proposal.held_duplicates[0]]{
+            let stamp=file_stamp(e).unwrap();let original=std::fs::read(&e.source).unwrap();let mut changed=original.clone();changed[0]^=1;
+            let write=|data:&[u8]|{std::fs::write(&e.source,data).unwrap();File::options().write(true).open(&e.source).unwrap().set_times(std::fs::FileTimes::new().set_modified(stamp)).unwrap();};
+            write(&changed);assert_eq!(file_stamp(e).unwrap(),stamp);assert_ne!(hash_candidate(e).unwrap(),*e.sha256.as_ref().unwrap());
+            let err=apply_saved(&path,&rev,&proposal).unwrap_err().to_string();assert!(err.contains("content"),"{err}");
+            assert_eq!(std::fs::read(&path).unwrap(),before);assert_eq!(crate::project::load_revision(&path).unwrap().1,rev);
+            write(&original);assert_eq!(file_stamp(e).unwrap(),stamp);
+        }
+        let flag=Arc::new(AtomicBool::new(false));let signal=flag.clone();
+        let result=progress::scoped(move|e|{if e.stage=="Checking candidate file content"{signal.store(true,Ordering::Relaxed);}},||progress::cancellable(flag,||apply_saved(&path,&rev,&proposal)));
+        assert!(result.unwrap_err().to_string().contains("cancelled"));assert_eq!(std::fs::read(&path).unwrap(),before);
+        assert!(apply_saved(&path,"wrong",&proposal).is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
+        assert!(apply_saved(&path,&rev,&proposal).is_ok());
     }
     #[test]
     fn historical_and_path_collisions_are_not_new(){
