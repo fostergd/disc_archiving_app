@@ -177,13 +177,17 @@ fn local_service_profile_library(create:bool)->anyhow::Result<PathBuf>{
 }
 fn editable_field(ui:&mut egui::Ui,value:&mut String,hint:&str)->bool{
     let response=ui.add(egui::TextEdit::singleline(value).hint_text(hint));
-    let mut changed=response.changed();
+    editable_menu(ui,&response,value);
+    response.changed()
+}
+fn editable_menu(_ui:&mut egui::Ui,response:&egui::Response,value:&str){
     response.context_menu(|ui|{
-        if ui.button("Copy entire field").clicked(){ui.ctx().copy_text(value.clone());ui.close_menu();}
-        if ui.add_enabled(!value.is_empty(),egui::Button::new("Clear field")).clicked(){value.clear();changed=true;ui.close_menu();}
-        ui.weak("Ctrl+C / Ctrl+X / Ctrl+V for selected text");
+        let selected=egui::TextEdit::load_state(ui.ctx(),response.id).is_some_and(|s|!s.cursor.is_empty());
+        if ui.add_enabled(selected,egui::Button::new("Cut")).clicked(){response.request_focus();ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestCut);ui.close_menu();}
+        if ui.add_enabled(selected,egui::Button::new("Copy")).clicked(){response.request_focus();ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestCopy);ui.close_menu();}
+        if ui.button("Paste").clicked(){response.request_focus();ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);ui.close_menu();}
+        if ui.add_enabled(!value.is_empty(),egui::Button::new("Copy entire field")).clicked(){ui.ctx().copy_text(value.to_owned());ui.close_menu();}
     });
-    changed
 }
 fn copyable_label(ui:&mut egui::Ui,text:String){
     ui.label(&text).context_menu(|ui|{
@@ -343,7 +347,6 @@ struct Studio {
     local_browser_open:std::collections::BTreeSet<PathBuf>,
     local_picker_rows:[Option<LocalPickerRows>;2],
     source_groups_collapsed:std::collections::BTreeSet<bool>,
-    copy_right_button_held:bool,
     source_check:Option<(String,Vec<SourceCheckRow>)>,
     combined_hold:Option<disc_archive::media_append::CombinedHold>, hold_filter:String,
     hold_exclude:Option<Vec<disc_archive::media_append::ReviewHold>>,
@@ -376,7 +379,7 @@ struct Studio {
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
-    fn default()->Self{Self{picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),copy_right_button_held:false,source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
+    fn default()->Self{Self{picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
         worker:None,activity:None,activity_started:None,media_cancel:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),inventory_filter:InventoryFilter::default(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,image_receipt_recovered:false,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
@@ -1136,7 +1139,7 @@ impl Studio{
             return;
         }
         ui.horizontal_wrapped(|ui|{
-            if ui.text_edit_singleline(&mut self.planned_term).changed(){self.planned_rows.clear();self.planned_query=None;self.planned_offset=0;self.planned_next=false;}
+            if editable_field(ui,&mut self.planned_term,""){self.planned_rows.clear();self.planned_query=None;self.planned_offset=0;self.planned_next=false;}
             if ui.button("Search planned files").clicked(){self.planned_search(ctx,0);}
             if ui.add_enabled(self.planned_offset>0,egui::Button::new("Previous planned files")).clicked(){self.planned_search(ctx,self.planned_offset.saturating_sub(100));}
             if ui.add_enabled(self.planned_next,egui::Button::new("Next planned files")).clicked(){self.planned_search(ctx,self.planned_offset.saturating_add(100));}
@@ -1173,7 +1176,7 @@ impl Studio{
         }
         if self.history_link.is_none()||self.history_error.is_some(){return;}
         ui.horizontal_wrapped(|ui|{
-            if ui.text_edit_singleline(&mut self.recorded_term).changed(){
+            if editable_field(ui,&mut self.recorded_term,""){
                 self.recorded_rows.clear();self.recorded_query=None;self.recorded_offset=0;self.recorded_next=false;
             }
             if ui.button("Search recorded files").clicked(){self.recorded_search(ctx,0);}
@@ -1759,7 +1762,7 @@ impl Studio{
             let statuses:std::collections::BTreeMap<_,_>=p.discs.iter().map(|d|(d.number,disc_archive::jobs::planned_status(d,p.reserve,&self.history_records,self.history_error.is_some()))).collect();
             if !p.discs.iter().any(|d|d.number==self.image_disc){self.image_disc=p.discs.iter().find(|d|!d.files.is_empty()&&statuses[&d.number].pending()).or_else(||p.discs.first()).map(|d|d.number).unwrap_or(0);}
             egui::ComboBox::from_label("Disc to prepare").selected_text(format!("Disc {}",self.image_disc)).show_ui(ui,|ui|{
-                for d in &p.discs{ui.selectable_value(&mut self.image_disc,d.number,format!("{} - {} files - {}",d.label,d.files.len(),statuses[&d.number].label()));}
+                for d in &p.discs{let image=if has_named_image_reference(d,&self.prepared_images){" | named image reference"}else{""};ui.selectable_value(&mut self.image_disc,d.number,format!("{} - {} files - {}{}",d.label,d.files.len(),statuses[&d.number].label(),image));}
             });
             if let Some(d)=p.discs.iter().find(|d|d.number==self.image_disc){
                 ui.strong(format!("{} | {} files",d.label,d.files.len()));
@@ -2102,6 +2105,7 @@ impl Studio{
             });
             ui.horizontal_wrapped(|ui|{
                 let response=ui.add(egui::TextEdit::singleline(&mut self.source_text).hint_text("Enter a local or UNC path").desired_width(340.0));
+                editable_menu(ui,&response,&self.source_text);
                 let enter=response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
                 if (ui.button("Add path").clicked()||enter)&&!self.source_text.trim().is_empty(){
                     self.add(PathBuf::from(self.source_text.trim()));self.source_text.clear();
@@ -2353,7 +2357,7 @@ impl Studio{
                 if ui.add_enabled(ready&&all_hashed,egui::Button::new("Review duplicate content")).clicked(){duplicates=Some(i.files.clone());}
             });
             if !all_hashed{ui.label("For duplicate review, scan with file checksums enabled.");}
-            ui.add(egui::TextEdit::singleline(&mut self.inventory_search).hint_text("Search archive paths").desired_width(340.0));
+            editable_field(ui,&mut self.inventory_search,"Search archive paths");
             self.inventory_filter.refresh(&i.files,&self.inventory_search);
             let count=self.inventory_filter.count(i.files.len());
             ui.label(format!("{count} matching files"));
@@ -2667,7 +2671,7 @@ impl Studio{
             ui.add(egui::ProgressBar::new(utilization(used,usable)).text(format!("{:.2} / {:.2} GB usable",used as f64/1e9,usable as f64/1e9)));
             ui.label(format!("Current plan: {}. Includes estimated filesystem overhead; reserved space excluded.",strategy_label(p.strategy)));
             if !p.oversized.is_empty(){ui.colored_label(ui.visuals().warn_fg_color,"Resolve unassigned files before archiving the entire collection.");}
-            if let Some(next)=p.discs.iter().find(|d|!d.files.is_empty()&&statuses[&d.number].pending()){
+            if let Some(next)=p.discs.iter().find(|d|!d.files.is_empty()&&statuses[&d.number].pending()&&!has_named_image_reference(d,&self.prepared_images)){
                 // Navigation only. The image workspace still performs its own
                 // explicit eligibility checks and requires a separate action.
                 let label=format!("Review image preparation: {}",next.label);
@@ -2678,7 +2682,7 @@ impl Studio{
         ui.collapsing("Disc names and capacity adjustments",|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.label("Naming pattern");
-                if ui.text_edit_singleline(&mut self.pattern).changed(){self.dirty=true;}
+                if editable_field(ui,&mut self.pattern,""){self.dirty=true;}
                 if ui.button("Apply to unlocked discs").clicked(){self.status=editing::rename(p,&self.pattern).map(|_|{self.dirty=true;"Names updated".to_owned()}).unwrap_or_else(|e|e.to_string());}
             });
             if ui.button("Add empty disc (first capacity)").clicked(){self.status=caps(&self.capacities).and_then(|c|editing::add_disc(p,c[0])).map(|_|{self.dirty=true;"Disc added".into()}).unwrap_or_else(|e|e.to_string());}
@@ -2696,7 +2700,7 @@ impl Studio{
                         if ui.selectable_label(self.selected==Some(d.number),egui::RichText::new(&d.label).strong()).clicked(){self.selected=Some(d.number);}
                         ui.label(format!("{} files",d.files.len()));
                         let state=statuses[&d.number];
-                        if state.pending(){ui.label(state.label());}else{ui.strong(state.label());}
+                        if state.pending(){ui.label(state.label());if has_named_image_reference(d,&self.prepared_images){ui.weak("Named image reference; verify before use");}else{ui.weak("No matching image reference");}}else{ui.strong(state.label());}
                         if d.locked{ui.strong("Locked");}
                     });
                     ui.add(egui::ProgressBar::new(utilization(d.estimated_used as u128,available as u128)).text(format!("{} used / {} usable | {} free",gb(d.estimated_used),gb(available),gb(available.saturating_sub(d.estimated_used)))));
@@ -2715,7 +2719,7 @@ impl Studio{
         }
         ui.separator();
         ui.heading(match self.selected.and_then(|n|p.discs.iter().find(|d|d.number==n)){Some(d)=>format!("Files on {}",d.label),None=>"Unassigned files".into()});
-        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search archive paths").desired_width(340.0));
+        editable_field(ui,&mut self.search,"Search archive paths");
         let filter=self.search.to_lowercase();
         let entries=if let Some(n)=self.selected{p.discs.iter().find(|d|d.number==n).map(|d|d.files.as_slice()).unwrap_or(&[])}else{p.oversized.as_slice()};
         let folders=folder_counts(entries);
@@ -2741,7 +2745,7 @@ impl Studio{
         studio_card(ui,|ui|{
             ui.heading("Move a file to another disc");
             ui.label("Select a file above or enter its exact archive path. Locked discs cannot be changed.");
-            ui.add(egui::TextEdit::singleline(&mut self.move_path).hint_text("Archive path").desired_width(340.0));
+            editable_field(ui,&mut self.move_path,"Archive path");
             let eligible:Vec<_>=p.discs.iter().filter(|d|!d.locked&&Some(d.number)!=self.selected).collect();
             if !eligible.iter().any(|d|d.number==self.destination){self.destination=eligible.first().map(|d|d.number).unwrap_or(0);}
             let target_label=eligible.iter().find(|d|d.number==self.destination).map(|d|d.label.as_str()).unwrap_or("No unlocked destination");
@@ -4324,7 +4328,7 @@ impl Studio{
                     });
                     ui.separator();
                     ui.label("Project name");
-                    if ui.text_edit_singleline(&mut self.project_name).changed(){self.dirty=true;}
+                    if editable_field(ui,&mut self.project_name,""){self.dirty=true;}
                 });
             });
             ui.add_space(6.0);
@@ -4399,7 +4403,7 @@ impl Studio{
                 let rendered_tab=self.tab;
                 let last_tab=ctx.data(|d|d.get_temp::<usize>(egui::Id::new("last_rendered_workspace")));
                 let mut scroll=egui::ScrollArea::vertical().id_salt(("workspace",rendered_tab)).auto_shrink([false,false]);
-                if last_tab!=Some(rendered_tab){scroll=scroll.vertical_scroll_offset(0.);}
+                if workspace_scroll_reset(last_tab,rendered_tab){scroll=scroll.vertical_scroll_offset(0.);}
                 ctx.data_mut(|d|d.insert_temp(egui::Id::new("last_rendered_workspace"),rendered_tab));
                 scroll.show(ui,|ui|match rendered_tab{
                 11=>self.overview_ui(ui,ctx),
@@ -4425,85 +4429,8 @@ impl Studio{
         self.monitor_media(ctx);
     }
 }
-/// Convert a right press into egui's normal copy event *before* input
-/// processing can clear the selection. Swallow its matching release only.
-/// No clipboard writes are synthesized without a known text selection.
-fn copy_selected_on_right_click(input:&mut egui::RawInput,mut selected:bool,held:&mut bool,over_editor:impl Fn(egui::Pos2)->bool){
-    if !input.focused{*held=false;return;}
-    let mut events=Vec::with_capacity(input.events.len());
-    for event in std::mem::take(&mut input.events){
-        match &event{
-            egui::Event::PointerButton{button:egui::PointerButton::Secondary,pressed:true,pos,..} if selected&&over_editor(*pos)=>{
-                if !*held{events.push(egui::Event::Copy);}
-                *held=true;
-            }
-            egui::Event::PointerButton{button:egui::PointerButton::Secondary,pressed:false,..} if *held=>{*held=false;}
-            egui::Event::PointerButton{button:egui::PointerButton::Primary,pressed:true,..}=>{
-                selected=false;events.push(event);
-            }
-            _=>events.push(event),
-        }
-    }
-    input.events=events;
-}
 impl eframe::App for Studio{
-    fn raw_input_hook(&mut self,ctx:&egui::Context,input:&mut egui::RawInput){
-        // Let row context menus receive secondary clicks. Selected editable text retains the previous copy shortcut.
-        if matches!(self.tab,13|14){self.copy_right_button_held=false;return;}
-        let focused=ctx.memory(|m|m.focused());
-        let edit_selected=focused.and_then(|id|egui::TextEdit::load_state(ctx,id))
-            .is_some_and(|state|!state.cursor.is_empty());
-        let selecting=ctx.input(|i|i.pointer.primary_down());
-        // Only a hit on the focused visible editor can invoke the legacy
-        // copy shortcut. A selected field elsewhere must not steal a row menu.
-        let editor=focused.and_then(|id|ctx.read_response(id)).filter(|r|r.enabled());
-        copy_selected_on_right_click(input,edit_selected&&!selecting,&mut self.copy_right_button_held,|pos|{
-            editor.as_ref().is_some_and(|r|r.interact_rect.contains(pos)&&ctx.layer_id_at(pos)==Some(r.layer_id))
-        });
-    }
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){self.render(ctx);}
-}
-#[cfg(test)]
-mod right_click_copy_tests{
-    use super::*;
-    fn pointer(button:egui::PointerButton,pressed:bool)->egui::Event{
-        egui::Event::PointerButton{pos:egui::pos2(10.,20.),button,pressed,modifiers:egui::Modifiers::NONE}
-    }
-    #[test]
-    fn right_press_copies_without_delivering_selection_clearing_click(){
-        let mut held=false;
-        let mut input=egui::RawInput{focused:true,events:vec![pointer(egui::PointerButton::Secondary,true)],..Default::default()};
-        copy_selected_on_right_click(&mut input,true,&mut held,|_|true);
-        assert!(held&&matches!(input.events.as_slice(),[egui::Event::Copy]));
-        input.events=vec![pointer(egui::PointerButton::Secondary,false)];
-        copy_selected_on_right_click(&mut input,false,&mut held,|_|true);
-        assert!(!held&&input.events.is_empty());
-    }
-    #[test]
-    fn selected_text_does_not_steal_right_click_outside_editor(){
-        let mut held=false;
-        let mut input=egui::RawInput{focused:true,events:vec![pointer(egui::PointerButton::Secondary,true),pointer(egui::PointerButton::Secondary,false)],..Default::default()};
-        copy_selected_on_right_click(&mut input,true,&mut held,|_|false);
-        assert!(!held&&input.events.len()==2);
-        assert!(!input.events.iter().any(|e|matches!(e,egui::Event::Copy)));
-        input.events=vec![pointer(egui::PointerButton::Secondary,true)];
-        copy_selected_on_right_click(&mut input,true,&mut held,|_|true);
-        assert!(held&&matches!(input.events.as_slice(),[egui::Event::Copy]));
-        input.events=vec![pointer(egui::PointerButton::Secondary,false)];
-        copy_selected_on_right_click(&mut input,false,&mut held,|_|false);
-        assert!(!held&&input.events.is_empty());
-    }
-    #[test]
-    fn no_selection_and_new_primary_click_preserve_normal_input(){
-        let mut held=false;
-        let mut input=egui::RawInput{focused:true,events:vec![pointer(egui::PointerButton::Secondary,true),pointer(egui::PointerButton::Secondary,false)],..Default::default()};
-        copy_selected_on_right_click(&mut input,false,&mut held,|_|true);
-        assert!(!held&&input.events.len()==2);
-        input.events.insert(0,pointer(egui::PointerButton::Primary,true));
-        copy_selected_on_right_click(&mut input,true,&mut held,|_|true);
-        assert!(!held&&input.events.len()==3);
-        assert!(!input.events.iter().any(|e|matches!(e,egui::Event::Copy)));
-    }
 }
 fn elapsed_text(value:std::time::Duration)->String{
     let secs=value.as_secs();
@@ -4527,6 +4454,19 @@ fn render_activity(ui:&mut egui::Ui,m:disc_archive::progress::Snapshot,now:std::
         else{ui.weak("Stage ETA unavailable");}
     });
     ui.weak("Estimates apply to the current stage only; final verification and completion are separate.");
+}
+fn workspace_scroll_reset(last:Option<usize>,next:usize)->bool{last!=Some(next)}
+#[cfg(test)]
+#[test]
+fn workspace_transition_and_appearance_are_project_independent(){
+    assert!(workspace_scroll_reset(None,0));assert!(!workspace_scroll_reset(Some(0),0));
+    assert!(workspace_scroll_reset(Some(0),1));assert!(workspace_scroll_reset(Some(1),0));assert!(workspace_scroll_reset(Some(1),14));
+    let ctx=egui::Context::default();let studio=Studio::default();
+    for appearance in Appearance::ALL{apply_theme(&ctx,appearance);assert_eq!(current_appearance(&ctx),appearance);assert!(studio.project_path.is_none()&&!studio.dirty);}
+}
+fn has_named_image_reference(disc:&Disc,images:&[PathBuf])->bool{
+    let expected=format!("{}.iso",disc.label);
+    images.iter().any(|p|p.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case(&expected)))
 }
 fn navigation_width(screen_width:f32)->f32{
     if screen_width<950.0{170.0}else{208.0}
