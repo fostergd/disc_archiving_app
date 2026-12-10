@@ -2200,6 +2200,15 @@ impl Studio{
         self.inline_cache.values().any(|cache|cache.rules.as_ref().is_some_and(|rules|!rules.matches_scope(&cache.saved.scope)))
         ||self.library_inline_id.is_some()&&self.media_hierarchy.as_ref().is_some_and(|rules|self.media_connections.iter().find(|c|c.instance==self.media_instance).is_some_and(|c|!rules.matches_scope(&c.scope)))
     }
+    fn discard_cached_scope_draft(&mut self,id:&str){
+        if self.worker.is_some(){return;}
+        // Drop only this provider\'s browse draft, retaining saved membership,
+        // settings, observations and all other providers\' cached selections.
+        self.inline_cache.remove(id);
+        self.inline_expanded.remove(id);
+        if self.picker_focus.as_deref()==Some(id){self.picker_focus=None;}
+        self.status="Provider scope draft discarded; saved scope unchanged.".into();self.status_error=false;
+    }
     fn apply_provider_scope_drafts(&mut self)->anyhow::Result<usize>{
         use disc_archive::media::{validate_connections,validate_http_trust};
         if self.worker.is_some()||self.global_selection_dirty||!self.burn_requests.is_empty(){anyhow::bail!("Finish provider membership changes and pending work before applying scopes");}
@@ -3761,23 +3770,23 @@ impl Studio{
         Ok(changes)
     }
     fn unified_source_tree_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        use disc_archive::media::{Scope,ServiceRegistry};
+        use disc_archive::media::Scope;
         if !self.global_registry_attempted{self.reload_global_registry();}
         if self.worker.is_none(){self.stash_inline_tree();}
-        let registry=self.global_registry.clone().unwrap_or_else(ServiceRegistry::default);
         let mut providers=std::collections::BTreeMap::new();
-        for entry in &registry.services{providers.insert(entry.profile.instance.to_ascii_lowercase(),(entry.profile.service,entry.profile.instance.clone()));}
+        if let Some(registry)=&self.global_registry{for entry in &registry.services{providers.insert(entry.profile.instance.to_ascii_lowercase(),(entry.profile.service,entry.profile.instance.clone()));}}
         for c in &self.media_connections{providers.insert(c.instance.to_ascii_lowercase(),(c.service,c.instance.clone()));}
         if !self.global_selection_dirty{self.reset_provider_membership();}
-        let membership_editable=self.worker.is_none()&&self.burn_requests.is_empty()&&!self.provider_scope_drafts_pending();
+        let scope_pending=self.provider_scope_drafts_pending();
+        let membership_editable=self.worker.is_none()&&self.burn_requests.is_empty()&&!scope_pending;
         let can_adopt=!self.dirty&&!self.initial_source_drafts_pending()&&self.worker.is_none()&&self.burn_requests.is_empty()&&self.project_revision.is_some()&&self.project_path.is_some();
         ui.horizontal_wrapped(|ui|{
             if ui.button("Configure services").clicked(){self.tab=14;}
             if ui.add_enabled(!self.global_selection_dirty,egui::Button::new("Reload configured services")).clicked(){self.reload_global_registry();}
-            if ui.add_enabled(!self.provider_scope_drafts_pending()&&!self.global_selection_dirty,egui::Button::new("Detailed media observations")).clicked(){self.tab=13;}
+            if ui.add_enabled(!scope_pending&&!self.global_selection_dirty,egui::Button::new("Detailed media observations")).clicked(){self.tab=13;}
         });
         if self.global_registry.is_none(){ui.weak("Global settings unavailable; existing project connections remain visible.");}
-        if self.provider_scope_drafts_pending(){ui.weak("Review pending scopes together below. Membership changes require applied or discarded scopes.");}
+        if scope_pending{ui.weak("Review pending scopes together below. Membership changes require applied or discarded scopes.");}
         let mut spans=vec![];
         for network in [false,true]{
             spans.push(PickerSpan::LocalGroup(network));
@@ -3862,8 +3871,7 @@ impl Studio{
                         });
                     }
                     PickerSpan::Services=>{
-                        let pending=self.provider_scope_drafts_pending();
-                        let (mut all,partial)=provider_group_selection(providers.keys(),&self.global_selected,&self.global_whole,pending);
+                        let (mut all,partial)=provider_group_selection(providers.keys(),&self.global_selected,&self.global_whole,scope_pending);
                         let selected_count=providers.keys().filter(|id|self.global_selected.contains(*id)).count();
                         ui.horizontal(|ui|{ui.set_min_height(26.);
                             if ui.small_button(if self.global_provider_expanded{"v"}else{">"}).clicked(){self.global_provider_expanded=!self.global_provider_expanded;}
@@ -3986,9 +3994,9 @@ impl Studio{
             if let Some(id)=self.picker_focus.clone(){
                 if let Some(c)=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(&id)).cloned(){
                     ui.separator();ui.strong(format!("{} | {}",c.service.label(),c.instance));
-                    if let Some(entry)=registry.services.iter().find(|e|e.profile.instance.eq_ignore_ascii_case(&id)){
+                    if let Some(entry)=self.global_registry.as_ref().and_then(|r|r.services.iter().find(|e|e.profile.instance.eq_ignore_ascii_case(&id))).cloned(){
                         if disc_archive::media::ServiceProfile::from_connection(&c)!=entry.profile{
-                            match disc_archive::media::mapping_update(&c,entry){
+                            match disc_archive::media::mapping_update(&c,&entry){
                                 Ok(next) if next!=c=>{
                                     ui.weak("New application path mappings available");
                                     if ui.add_enabled(can_adopt,egui::Button::new("Review mapping update")).clicked(){if let Some(revision)=self.project_revision.clone(){self.pending_mapping=Some((revision,c.clone(),entry.clone()));}}
@@ -3999,7 +4007,7 @@ impl Studio{
                                         if ui.add_enabled(can_adopt,egui::Button::new("Review unused endpoint replacement")).clicked(){if let Some(revision)=self.project_revision.clone(){self.pending_mapping=Some((revision,c.clone(),entry.clone()));}}
                                     }else{ui.weak("Configure a distinct provider ID for a different service or instance identity.");}
                                     if ui.add_enabled(self.worker.is_none()&&!self.initial_source_drafts_pending(),egui::Button::new("Configure separate provider (retain history)")).clicked(){
-                                        if let Err(e)=self.start_distinct_provider_draft(entry){self.status=e.to_string();self.status_error=true;}
+                                        if let Err(e)=self.start_distinct_provider_draft(&entry){self.status=e.to_string();self.status_error=true;}
                                     }
                                 }
                             }
@@ -4017,6 +4025,7 @@ impl Studio{
             let pending=self.inline_cache.values().filter(|cache|cache.rules.as_ref().is_some_and(|r|!r.matches_scope(&cache.saved.scope))).count();
             ui.separator();
             ui.strong(format!("{pending} provider scope draft(s) pending"));
+            let mut discard_scope=None;
             for cache in self.inline_cache.values().filter(|cache|cache.rules.as_ref().is_some_and(|r|!r.matches_scope(&cache.saved.scope))){
                 let mut next=cache.saved.clone();next.scope=cache.rules.as_ref().unwrap().scope();
                 ui.horizontal_wrapped(|ui|{
@@ -4024,8 +4033,10 @@ impl Studio{
                     if next.validate().is_err(){ui.colored_label(ui.visuals().warn_fg_color,"Invalid or empty selection");}
                     else if matches!(&cache.saved.scope,Scope::Selected{..}|Scope::Paths{..}|Scope::PathRules{..}){ui.weak("Explicit legacy replacement; review changed scope. Metadata comparison available in provider controls.");}
                     else{ui.weak("Ready to apply");}
+                    if ui.add_enabled(self.worker.is_none(),egui::Button::new("Discard this scope draft").small()).clicked(){discard_scope=Some(next.instance.to_ascii_lowercase());}
                 });
             }
+            if let Some(id)=discard_scope{self.discard_cached_scope_draft(&id);}
             if ui.add_enabled(self.worker.is_none()&&!self.global_selection_dirty&&self.burn_requests.is_empty(),primary_button(ui,"Apply all provider scopes")).clicked(){
                 if let Err(e)=self.apply_provider_scope_drafts(){self.status=e.to_string();self.status_error=true;}
             }
