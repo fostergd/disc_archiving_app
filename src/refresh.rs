@@ -188,7 +188,7 @@ pub fn physical_source_summary(project:&Path,revision:&str)->Result<PhysicalSour
         progress::checkpoint()?;
         if resolve(path)!=*root{bail!("Source root identity changed during attribution");}
     }
-    if crate::project::load_revision(project)?.1!=revision{bail!("Saved project changed during attribution");}
+    if crate::project::saved_revision_token(project)?!=revision{bail!("Saved project changed during attribution");}
     Ok(summary)
 }
 fn overlaps(a:&Path,b:&Path)->bool{
@@ -240,7 +240,7 @@ pub fn inspect_saved(path:&Path,expected:&str)->Result<Report>{
 fn inspect_revision_snapshot(path:&Path,expected:&str,p:&Project)->Result<Report>{
     progress::checkpoint()?;
     let report=inspect(p)?;
-    if crate::project::load_revision(path)?.1!=expected{bail!("Saved project changed during refresh; repeat after reopening");}
+    if crate::project::saved_revision_token(path)?!=expected{bail!("Saved project changed during refresh; repeat after reopening");}
     progress::checkpoint()?;
     Ok(report)
 }
@@ -519,7 +519,7 @@ pub fn propose_saved(path:&Path,expected:&str,reviewed:&Report)->Result<Proposal
         additions.push(Addition{entry:e,modified});
     }
     let (new_discs,unassigned)=append_plan(path,&p,&history,&additions)?;
-    if crate::project::load_revision(path)?.1!=expected{bail!("Project changed; repeat refresh");}
+    if crate::project::saved_revision_token(path)?!=expected{bail!("Project changed; repeat refresh");}
     progress::checkpoint()?;
     Ok(Proposal{revision:rev,additions,held_duplicates,new_discs,unassigned})
 }

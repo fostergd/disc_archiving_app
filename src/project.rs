@@ -211,6 +211,40 @@ fn read_revision(path:&Path)->Result<Vec<u8>>{
     if redirected(&meta)||!meta.is_file(){bail!("Project must be a regular non-redirected file");}
     Ok(std::fs::read(path)?)
 }
+/// Read only the exact-byte revision of an already validated snapshot.
+/// This is not a project parser or a substitute for validation on load/save.
+pub(crate) fn saved_revision_token(path:&Path)->Result<String>{
+    progress::checkpoint()?;
+    let meta=progress::io_boundary(||std::fs::symlink_metadata(path))??;
+    if redirected(&meta)||!meta.is_file(){bail!("Project must be a regular non-redirected file");}
+    let mut input=progress::io_boundary(||File::open(path))??;
+    let mut hash=Sha256::new();let mut chunk=[0u8;64*1024];
+    loop{
+        let n=progress::io_boundary(||input.read(&mut chunk))??;
+        if n==0{break;}
+        hash.update(&chunk[..n]);
+    }
+    progress::checkpoint()?;
+    Ok(format!("{:x}",hash.finalize()))
+}
+#[cfg(test)]
+#[test]
+fn streamed_revision_matches_exact_bytes_and_rejects_changed_or_invalid_path(){
+    let t=tempfile::tempdir().unwrap();
+    let path=t.path().join("project.json.das");
+    let rev=save_new_revision(&path,&Project::default()).unwrap();
+    assert_eq!(saved_revision_token(&path).unwrap(),rev);
+    assert_eq!(saved_revision_token(&path).unwrap(),load_revision(&path).unwrap().1);
+    let mut bytes=std::fs::read(&path).unwrap();
+    bytes.extend(std::iter::repeat(b' ').take(150_000));
+    std::fs::write(&path,&bytes).unwrap();
+    assert_eq!(saved_revision_token(&path).unwrap(),revision_token(&bytes));
+    assert_ne!(saved_revision_token(&path).unwrap(),rev);
+    assert!(saved_revision_token(t.path()).is_err());
+    assert!(saved_revision_token(&t.path().join("missing")).is_err());
+    let flag=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    assert!(progress::cancellable(flag,||saved_revision_token(&path)).unwrap_err().to_string().contains("cancelled"));
+}
 pub fn load_revision(path:&Path)->Result<(Project,String)>{
     let bytes=read_revision(path)?;
     let p:Project=serde_json::from_slice(&bytes)?;
