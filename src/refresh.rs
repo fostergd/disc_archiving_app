@@ -570,11 +570,42 @@ mod tests{
             }
             evidence.reverse();
         }
-        let mut index=Index::default();
-        let start=std::time::Instant::now();
-        for i in 0..44_000{let e=entry(&format!("root/{i}"),&format!("root/{i}.bin"),i);index.add(&e,false);index.add(&e,true);}
-        assert_eq!(index.by_source.len(),44_000);assert_eq!(index.by_archive.len(),44_000);
-        println!("COMPACT_REFRESH_INDEX_MEASUREMENT identities=44000 evidence_rows=88000 elapsed_ms={}",start.elapsed().as_millis());
+        // Same input, same process, alternating construction order. Timings
+        // are diagnostics, not flaky wall-clock acceptance thresholds.
+        let evidence:Vec<_>=(0..44_000).map(|i|entry(&format!("root/{i}"),&format!("root/{i}.bin"),i)).collect();
+        let mut compact_times=Vec::new();let mut reference_times=Vec::new();
+        for pass in 0..3{
+            let compact=||{
+                let start=std::time::Instant::now();let mut index=Index::default();
+                for e in &evidence{index.add(e,false);index.add(e,true);}
+                let elapsed=start.elapsed();
+                assert_eq!(index.by_source.len(),44_000);assert_eq!(index.by_archive.len(),44_000);
+                assert!(evidence.iter().all(|e|index.classify(e)==Kind::Recorded));
+                (elapsed,index)
+            };
+            let legacy=||{
+                let start=std::time::Instant::now();
+                let mut sources:HashMap<String,Vec<(Entry,bool)>>=HashMap::new();
+                let mut archives:HashMap<String,HashSet<String>>=HashMap::new();
+                for e in &evidence{for recorded in [false,true]{
+                    let source=key(&e.source);
+                    archives.entry(e.archive.to_lowercase()).or_default().insert(source.clone());
+                    sources.entry(source).or_default().push((e.clone(),recorded));
+                }}
+                let elapsed=start.elapsed();
+                assert_eq!(sources.len(),44_000);assert_eq!(archives.len(),44_000);
+                assert_eq!(sources.values().map(Vec::len).sum::<usize>(),88_000);
+                (elapsed,sources,archives)
+            };
+            let (compact_elapsed,legacy_elapsed)=if pass%2==0{
+                let (c,idx)=compact();drop(idx);let (l,src,arc)=legacy();drop((src,arc));(c,l)
+            }else{
+                let (l,src,arc)=legacy();drop((src,arc));let (c,idx)=compact();drop(idx);(c,l)
+            };
+            compact_times.push(compact_elapsed.as_micros());reference_times.push(legacy_elapsed.as_micros());
+        }
+        compact_times.sort_unstable();reference_times.sort_unstable();
+        println!("COMPACT_REFRESH_INDEX_COMPARISON identities=44000 evidence_rows=88000 trials=3 compact_median_us={} legacy_median_us={} compact_source_summaries=44000 legacy_owned_entries=88000",compact_times[1],reference_times[1]);
     }
     #[test]
     fn reused_candidate_stamp_rejects_changed_metadata_and_matches_full_hash(){
