@@ -60,16 +60,22 @@ fn sort_entries(files:&mut Vec<Entry>) {
 pub fn digest(path: &Path) -> Result<String> { digest_counted(path,|_|{}) }
 #[cfg(windows)]
 mod cancellable_read;
-pub(crate) fn digest_counted(path:&Path,mut on_bytes:impl FnMut(u64))->Result<String>{
+pub(crate) fn digest_counted(path:&Path,on_bytes:impl FnMut(u64))->Result<String>{
+    let mut buf=vec![0u8;1024*1024];
+    digest_counted_buffered(path,&mut buf,on_bytes)
+}
+// A caller reviewing many files can reuse one initialized buffer. Only
+// bytes returned by the current read enter the digest.
+pub(crate) fn digest_counted_buffered(path:&Path,buf:&mut [u8],mut on_bytes:impl FnMut(u64))->Result<String>{
+    if buf.is_empty(){bail!("Checksum buffer must not be empty");}
     progress::checkpoint()?;
     #[cfg(windows)]
     if progress::cancellation_active(){
-        return cancellable_read::digest(path,on_bytes);
+        return cancellable_read::digest_buffered(path,buf,on_bytes);
     }
     let mut f = progress::io_boundary(||File::open(path))??;
     let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop { let n = progress::io_boundary(||f.read(&mut buf))??; if n == 0 { break; } h.update(&buf[..n]);on_bytes(n as u64); }
+    loop { let n = progress::io_boundary(||f.read(buf))??; if n == 0 { break; } h.update(&buf[..n]);on_bytes(n as u64); }
     progress::checkpoint()?;
     Ok(format!("{:x}", h.finalize()))
 }

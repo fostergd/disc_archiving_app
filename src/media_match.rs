@@ -200,6 +200,7 @@ pub(crate) fn inspect_many(project:&Path,revision:&str,c:&ConnectionSettings,obs
         matches.entry((mark.entry.bytes,hash.to_ascii_lowercase())).or_default().2+=1;
     }}}
     let mut reports=Vec::with_capacity(selected.len());let mut stamps=Vec::with_capacity(selected.len());
+    let mut checksum_buffer=vec![0u8;1024*1024];
     #[cfg(test)] let hash_started=std::time::Instant::now();
     for (n,f) in selected.iter().enumerate(){
         progress::checkpoint()?;progress::report("Reviewing media evidence batch",n as u64,Some(selected.len() as u64),progress::Unit::Files);
@@ -214,7 +215,9 @@ pub(crate) fn inspect_many(project:&Path,revision:&str,c:&ConnectionSettings,obs
             report.same_snapshot_alias|=index.identities.get(&(f.bytes,volume,id)).copied().unwrap_or(0)>1;
             report.planned_overlap|=index.planned_ids.contains(&(f.bytes,volume,id));
         }
-        let hash=digest_stage(&local,"Review selected media checksum",f.bytes)?;
+        let mut done=0u64;
+        progress::report("Review selected media checksum",0,Some(f.bytes),progress::Unit::Bytes);
+        let hash=digest_counted_buffered(&local,&mut checksum_buffer,|n|{done=done.saturating_add(n);progress::report("Review selected media checksum",done,Some(f.bytes),progress::Unit::Bytes);})?;
         if file_identity(&local)?!=identity||checked_file(f)?!=(local.clone(),stamp){bail!("Mapped source changed during checksum review");}
         let (readbacks,declared,imported)=matches.get(&(f.bytes,hash.to_ascii_lowercase())).copied().unwrap_or_default();
         report.confirmed_readbacks=readbacks;report.owner_declarations=declared;report.imported_declarations=imported;report.sha256=hash;
@@ -243,6 +246,17 @@ pub(crate) fn inspect_many(project:&Path,revision:&str,c:&ConnectionSettings,obs
 mod tests{
     use super::*;
     use crate::{media::{Service,Mapping},media_api::{Version,Review},media_inventory as inv};
+    #[test]fn reused_checksum_buffer_matches_fresh_digest_across_file_sizes(){
+        let t=tempfile::tempdir().unwrap();
+        let mut buffer=vec![0xa5;1024*1024];
+        for (i,size) in [2_100_123usize,8,0,1_048_577,17].into_iter().enumerate(){
+            let path=t.path().join(format!("{i}.bin"));
+            std::fs::write(&path,vec![i as u8;size]).unwrap();
+            let mut counted=0u64;
+            assert_eq!(digest_counted_buffered(&path,&mut buffer,|n|counted+=n).unwrap(),digest(&path).unwrap());
+            assert_eq!(counted,size as u64);
+        }
+    }
     #[test]fn component_comparison_matches_existing_path_keys(){
         for a in ["Media","media","MÉDIA","média","media2","ß","SS"]{
             for b in ["Media","media","MÉDIA","média","media2","ß","SS"]{

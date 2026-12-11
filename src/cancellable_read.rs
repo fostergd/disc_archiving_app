@@ -77,14 +77,13 @@ fn read_chunk(file:&File,event:&OwnedHandle,offset:u64,buf:&mut [u8])->Result<us
         return Err(e.into());
     }
 }
-pub(crate) fn digest(path:&Path,mut on_bytes:impl FnMut(u64))->Result<String>{
+pub(crate) fn digest_buffered(path:&Path,buf:&mut [u8],mut on_bytes:impl FnMut(u64))->Result<String>{
     crate::progress::checkpoint()?;
     let file=crate::progress::io_boundary(||OpenOptions::new().read(true).custom_flags(OVERLAPPED_FLAG).open(path))??;
     let event=event()?;
     let mut hash=Sha256::new();let mut offset=0u64;
-    let mut buf=vec![0u8;1024*1024];
     loop{
-        let n=read_chunk(&file,&event,offset,&mut buf)?;
+        let n=read_chunk(&file,&event,offset,buf)?;
         if n==0{break;}
         hash.update(&buf[..n]);offset=offset.checked_add(n as u64).ok_or_else(||anyhow::anyhow!("Checksum offset overflow"))?;
         on_bytes(n as u64);
