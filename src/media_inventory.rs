@@ -363,19 +363,27 @@ pub fn review_and_store(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file
 /// Commit evidence for one observation together, only after the whole
 /// batch has passed identity checks. No plan, declaration or journal edits.
 pub fn review_batch_and_store(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,files:&[u64],shared:Option<&Path>)->Result<Vec<SavedEvidence>>{
+    #[cfg(test)] let inspect_started=std::time::Instant::now();
     let reports=crate::media_match::inspect_many(project,rev,c,id,files,shared)?;
+    #[cfg(test)] if files.len()==crate::media_append::MAX_BATCH{println!("FULL_BATCH_STAGE stage=checksum_inspect elapsed_ms={}",inspect_started.elapsed().as_millis());}
+    #[cfg(test)] let store_started=std::time::Instant::now();
     progress::checkpoint()?;
     let fp=fingerprint(c)?;let reviewed_utc_ms=timestamp()?;
     let evidence:Vec<_>=reports.into_iter().map(|report|SavedEvidence{observation_id:id,project_revision:rev.into(),settings_sha256:fp.clone(),reviewed_utc_ms,shared:shared.map(Path::to_path_buf),report}).collect();
     let mut db=open(project,true)?.context("Missing inventory database")?;
     let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     require_latest(&tx,c,id)?;check_project(project,rev,c)?;
-    for e in &evidence{
-        progress::checkpoint()?;
-        tx.execute("INSERT INTO owner_reviews(kind,identity,payload) VALUES('checksum',?1,?2) ON CONFLICT(kind,identity) DO UPDATE SET payload=excluded.payload",
-            params![evidence_key_for_fingerprint(&fp,id,e.report.file_id,rev)?,serde_json::to_string(e)?])?;
+    {
+        // Compile SQL once per bounded transaction rather than for every file.
+        let mut insert=tx.prepare("INSERT INTO owner_reviews(kind,identity,payload) VALUES('checksum',?1,?2) ON CONFLICT(kind,identity) DO UPDATE SET payload=excluded.payload")?;
+        for e in &evidence{
+            progress::checkpoint()?;
+            insert.execute(params![evidence_key_for_fingerprint(&fp,id,e.report.file_id,rev)?,serde_json::to_string(e)?])?;
+        }
     }
-    check_project(project,rev,c)?;require_latest(&tx,c,id)?;progress::checkpoint()?;tx.commit()?;Ok(evidence)
+    check_project(project,rev,c)?;require_latest(&tx,c,id)?;progress::checkpoint()?;tx.commit()?;
+    #[cfg(test)] if files.len()==crate::media_append::MAX_BATCH{println!("FULL_BATCH_STAGE stage=checksum_store elapsed_ms={}",store_started.elapsed().as_millis());}
+    Ok(evidence)
 }
 pub(crate) fn saved_evidence_many(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,files:&[u64])->Result<Vec<SavedEvidence>>{
     check_project(project,rev,c)?;
@@ -385,14 +393,20 @@ pub(crate) fn saved_evidence_many(project:&Path,rev:&str,c:&ConnectionSettings,i
     if !has_reviews(&tx)?{bail!("Review selected checksum first");}
     let fp=fingerprint(c)?;
     let mut evidence=Vec::with_capacity(files.len());
-    for file in files{
-        progress::checkpoint()?;
-        let raw:String=tx.query_row("SELECT payload FROM owner_reviews WHERE kind='checksum' AND identity=?1",params![evidence_key_for_fingerprint(&fp,id,*file,rev)?],|r|r.get(0)).optional()?.context("Review selected checksum first")?;
-        let e:SavedEvidence=serde_json::from_str(&raw)?;
-        if e.observation_id!=id||e.project_revision!=rev||e.settings_sha256!=fp||e.report.file_id!=*file{bail!("Stored review identity mismatch");}
-        evidence.push(e);
+    #[cfg(test)] let read_started=std::time::Instant::now();
+    {
+        let mut select=tx.prepare("SELECT payload FROM owner_reviews WHERE kind='checksum' AND identity=?1")?;
+        for file in files{
+            progress::checkpoint()?;
+            let raw:String=select.query_row(params![evidence_key_for_fingerprint(&fp,id,*file,rev)?],|r|r.get(0)).optional()?.context("Review selected checksum first")?;
+            let e:SavedEvidence=serde_json::from_str(&raw)?;
+            if e.observation_id!=id||e.project_revision!=rev||e.settings_sha256!=fp||e.report.file_id!=*file{bail!("Stored review identity mismatch");}
+            evidence.push(e);
+        }
     }
-    tx.commit()?;check_project(project,rev,c)?;Ok(evidence)
+    tx.commit()?;check_project(project,rev,c)?;
+    #[cfg(test)] if files.len()==crate::media_append::MAX_BATCH{println!("FULL_BATCH_STAGE stage=receipt_read elapsed_ms={}",read_started.elapsed().as_millis());}
+    Ok(evidence)
 }
 pub fn saved_evidence(project:&Path,rev:&str,c:&ConnectionSettings,id:i64,file:u64)->Result<SavedEvidence>{
     check_project(project,rev,c)?;
