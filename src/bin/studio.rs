@@ -2310,7 +2310,7 @@ impl Studio{
         self.source_check=None;self.combined_hold=None;self.hold_exclude=None;self.hold_selected.clear();self.pending_mapping=None;self.physical_summary=None;
         self.refresh_report=None;self.refresh_proposal=None;self.readiness=None;
         self.media_queue.clear();
-        self.select_saved_media(disc_archive::media::ConnectionSettings{instance:String::new(),service:disc_archive::media::Service::Sonarr,base_url:String::new(),mappings:vec![],scope:disc_archive::media::Scope::All});
+        self.replace_media_selection(disc_archive::media::ConnectionSettings{instance:String::new(),service:disc_archive::media::Service::Sonarr,base_url:String::new(),mappings:vec![],scope:disc_archive::media::Scope::All});
         self.status=format!("Applied {changes} provider scope draft(s); saved observations and archive plan retained");
         Ok(changes)
     }
@@ -3099,6 +3099,11 @@ impl Studio{
     // Selecting a saved service is a local UI operation, not a request or project edit.
     fn select_saved_media(&mut self,c:disc_archive::media::ConnectionSettings){
         if !self.guard_detailed_scope_transition(){return;}
+        self.replace_media_selection(c);
+    }
+    // Internal reset after a validated scope/membership transaction. Its old
+    // editor snapshot is no longer a draft against the newly applied settings.
+    fn replace_media_selection(&mut self,c:disc_archive::media::ConnectionSettings){
         // Switching to another workspace/provider must not overwrite an
         // active inline scope. stash_inline_tree takes the ID before saving.
         self.stash_inline_tree();
@@ -3854,7 +3859,7 @@ impl Studio{
             self.source_check=None;self.combined_hold=None;self.hold_exclude=None;self.hold_selected.clear();self.pending_mapping=None;self.physical_summary=None;self.scope_comparison=None;
             self.refresh_report=None;self.refresh_proposal=None;self.readiness=None;
             self.media_queue.clear();
-            self.select_saved_media(ConnectionSettings{instance:String::new(),service:Service::Sonarr,base_url:String::new(),mappings:vec![],scope:Scope::All});
+            self.replace_media_selection(ConnectionSettings{instance:String::new(),service:Service::Sonarr,base_url:String::new(),mappings:vec![],scope:Scope::All});
         }
         self.reset_provider_membership();
         self.status=format!("Applied {changes} provider membership change(s) to project draft. Browse now; save before inventory review.");self.status_error=false;
@@ -5661,6 +5666,7 @@ mod redesigned_workspace_smoke_tests{
         assert_eq!(s.media_http_trust,vec![HttpTrust::for_connection(&a)]);
         assert_eq!(s.media_connections[0].base_url,a.base_url);assert_eq!(s.media_connections[1].base_url,b.base_url);
         assert!(!s.provider_scope_drafts_pending());assert!(s.dirty);assert!(s.worker.is_none());
+        assert!(s.media_instance.is_empty()&&!s.detailed_scope_draft_pending());
         assert_eq!(s.inline_cache["tv"].saved,s.media_connections[0]);assert_eq!(s.inline_cache["music"].saved,s.media_connections[1]);
         assert_eq!(s.apply_provider_scope_drafts().unwrap(),0);
         // An externally changed connection cannot reuse an old scope draft.
