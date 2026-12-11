@@ -3625,9 +3625,16 @@ impl Studio{
     fn registry_base()->anyhow::Result<PathBuf>{
         Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(||anyhow::anyhow!("LOCALAPPDATA is unavailable"))?))
     }
+    fn registry_reload_allowed(&self)->bool{
+        provider_registry_reload_allowed(self.worker.is_some(),!self.burn_requests.is_empty(),self.global_selection_dirty,self.provider_scope_drafts_pending())
+    }
     fn reload_global_registry(&mut self){
+        // Enforce at the action boundary as well as in Library and Settings.
+        // Even an implicit initial-load path must not discard project drafts.
+        if !self.registry_reload_allowed(){
+            self.status="Finish pending work and apply or discard provider drafts before reloading configured services.".into();self.status_error=true;return;
+        }
         self.global_registry_attempted=true;
-        self.global_selection_dirty=false;
         match Self::registry_base().and_then(|base|disc_archive::media::ServiceRegistry::load(&base)){
             Ok(registry)=>{self.global_registry=Some(registry);self.global_selected.clear();}
             Err(e)=>{self.global_registry=None;self.status=format!("Service registry unavailable: {e}");self.status_error=true;}
@@ -3666,7 +3673,7 @@ impl Studio{
     }
     fn open_provider_mapping_editor(&mut self,saved:disc_archive::media::ConnectionSettings){
         use disc_archive::media::Scope;
-        if !self.global_registry_attempted{self.reload_global_registry();}
+        if !self.global_registry_attempted&&self.registry_reload_allowed(){self.reload_global_registry();}
         let Some(registry)=&self.global_registry else{self.status="Application service registry unavailable; reload settings before editing mappings.".into();self.status_error=true;return;};
         if let Some(entry)=registry.services.iter().find(|e|e.profile.instance.eq_ignore_ascii_case(&saved.instance)){
             match disc_archive::media::mapping_update(&saved,entry).and_then(|_|entry.connection()){
@@ -3786,7 +3793,7 @@ impl Studio{
     }
     fn unified_source_tree_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         use disc_archive::media::Scope;
-        if !self.global_registry_attempted{self.reload_global_registry();}
+        if !self.global_registry_attempted&&self.registry_reload_allowed(){self.reload_global_registry();}
         if self.worker.is_none(){self.stash_inline_tree();}
         let mut providers=std::collections::BTreeMap::new();
         if let Some(registry)=&self.global_registry{for entry in &registry.services{providers.insert(entry.profile.instance.to_ascii_lowercase(),(entry.profile.service,entry.profile.instance.clone()));}}
@@ -3794,7 +3801,7 @@ impl Studio{
         if !self.global_selection_dirty{self.reset_provider_membership();}
         let scope_pending=self.provider_scope_drafts_pending();
         let membership_editable=self.worker.is_none()&&self.burn_requests.is_empty()&&!scope_pending;
-        let reload_allowed=provider_registry_reload_allowed(self.worker.is_some(),!self.burn_requests.is_empty(),self.global_selection_dirty,scope_pending);
+        let reload_allowed=self.registry_reload_allowed();
         let can_adopt=!self.dirty&&!self.initial_source_drafts_pending()&&self.worker.is_none()&&self.burn_requests.is_empty()&&self.project_revision.is_some()&&self.project_path.is_some();
         ui.horizontal_wrapped(|ui|{
             if ui.button("Configure services").clicked(){self.tab=14;}
@@ -4203,8 +4210,8 @@ impl Studio{
         ui.separator();ui.heading("Media service connections");
         ui.weak("Configure services once for this Windows user.");
         if self.project_path.is_some()&&ui.button("Return to Library / sources").clicked(){self.tab=0;}
-        if !self.global_registry_attempted{self.reload_global_registry();}
-        if ui.button("Reload saved connections").clicked(){self.reload_global_registry();}
+        if !self.global_registry_attempted&&self.registry_reload_allowed(){self.reload_global_registry();}
+        if ui.add_enabled(self.registry_reload_allowed(),egui::Button::new("Reload saved connections")).on_hover_text("Finish pending work and apply or discard provider drafts before reloading configured services.").clicked(){self.reload_global_registry();}
         let Some(registry)=self.global_registry.clone() else{ui.label("Service registry unavailable.");return;};
         for entry in &registry.services{
             ui.horizontal_wrapped(|ui|{
@@ -4589,6 +4596,17 @@ fn provider_registry_reload_allowed(worker:bool,recording:bool,membership_pendin
 #[cfg(test)]
 #[test]
 fn provider_registry_reload_preserves_pending_work(){
+    // Exercise the actual action boundary without touching the registry disk.
+    let mut studio=Studio::default();
+    studio.global_selected.insert("pending-provider".into());
+    studio.global_whole.insert("pending-provider".into());
+    studio.global_selection_dirty=true;
+    studio.reload_global_registry();
+    assert!(!studio.global_registry_attempted);
+    assert!(studio.global_selection_dirty);
+    assert!(studio.global_selected.contains("pending-provider"));
+    assert!(studio.global_whole.contains("pending-provider"));
+    assert!(studio.status_error);
     for mask in 0..16{
         assert_eq!(provider_registry_reload_allowed(mask&1!=0,mask&2!=0,mask&4!=0,mask&8!=0),mask==0);
     }
