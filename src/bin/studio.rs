@@ -1923,6 +1923,10 @@ impl Studio{
         self.unified_source_tree_ui(ui,ctx);
         self.source_options_ui(ui,ctx);
     }
+    fn saved_revision_change_allowed(&self)->bool{
+        !self.project_has_unsaved_work()&&self.worker.is_none()&&self.burn_requests.is_empty()
+            &&self.project_path.is_some()&&self.project_revision.is_some()&&!self.exit_authorized&&!self.close_prompt
+    }
     fn source_refresh_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,settings:bool){
         use disc_archive::refresh::Kind;
         ui.collapsing("Source refresh / check for new files",|ui|{
@@ -1994,13 +1998,13 @@ impl Studio{
                 if let Some(i)=remove{self.subtree_refresh.remove(i);self.dirty=true;self.refresh_report=None;self.refresh_proposal=None;}
             }
             ui.label(format!("{} refreshable / {} total sources; {} subtree overrides",self.refreshable_sources.len(),self.sources.len(),self.subtree_refresh.len()));
-            let can=self.project_path.is_some()&&self.project_revision.is_some()&&self.inventory.is_some()&&!self.inventory_stale&&!self.dirty&&(!self.refreshable_sources.is_empty()||self.subtree_refresh.iter().any(|r|r.refresh))&&self.worker.is_none();
+            let can=self.saved_revision_change_allowed()&&self.inventory.is_some()&&!self.inventory_stale&&(!self.refreshable_sources.is_empty()||self.subtree_refresh.iter().any(|r|r.refresh));
             if ui.add_enabled(can,egui::Button::new("Check for new files")).clicked(){
                 let path=self.project_path.clone().unwrap();let expected=self.project_revision.clone().unwrap();
                 self.refresh_report=None;self.refresh_proposal=None;
                 self.spawn_media_review(ctx,"Checking refreshable sources",move||Ok(Work::SourceRefresh(disc_archive::refresh::inspect_saved(&path,&expected)?)));
             }
-            if !can{ui.label("Select refreshable sources, scan the initial inventory, and save the project before checking.");}
+            if !can{ui.label("Select refreshable sources, scan the initial inventory, resolve provider drafts, and save the project before checking.");}
             if !self.dirty{
                 if let Some(report)=&self.refresh_report{
                     ui.label("Snapshot only. Matching path and size do not prove identical content. No file hashing performed.");
@@ -3527,7 +3531,7 @@ impl Studio{
                                 ui.label(format!("{}: {} -> {}",if proposal.relocate{"Pending source relocation"}else{"Append new version"},proposal.prior.archive,proposal.next.archive));
                                 ui.label(proposal.next.source.display().to_string());
                                 ui.checkbox(&mut self.media_version_confirm,"Confirm this reviewed version change");
-                                if ui.add_enabled(saved&&!self.media_result_stale&&self.media_version_confirm&&self.burn_requests.is_empty(),egui::Button::new("Apply reviewed version change")).clicked(){version_apply=Some(proposal.clone());}
+                                if ui.add_enabled(saved&&self.saved_revision_change_allowed()&&!self.media_result_stale&&self.media_version_confirm,egui::Button::new("Apply reviewed version change")).clicked(){version_apply=Some(proposal.clone());}
                             }
                         }
                         if let Some(v)=&self.media_version_review{
@@ -3620,7 +3624,7 @@ impl Studio{
                     });
                 }
             }else if let Some(proposal)=version_apply{
-                if !self.dirty&&self.worker.is_none()&&self.media_version_confirm&&self.burn_requests.is_empty(){
+                if self.saved_revision_change_allowed()&&self.media_version_confirm&&!self.media_result_stale{
                     if let Some(path)=self.project_path.clone(){self.media_version_instance_reset();self.invalidate_burn_preview();
                         self.spawn_media_review(ui.ctx(),"Apply reviewed version change",move||{let revision=disc_archive::media_append::apply_version(&path,&proposal)?;reload_committed_project(path,revision)});
                     }
@@ -4648,6 +4652,22 @@ fn provider_open_and_transition_preserve_pending_drafts(){
     assert!(s.inline_cache.contains_key("tv")&&s.provider_scope_drafts_pending());
     s.activate_inline_tree(a);
     assert!(s.provider_scope_drafts_pending());
+}
+#[cfg(test)]
+#[test]
+fn revision_changes_block_pending_provider_drafts(){
+    use disc_archive::media::{ConnectionSettings,Scope,Service};
+    let mut s=Studio::default();
+    s.project_path=Some(PathBuf::from("test.json.das"));s.project_revision=Some("revision".into());
+    assert!(s.saved_revision_change_allowed());
+    s.global_selection_dirty=true;assert!(!s.saved_revision_change_allowed());
+    s.reset_provider_membership();
+    let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    s.media_connections=vec![c.clone()];s.reset_provider_membership();s.activate_inline_tree(c);
+    s.media_hierarchy.as_mut().unwrap().set_parent(1,None,false);
+    assert!(!s.saved_revision_change_allowed());s.stash_inline_tree();assert!(!s.saved_revision_change_allowed());
+    s.discard_cached_scope_draft("tv");assert!(s.saved_revision_change_allowed());
+    s.close_prompt=true;assert!(!s.saved_revision_change_allowed());
 }
 #[cfg(test)]
 #[test]
