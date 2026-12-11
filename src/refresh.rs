@@ -230,7 +230,14 @@ pub fn inspect_saved(path:&Path,expected:&str)->Result<Report>{
     progress::checkpoint()?;
     let (p,rev)=crate::project::load_revision(path)?;
     if rev!=expected{bail!("Saved project changed; reopen before refreshing");}
-    let report=inspect(&p)?;
+    inspect_revision_snapshot(path,expected,&p)
+}
+// The caller has already loaded and verified this exact saved revision.
+// Reuse the immutable snapshot, but independently recheck the live revision
+// after filesystem inspection, before trusting its results.
+fn inspect_revision_snapshot(path:&Path,expected:&str,p:&Project)->Result<Report>{
+    progress::checkpoint()?;
+    let report=inspect(p)?;
     if crate::project::load_revision(path)?.1!=expected{bail!("Saved project changed during refresh; repeat after reopening");}
     progress::checkpoint()?;
     Ok(report)
@@ -487,7 +494,7 @@ pub fn propose_saved(path:&Path,expected:&str,reviewed:&Report)->Result<Proposal
     let mut candidates=clean_candidates(reviewed)?.peekable();
     if candidates.peek().is_none(){bail!("No candidate additions");}
     {
-        let current=inspect_saved(path,expected)?;
+        let current=inspect_revision_snapshot(path,expected,&p)?;
         if !clean_candidates(&current)?.eq(clean_candidates(reviewed)?){bail!("Candidate list changed; repeat refresh");}
     }
     let history=bound_history(&p)?;
@@ -521,7 +528,7 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
     // Re-read live metadata and history. Do not add newly discovered files
     // behind the user's back, even if they fit the same plan.
     {
-        let current=inspect_saved(path,expected)?;
+        let current=inspect_revision_snapshot(path,expected,&p)?;
         let mut reviewed:Vec<_>=proposal.additions.iter().map(|a|&a.entry).chain(proposal.held_duplicates.iter()).map(|e|(e.archive.to_lowercase(),e)).collect();
         // Preserve the original stable natural archive-name ordering.
         reviewed.sort_by(|(ka,a),(kb,b)|natural_cmp_folded(&a.archive,&b.archive,ka,kb));
@@ -560,6 +567,21 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
 mod tests{
     use super::*;
     fn put(root:&Path,name:&str,data:&[u8]){std::fs::write(root.join(name),data).unwrap();}
+    #[test]
+    fn refresh_snapshot_reuse_preserves_report_and_revision_guard(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("source");std::fs::create_dir(&root).unwrap();
+        put(&root,"one.bin",b"1");
+        let mut p=Project::default();p.sources=vec![root.clone()];p.refreshable_sources=vec![root.clone()];
+        p.inventory=Some(scan(&p.sources,&ScanOptions::default()).unwrap());
+        p.plan=Some(plan_mixed(&p.inventory.as_ref().unwrap().files,&p.capacities,p.reserve,p.strategy).unwrap());
+        let path=t.path().join("p.json.das");let rev=crate::project::save_new_revision(&path,&p).unwrap();
+        let (snapshot,loaded)=crate::project::load_revision(&path).unwrap();assert_eq!(rev,loaded);
+        put(&root,"two.bin",b"2");
+        let normal=inspect_saved(&path,&rev).unwrap();
+        let reused=inspect_revision_snapshot(&path,&rev,&snapshot).unwrap();
+        assert_eq!(serde_json::to_value(normal).unwrap(),serde_json::to_value(reused).unwrap());
+        assert!(inspect_revision_snapshot(&path,"wrong revision",&snapshot).is_err());
+    }
     #[test]
     fn compact_refresh_index_matches_reference_classification(){
         // Compare against the original full-entry classification algorithm,
