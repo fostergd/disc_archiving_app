@@ -655,20 +655,27 @@ impl Studio{
     fn media_proposal_workspace(&self)->Option<usize>{
         self.media_proposal.as_ref().map(|p|if p.initial{0}else{13})
     }
+    fn media_proposal_row_count(proposal:&disc_archive::media_append::Proposal)->usize{
+        proposal.additions.len()+proposal.new_discs.len()+proposal.unassigned.len()
+    }
+    fn media_proposal_row(proposal:&disc_archive::media_append::Proposal,index:usize)->Option<String>{
+        let n=proposal.additions.len();let discs=proposal.new_discs.len();
+        if index<n{let a=&proposal.additions[index];Some(format!("Addition: {} | {} bytes",a.entry.archive,a.entry.bytes))}
+        else if index-n<discs{let d=&proposal.new_discs[index-n];Some(format!("New disc: {} | {} files",d.label,d.files.len()))}
+        else{proposal.unassigned.get(index-n-discs).map(|e|format!("Unassigned: {} | {} bytes",e.archive,e.bytes))}
+    }
     fn media_proposal_review_ui(&mut self,ui:&mut egui::Ui)->bool{
             let mut apply_request=false;let mut discard_proposal=false;
             let can_confirm=self.synchronize_media_confirmation();
             if let Some(proposal)=&self.media_proposal{
-                egui::Window::new("Review proposed disc assignments").id(egui::Id::new("media_proposal_window")).resizable(true).show(ui.ctx(),|ui|{
+                let review=|ui:&mut egui::Ui|{
+                    ui.heading("Review proposed disc assignments");
                     ui.strong(format!("{} additions | {} new discs | {} unassigned",proposal.additions.len(),proposal.new_discs.len(),proposal.unassigned.len()));
                     ui.weak("Review the proposed assignments. Nothing is added to the archive until you explicitly apply.");
                     if !can_confirm{ui.colored_label(ui.visuals().warn_fg_color,"Apply unavailable: current saved review or workspace readiness has changed.");}
-                    let n=proposal.additions.len();let discs=proposal.new_discs.len();
-                    egui::ScrollArea::vertical().id_salt("media_proposal_details").max_height(300.).show_rows(ui,24.,n+discs+proposal.unassigned.len(),|ui,range|{
+                    egui::ScrollArea::vertical().id_salt("media_proposal_details").max_height(300.).show_rows(ui,24.,Self::media_proposal_row_count(proposal),|ui,range|{
                         for index in range{
-                            let text=if index<n{proposal.additions[index].entry.archive.clone()}
-                                else if index<n+discs{let d=&proposal.new_discs[index-n];format!("{} | {} files",d.label,d.files.len())}
-                                else{format!("Unassigned: {}",proposal.unassigned[index-n-discs].archive)};
+                            let Some(text)=Self::media_proposal_row(proposal,index)else{continue;};
                             let response=ui.add_sized([ui.available_width(),24.],egui::Label::new(&text).truncate()).on_hover_text(&text);
                             response.context_menu(|ui|{if ui.button("Copy text").clicked(){ui.ctx().copy_text(text.clone());ui.close_menu();}});
                         }
@@ -678,7 +685,10 @@ impl Studio{
                         if ui.add_enabled(can_confirm&&self.media_apply_confirm,primary_button(ui,"Apply reviewed media proposal")).clicked(){apply_request=true;}
                         if ui.add_enabled(self.worker.is_none(),egui::Button::new("Discard proposal")).clicked(){discard_proposal=true;}
                     });
-                });
+                };
+                if proposal.initial{ui.group(review);}else{
+                    egui::Window::new("Review proposed disc assignments").id(egui::Id::new("media_proposal_window")).resizable(true).show(ui.ctx(),review);
+                }
             }
             if discard_proposal{self.discard_media_proposal();apply_request=false;}
         apply_request
@@ -5787,6 +5797,8 @@ mod redesigned_workspace_smoke_tests{
         let mut s=Studio::default();s.project_path=Some(path.clone());s.project_revision=Some(rev.clone());
         s.media_result_stale=false;s.media_connections=vec![c.clone()];s.media_proposal=Some(proposal());
         assert_eq!(s.media_proposal_workspace(),Some(0));assert_eq!(s.next_workspace(),(0,"Review prepared initial archive"));
+        assert_eq!(Studio::media_proposal_row_count(s.media_proposal.as_ref().unwrap()),0);
+        assert!(Studio::media_proposal_row(s.media_proposal.as_ref().unwrap(),0).is_none());
         s.media_proposal.as_mut().unwrap().initial=false;
         assert_eq!(s.media_proposal_workspace(),Some(13));assert_eq!(s.next_workspace(),(13,"Review prepared media proposal"));
         s.media_proposal.as_mut().unwrap().initial=true;
