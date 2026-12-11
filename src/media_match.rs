@@ -33,10 +33,20 @@ pub(crate) fn file_identity(path:&Path)->Result<Option<(u64,u128)>>{
 }
 #[cfg(not(any(windows,unix)))]
 pub(crate) fn file_identity(_path:&Path)->Result<Option<(u64,u128)>>{Ok(None)}
+// Preserve the existing path_key comparison semantics, including lossy
+// conversion and Unicode case folding, while avoiding owned strings for
+// the common ASCII case.
+fn same_path_component(a:&std::ffi::OsStr,b:&std::ffi::OsStr)->bool{
+    let a=a.to_string_lossy();let b=b.to_string_lossy();
+    #[cfg(windows)]{
+        if a.is_ascii()&&b.is_ascii(){a.eq_ignore_ascii_case(&b)}else{a.to_lowercase()==b.to_lowercase()}
+    }
+    #[cfg(not(windows))]{a==b}
+}
 fn within(path:&Path,root:&Path)->bool{
     let mut parts=path.components();
     for component in root.components(){
-        if !parts.next().is_some_and(|p|path_key(Path::new(p.as_os_str()))==path_key(Path::new(component.as_os_str()))){return false;}
+        if !parts.next().is_some_and(|p|same_path_component(p.as_os_str(),component.as_os_str())){return false;}
     }
     true
 }
@@ -175,7 +185,10 @@ pub(crate) fn inspect_many(project:&Path,revision:&str,c:&ConnectionSettings,obs
     }
     let evidence=crate::manual_archive::collect_evidence(project)?;
     let shared_before=collect_shared(shared,&evidence.project)?;
+    #[cfg(test)] let full_batch=ids.len()==crate::media_append::MAX_BATCH;
+    #[cfg(test)] let index_started=std::time::Instant::now();
     let index=review_index(&p,c,&snapshot.review.files,&sizes)?;
+    #[cfg(test)] if full_batch{println!("FULL_BATCH_STAGE stage=filesystem_alias_index elapsed_ms={}",index_started.elapsed().as_millis());}
     let mut matches:HashMap<(u64,String),(usize,usize,usize)>=HashMap::new();
     for row in evidence.rows.iter().chain(shared_before.iter().flat_map(|v|v.rows.iter())){
         if let Some(hash)=&row.entry.sha256{
@@ -186,7 +199,8 @@ pub(crate) fn inspect_many(project:&Path,revision:&str,c:&ConnectionSettings,obs
     for mark in &p.manual_archive{if mark.imported_from.is_some(){if let Some(hash)=&mark.entry.sha256{
         matches.entry((mark.entry.bytes,hash.to_ascii_lowercase())).or_default().2+=1;
     }}}
-    let mut reports=Vec::with_capacity(selected.len());let mut stamps=Vec::new();
+    let mut reports=Vec::with_capacity(selected.len());let mut stamps=Vec::with_capacity(selected.len());
+    #[cfg(test)] let hash_started=std::time::Instant::now();
     for (n,f) in selected.iter().enumerate(){
         progress::checkpoint()?;progress::report("Reviewing media evidence batch",n as u64,Some(selected.len() as u64),progress::Unit::Files);
         let (local,stamp)=checked_file(f)?;let identity=file_identity(&local)?;
@@ -206,11 +220,16 @@ pub(crate) fn inspect_many(project:&Path,revision:&str,c:&ConnectionSettings,obs
         report.confirmed_readbacks=readbacks;report.owner_declarations=declared;report.imported_declarations=imported;report.sha256=hash;
         stamps.push((local,stamp,identity));reports.push(report);
     }
+    #[cfg(test)] if full_batch{println!("FULL_BATCH_STAGE stage=filesystem_hash_and_checks elapsed_ms={}",hash_started.elapsed().as_millis());}
+    #[cfg(test)] let recheck_started=std::time::Instant::now();
     if review_index(&p,c,&snapshot.review.files,&sizes)?!=index{bail!("Media alias or source identity changed during batch review");}
+    #[cfg(test)] if full_batch{println!("FULL_BATCH_STAGE stage=filesystem_alias_recheck elapsed_ms={}",recheck_started.elapsed().as_millis());}
+    #[cfg(test)] let stamps_started=std::time::Instant::now();
     for (f,(path,stamp,identity)) in selected.iter().zip(stamps){
         progress::checkpoint()?;
         if checked_file(f)?!=(path.clone(),stamp)||file_identity(&path)?!=identity{bail!("Mapped source changed during batch review");}
     }
+    #[cfg(test)] if full_batch{println!("FULL_BATCH_STAGE stage=filesystem_selected_recheck elapsed_ms={}",stamps_started.elapsed().as_millis());}
     if crate::manual_archive::collect_evidence(project)?!=evidence||collect_shared(shared,&evidence.project)?!=shared_before{bail!("Archive evidence changed during batch review");}
     // The full snapshot and indexes have passed their exact rechecks.
     // Do not retain them while loading the final observation identity.
@@ -224,6 +243,13 @@ pub(crate) fn inspect_many(project:&Path,revision:&str,c:&ConnectionSettings,obs
 mod tests{
     use super::*;
     use crate::{media::{Service,Mapping},media_api::{Version,Review},media_inventory as inv};
+    #[test]fn component_comparison_matches_existing_path_keys(){
+        for a in ["Media","media","MÉDIA","média","media2","ß","SS"]{
+            for b in ["Media","media","MÉDIA","média","media2","ß","SS"]{
+                assert_eq!(same_path_component(std::ffi::OsStr::new(a),std::ffi::OsStr::new(b)),path_key(Path::new(a))==path_key(Path::new(b)));
+            }
+        }
+    }
     #[test]fn physical_identity_detects_hardlinks_when_available(){
         let t=tempfile::tempdir().unwrap();let a=t.path().join("a.bin");let b=t.path().join("b.bin");let c=t.path().join("c.bin");
         std::fs::write(&a,b"abc").unwrap();std::fs::write(&c,b"abc").unwrap();std::fs::hard_link(&a,&b).unwrap();
