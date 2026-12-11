@@ -2270,6 +2270,17 @@ impl Studio{
         self.detailed_scope_draft_pending()||self.inline_cache.values().any(|cache|cache.rules.as_ref().is_some_and(|rules|!rules.matches_scope(&cache.saved.scope)))
         ||self.library_inline_id.is_some()&&self.media_hierarchy.as_ref().is_some_and(|rules|self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(&self.media_instance)).is_some_and(|c|!rules.matches_scope(&c.scope)))
     }
+    fn cached_scope_pending(&self,id:&str)->bool{
+        self.inline_cache.get(&id.to_ascii_lowercase()).is_some_and(|cache|cache.rules.as_ref().is_some_and(|rules|!rules.matches_scope(&cache.saved.scope)))
+    }
+    // Resolve the conflicting cached draft without leaving or modifying the
+    // detailed editor. This never changes the saved provider or observation.
+    fn discard_conflicting_cached_scope(&mut self)->bool{
+        if self.worker.is_some()||!self.detailed_scope_draft_pending()||!self.cached_scope_pending(&self.media_instance){return false;}
+        let id=self.media_instance.to_ascii_lowercase();
+        self.discard_cached_scope_draft(&id);
+        true
+    }
     fn discard_cached_scope_draft(&mut self,id:&str){
         if self.worker.is_some(){return;}
         // An active inline draft must be stashed before removing its cache.
@@ -3200,6 +3211,11 @@ impl Studio{
             });
             if self.detailed_scope_draft_pending(){
                 ui.strong("Detailed media selection pending. Save or discard before changing providers or project revision.");
+                if self.cached_scope_pending(&self.media_instance){
+                    ui.weak("A separate Library selection for this provider is also pending. Choose which draft to keep; saved selection is unchanged.");
+                    if ui.add_enabled(self.worker.is_none(),egui::Button::new("Keep detailed draft; discard conflicting Library draft")).clicked(){self.discard_conflicting_cached_scope();}
+                }
+                if self.global_selection_dirty{ui.weak("Provider membership changes are pending. Resolve them in Library before saving this selection.");}
                 ui.horizontal_wrapped(|ui|{
                     if ui.add_enabled(self.worker.is_none(),egui::Button::new("Resume detailed selection")).clicked(){self.media_scope_open=true;self.media_config_open=false;}
                     if ui.add_enabled(self.worker.is_none(),egui::Button::new("Discard detailed selection")).clicked(){self.discard_detailed_scope_draft();}
@@ -3471,7 +3487,7 @@ impl Studio{
                     self.media_connections.push(connection);self.global_selection_dirty=false;self.dirty=true;self.media_http=false;self.media_delete=false;self.media_result_stale=true;
                 }
                 }
-                let cached_scope_pending=self.inline_cache.get(&settings.instance.to_ascii_lowercase()).is_some_and(|cache|cache.rules.as_ref().is_some_and(|rules|!rules.matches_scope(&cache.saved.scope)));
+                let cached_scope_pending=self.cached_scope_pending(&settings.instance);
                 let valid_scope=!self.media_scope_empty&&settings.validate().is_ok()&&!cached_scope_pending&&!self.global_selection_dirty;
                 if cached_scope_pending{ui.weak("Apply or discard the cached Library scope before saving a detailed selection.");}
                 if !self.media_config_open&&!valid_scope{ui.label("Choose at least one library or root, or explicitly select All libraries.");}
@@ -4140,7 +4156,7 @@ impl Studio{
                 });
             }
             if let Some(id)=discard_scope{self.discard_cached_scope_draft(&id);}
-            if ui.add_enabled(self.worker.is_none()&&!self.global_selection_dirty&&self.burn_requests.is_empty(),primary_button(ui,"Apply all provider scopes")).clicked(){
+            if ui.add_enabled(self.worker.is_none()&&!self.global_selection_dirty&&!self.detailed_scope_draft_pending()&&self.burn_requests.is_empty(),primary_button(ui,"Apply all provider scopes")).clicked(){
                 if let Err(e)=self.apply_provider_scope_drafts(){self.status=e.to_string();self.status_error=true;}
             }
         }
@@ -4736,6 +4752,28 @@ fn detailed_scope_drafts_survive_close_and_block_transitions(){
     s.discard_detailed_scope_draft();assert!(!s.project_has_unsaved_work());
     s.activate_inline_tree(a.clone());assert_eq!(s.library_inline_id.as_deref(),Some("tv"));
     assert_eq!(s.media_connections,vec![a,b]);
+}
+#[cfg(test)]
+#[test]
+fn conflicting_cached_scope_can_be_discarded_without_losing_detailed_draft(){
+    use disc_archive::media::{ConnectionSettings,Scope,Service};
+    let mut s=Studio::default();
+    let a=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let b=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    s.media_connections=vec![a.clone(),b.clone()];
+    s.activate_inline_tree(a.clone());s.media_hierarchy.as_mut().unwrap().set_parent(1,None,false);s.stash_inline_tree();
+    s.activate_inline_tree(b.clone());s.media_hierarchy.as_mut().unwrap().set_parent(2,None,false);s.stash_inline_tree();
+    s.select_saved_media(a.clone());s.media_hierarchy.as_mut().unwrap().set_parent(3,None,false);
+    let detailed=s.media_hierarchy.clone();
+    assert!(s.cached_scope_pending("TV")&&s.cached_scope_pending("music"));
+    assert!(s.apply_provider_scope_drafts().is_err());
+    assert!(s.discard_conflicting_cached_scope());
+    assert!(!s.cached_scope_pending("tv")&&s.cached_scope_pending("music"));
+    assert_eq!(s.media_hierarchy,detailed);assert!(s.detailed_scope_draft_pending());
+    assert_eq!(s.media_connections,vec![a,b]);assert!(!s.dirty);
+    assert!(!s.discard_conflicting_cached_scope());
+    s.discard_detailed_scope_draft();assert!(!s.detailed_scope_draft_pending());
+    assert!(s.provider_scope_drafts_pending());
 }
 #[cfg(test)]
 #[test]
