@@ -10,33 +10,54 @@ pub struct Request{pub recorder:String,pub image:PathBuf,pub manifest:PathBuf,pu
 /// A matching current plan is mandatory; live history and media checks
 /// remain part of preview and execution. Recorder selection remains explicit.
 pub fn managed_request(image:&Path,plan:&crate::Plan)->Result<Request>{
-    let (receipt,path)=crate::image::load_managed_image(image)?
+    let (receipt,path)=crate::progress::native_read_boundary(||crate::image::load_managed_image(image))??
         .ok_or_else(||anyhow::anyhow!("Image has no managed manifest and receipt"))?;
-    let manifest:crate::image::PreparedDisc=serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&path)?))?;
+    let manifest=read_association_manifest(&path)?;
     crate::image::check_planned_manifest(plan,&manifest)?;
-    crate::image::assignment_receipt(&manifest,&receipt.output,&receipt.sha256)?
+    finish_managed_request(receipt,path,&manifest)
+}
+fn read_association_manifest(path:&Path)->Result<crate::image::PreparedDisc>{
+    crate::progress::native_read_boundary(||->Result<_>{
+        Ok(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?)
+    })?
+}
+fn finish_managed_request(receipt:crate::image::ImageReceipt,path:PathBuf,manifest:&crate::image::PreparedDisc)->Result<Request>{
+    crate::progress::native_read_boundary(||crate::image::assignment_receipt(manifest,&receipt.output,&receipt.sha256))??
         .ok_or_else(||anyhow::anyhow!("Managed image metadata disappeared"))?;
     Ok(Request{recorder:String::new(),image:receipt.output,manifest:path,sha256:receipt.sha256})
+}
+// A validated saved plan has unique disc numbers. Match the specific disc,
+// not a linear scan of the entire plan for each registered image.
+fn request_for_disc(receipt:crate::image::ImageReceipt,path:PathBuf,disc:&crate::Disc,reserve:u64)->Result<Request>{
+    let manifest=read_association_manifest(&path)?;
+    crate::image::validate_manifest(&manifest)?;
+    if receipt.number!=disc.number||!crate::image::matches_planned_disc(disc,reserve,&manifest){bail!("Preparation manifest does not match the saved project disc");}
+    finish_managed_request(receipt,path,&manifest)
 }
 /// Resolve one pending saved-plan disc from its project-owned image
 /// references. Ambiguity requires explicit selection, never a guess.
 pub fn project_disc_request(project:&crate::project::Project,number:usize)->Result<Request>{
+    crate::progress::checkpoint()?;
     project.validate()?;
     let plan=project.plan.as_ref().ok_or_else(||anyhow::anyhow!("Saved project has no plan"))?;
     let d=plan.discs.iter().find(|d|d.number==number).ok_or_else(||anyhow::anyhow!("Disc not in saved plan"))?;
     let link=project.recording_history.as_ref().ok_or_else(||anyhow::anyhow!("Saved project has no linked journal"))?;
     let history=link.snapshot()?;
+    crate::progress::checkpoint()?;
     if !crate::jobs::planned_status(d,plan.reserve,&history.records,false).pending(){bail!("Disc has recording history; inspect journal");}
     let mut matches=Vec::new();
     for path in &project.prepared_images{
-        if let Ok(Some((receipt,_)))=crate::image::load_managed_image(path){
+        crate::progress::checkpoint()?;
+        let found=crate::progress::native_read_boundary(||crate::image::load_managed_image(path))?;
+        if let Ok(Some((receipt,manifest_path)))=found{
             if receipt.number==number&&receipt.label==d.label{
-                if let Ok(request)=managed_request(path,plan){
-                    matches.push(request);
-                }
+                let request=request_for_disc(receipt,manifest_path,d,plan.reserve);
+                crate::progress::checkpoint()?;
+                if let Ok(request)=request{matches.push(request);}
             }
         }
     }
+    crate::progress::checkpoint()?;
     if matches.len()!=1{bail!("Expected one matching prepared project image, found {}; prepare/recover the image or choose it explicitly",matches.len());}
     Ok(matches.remove(0))
 }
@@ -47,20 +68,30 @@ pub struct Readiness{pub discs:Vec<ReadyDisc>,pub unavailable_images:usize}
 /// Inspect saved references once per refresh, never once per rendered frame.
 /// "Ready" means metadata matches, not a freshly verified image or blank medium.
 pub fn project_readiness(project:&crate::project::Project)->Result<Readiness>{
+    crate::progress::checkpoint()?;
     project.validate()?;
     let plan=project.plan.as_ref().ok_or_else(||anyhow::anyhow!("Saved project has no plan"))?;
     let history=project.recording_history.as_ref().ok_or_else(||anyhow::anyhow!("Saved project has no linked journal"))?.snapshot()?;
+    crate::progress::checkpoint()?;
+    let planned:std::collections::HashMap<_,_>=plan.discs.iter().map(|d|(d.number,d)).collect();
     let mut by_disc:std::collections::HashMap<usize,Vec<Request>>=Default::default();
     let mut unavailable_images=0;
     for path in &project.prepared_images{
+        crate::progress::checkpoint()?;
         let found=(||->Result<(usize,Request)>{
-            let (receipt,_)=crate::image::load_managed_image(path)?.ok_or_else(||anyhow::anyhow!("Missing managed metadata"))?;
-            Ok((receipt.number,managed_request(path,plan)?))
+            let (receipt,manifest_path)=crate::progress::native_read_boundary(||crate::image::load_managed_image(path))??
+                .ok_or_else(||anyhow::anyhow!("Missing managed metadata"))?;
+            let number=receipt.number;
+            let disc=planned.get(&number).ok_or_else(||anyhow::anyhow!("Disc not in saved plan"))?;
+            Ok((number,request_for_disc(receipt,manifest_path,disc,plan.reserve)?))
         })();
+        // Never turn cancellation into an unavailable-image warning.
+        crate::progress::checkpoint()?;
         match found{Ok((n,r))=>by_disc.entry(n).or_default().push(r),Err(_)=>unavailable_images+=1}
     }
     let mut discs=Vec::new();
     for d in &plan.discs{
+        crate::progress::checkpoint()?;
         let history_state=crate::jobs::planned_status(d,plan.reserve,&history.records,false);
         let mut matches=by_disc.remove(&d.number).unwrap_or_default();
         let (status,request)=if !history_state.pending(){(history_state.label().to_owned(),None)}
@@ -70,6 +101,7 @@ pub fn project_readiness(project:&crate::project::Project)->Result<Readiness>{
             else{("Pending - prepare or recover image".into(),None)};
         discs.push(ReadyDisc{number:d.number,label:d.label.clone(),files:d.files.len(),status,request});
     }
+    crate::progress::checkpoint()?;
     Ok(Readiness{discs,unavailable_images})
 }
 #[derive(Debug,Serialize)]
@@ -158,6 +190,14 @@ fn execute_inner(requests:Vec<Request>,journal:&Path,link:Option<&crate::jobs::L
 mod tests{
     use super::*;
     fn request(id:&str)->Request{Request{recorder:id.into(),image:"image.iso".into(),manifest:"manifest.json".into(),sha256:"a".repeat(64)}}
+    #[test]fn readiness_and_disc_assignment_preserve_cancellation(){
+        let p=crate::project::Project::default();
+        let flag=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        crate::progress::cancellable(flag,||{
+            assert!(project_readiness(&p).unwrap_err().to_string().contains("cancelled"));
+            assert!(project_disc_request(&p,1).unwrap_err().to_string().contains("cancelled"));
+        });
+    }
     #[test]fn rejects_duplicates_and_missing_confirmation(){
         assert!(validate(&[request("A"),request("a")],"WRITE-ONCE").is_err());
         assert!(validate(&[request("A")],"yes").is_err());
