@@ -916,6 +916,8 @@ impl Studio{
                     self.folder_collapsed.clear();self.folder_visible=(0..rows.len()).collect();self.folder_tree=Some((root,rows));self.status="Folder policy browser loaded; no inventory changed".into();
                 }}
                 Work::ServiceProfile(mut c)=>{
+                    if !self.guard_detailed_scope_transition(){return;}
+                    self.stash_inline_tree();
                     // Import populates a draft only. It never overwrites a project or authorizes HTTP.
                     if let Some(prior)=self.media_connections.iter().find(|v|v.instance==c.instance&&v.service==c.service&&v.base_url==c.base_url){c.scope=prior.scope.clone();}
                     self.media_service=c.service;self.media_instance=c.instance;self.media_url=c.base_url;self.media_mappings=c.mappings.into_iter().map(|m|(m.remote_root,m.local_root.display().to_string())).collect();
@@ -2229,8 +2231,43 @@ impl Studio{
                 }
             }
     }
+    // Detailed edits share the same fields as the inline browser, but are
+    // not in its cache. Compare even invalid intermediate legacy selections.
+    fn detailed_scope_draft_pending(&self)->bool{
+        if self.library_inline_id.is_some(){return false;}
+        let Some(saved)=self.media_connections.iter().find(|c|c.instance==self.media_instance&&c.service==self.media_service&&c.base_url==self.media_url)else{return false;};
+        if let Some(rules)=&self.media_hierarchy{return !rules.matches_scope(&saved.scope);}
+        use disc_archive::media::Scope;
+        if self.media_scope_empty{return true;}
+        if self.media_scope_all{return !saved.scope.is_all();}
+        let roots:Vec<String>=self.media_scope_roots.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect();
+        let Ok(mut parent_ids)=self.media_scope_ids.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::parse::<u64>).collect::<Result<Vec<_>,_>>()else{return true;};
+        parent_ids.sort_unstable();
+        let draft=if self.media_scope_paths.is_empty()&&self.media_scope_excluded.is_empty(){Scope::Selected{roots,parent_ids}}
+        else if self.media_scope_excluded.is_empty(){Scope::Paths{roots,parent_ids,paths:self.media_scope_paths.iter().cloned().collect()}}
+        else{Scope::PathRules{roots,parent_ids,paths:self.media_scope_paths.iter().cloned().collect(),excluded:self.media_scope_excluded.iter().cloned().collect()}};
+        let mut original=saved.scope.clone();
+        match &mut original{
+            Scope::Selected{parent_ids,..}|Scope::Paths{parent_ids,..}|Scope::PathRules{parent_ids,..}=>parent_ids.sort_unstable(),
+            _=>{}
+        }
+        draft!=original
+    }
+    fn guard_detailed_scope_transition(&mut self)->bool{
+        if self.detailed_scope_draft_pending(){
+            self.status="Save or discard the detailed media selection before switching providers. Return to Media managers to resolve the draft.".into();self.status_error=true;return false;
+        }
+        true
+    }
+    fn discard_detailed_scope_draft(&mut self){
+        if self.worker.is_some()||!self.detailed_scope_draft_pending(){return;}
+        if let Some(saved)=self.media_connections.iter().find(|c|c.instance==self.media_instance&&c.service==self.media_service&&c.base_url==self.media_url).cloned(){
+            self.load_scope_draft(&saved.scope);self.media_scope_open=false;
+            self.status="Detailed selection discarded; saved scope unchanged.".into();self.status_error=false;
+        }
+    }
     fn provider_scope_drafts_pending(&self)->bool{
-        self.inline_cache.values().any(|cache|cache.rules.as_ref().is_some_and(|rules|!rules.matches_scope(&cache.saved.scope)))
+        self.detailed_scope_draft_pending()||self.inline_cache.values().any(|cache|cache.rules.as_ref().is_some_and(|rules|!rules.matches_scope(&cache.saved.scope)))
         ||self.library_inline_id.is_some()&&self.media_hierarchy.as_ref().is_some_and(|rules|self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(&self.media_instance)).is_some_and(|c|!rules.matches_scope(&c.scope)))
     }
     fn discard_cached_scope_draft(&mut self,id:&str){
@@ -2247,7 +2284,7 @@ impl Studio{
     }
     fn apply_provider_scope_drafts(&mut self)->anyhow::Result<usize>{
         use disc_archive::media::{validate_connections,validate_http_trust};
-        if self.worker.is_some()||self.global_selection_dirty||!self.burn_requests.is_empty(){anyhow::bail!("Finish provider membership changes and pending work before applying scopes");}
+        if self.worker.is_some()||self.global_selection_dirty||!self.burn_requests.is_empty()||self.detailed_scope_draft_pending(){anyhow::bail!("Finish detailed selection, provider membership changes and pending work before applying scopes");}
         self.stash_inline_tree();
         let mut next=self.media_connections.clone();
         let mut changed_ids=Vec::new();
@@ -3061,6 +3098,7 @@ impl Studio{
     }
     // Selecting a saved service is a local UI operation, not a request or project edit.
     fn select_saved_media(&mut self,c:disc_archive::media::ConnectionSettings){
+        if !self.guard_detailed_scope_transition(){return;}
         // Switching to another workspace/provider must not overwrite an
         // active inline scope. stash_inline_tree takes the ID before saving.
         self.stash_inline_tree();
@@ -3145,16 +3183,23 @@ impl Studio{
                     if ui.selectable_label(active,format!("{} | {}",c.service.label(),c.instance)).clicked(){chosen=Some(c.clone());}
                 }
             });
-            if let Some(c)=chosen{self.select_saved_media(c);self.media_config_open=false;}
+            if let Some(c)=chosen{if self.guard_detailed_scope_transition(){self.select_saved_media(c);self.media_config_open=false;}}
             if self.media_connections.is_empty(){ui.label("No saved service yet. Add a service or import a reusable profile in Service setup.");}
             ui.horizontal_wrapped(|ui|{
                 if ui.selectable_label(!self.media_config_open,"Library & review").clicked(){self.media_config_open=false;self.media_remove_confirm=false;}
-                if ui.selectable_label(self.media_config_open,"Service setup").clicked(){self.media_config_open=true;self.media_scope_open=false;}
-                if ui.button("Add service").clicked(){
+                if ui.selectable_label(self.media_config_open,"Service setup").clicked()&&self.guard_detailed_scope_transition(){self.media_config_open=true;self.media_scope_open=false;}
+                if ui.button("Add service").clicked()&&self.guard_detailed_scope_transition(){
                     self.select_saved_media(ConnectionSettings{instance:String::new(),service:Service::Sonarr,base_url:String::new(),mappings:vec![],scope:disc_archive::media::Scope::All});
                     self.media_config_open=true;
                 }
             });
+            if self.detailed_scope_draft_pending(){
+                ui.strong("Detailed media selection pending. Save or discard before changing providers or project revision.");
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(self.worker.is_none(),egui::Button::new("Resume detailed selection")).clicked(){self.media_scope_open=true;self.media_config_open=false;}
+                    if ui.add_enabled(self.worker.is_none(),egui::Button::new("Discard detailed selection")).clicked(){self.discard_detailed_scope_draft();}
+                });
+            }
             if self.media_config_open{ui.weak("Configuration draft. Selecting another saved service replaces unsaved draft edits; saved settings and archive history are retained.");}
             else if self.media_instance.is_empty(){ui.label("Choose a saved service above to open its last saved inventory or select media.");}
             ui.separator();
@@ -3638,7 +3683,7 @@ impl Studio{
             else if apply_request{
                 self.start_confirmed_media_append(ui.ctx());
             }
-            if let Some(instance)=remove_request{
+            if let Some(instance)=remove_request.filter(|_|!self.provider_scope_drafts_pending()){
                 self.media_connections.retain(|c|c.instance!=instance);self.media_http_trust.retain(|t|t.instance!=instance);
                 self.select_saved_media(ConnectionSettings{instance:String::new(),service:Service::Sonarr,base_url:String::new(),mappings:vec![],scope:disc_archive::media::Scope::All});
                 self.dirty=true;self.global_selection_dirty=false;self.media_config_open=false;self.media_result_status="Settings removed; stored credentials and prior observations retained.".into();
@@ -3675,7 +3720,7 @@ impl Studio{
     }
     fn activate_inline_tree(&mut self,saved:disc_archive::media::ConnectionSettings){
         let id=saved.instance.to_ascii_lowercase();
-        if self.library_inline_id.as_ref()==Some(&id)||self.worker.is_some(){return;}
+        if self.library_inline_id.as_ref()==Some(&id)||self.worker.is_some()||!self.guard_detailed_scope_transition(){return;}
         self.stash_inline_tree();
         self.select_saved_media(saved.clone());
         self.media_config_open=false;
@@ -4067,6 +4112,10 @@ impl Studio{
                     }
                 }else{self.picker_focus=None;}
             }
+        }
+        if self.detailed_scope_draft_pending(){
+            ui.strong("Detailed media selection pending");
+            if ui.button("Return to detailed selection").clicked(){self.tab=13;self.media_config_open=false;self.media_scope_open=true;}
         }
         if self.provider_scope_drafts_pending(){
             let pending=self.inline_cache.values().filter(|cache|cache.rules.as_ref().is_some_and(|r|!r.matches_scope(&cache.saved.scope))).count();
@@ -4652,6 +4701,33 @@ fn provider_open_and_transition_preserve_pending_drafts(){
     assert!(s.inline_cache.contains_key("tv")&&s.provider_scope_drafts_pending());
     s.activate_inline_tree(a);
     assert!(s.provider_scope_drafts_pending());
+}
+#[cfg(test)]
+#[test]
+fn detailed_scope_drafts_survive_close_and_block_transitions(){
+    use disc_archive::media::{ConnectionSettings,Scope,Service};
+    let mut s=Studio::default();
+    let a=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::Selected{roots:vec!["/tv".into()],parent_ids:vec![42]},mappings:vec![]};
+    let b=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    s.media_connections=vec![a.clone(),b.clone()];
+    s.select_saved_media(a.clone());
+    assert!(!s.detailed_scope_draft_pending());
+    s.media_scope_open=true;s.media_scope_ids="invalid".into();s.media_scope_open=false;
+    assert!(s.project_has_unsaved_work()&&!s.can_open_saved_project());
+    s.open_saved_project_dialog(&egui::Context::default());
+    assert!(s.worker.is_none()&&s.status_error);
+    s.select_saved_media(b.clone());s.activate_inline_tree(b.clone());
+    assert_eq!(s.media_instance,"tv");assert_eq!(s.media_scope_ids,"invalid");assert!(s.library_inline_id.is_none());
+    s.project_path=Some(PathBuf::from("test.json.das"));s.project_revision=Some("revision".into());
+    assert!(!s.saved_revision_change_allowed());assert!(!s.guard_project_save());
+    s.discard_detailed_scope_draft();assert!(!s.detailed_scope_draft_pending());
+    assert_eq!(s.media_scope_ids,"42");assert!(s.saved_revision_change_allowed());
+    s.select_saved_media(b.clone());s.media_hierarchy.as_mut().unwrap().set_parent(7,None,false);
+    assert!(s.detailed_scope_draft_pending());
+    s.select_saved_media(a.clone());assert_eq!(s.media_instance,"music");
+    s.discard_detailed_scope_draft();assert!(!s.project_has_unsaved_work());
+    s.activate_inline_tree(a.clone());assert_eq!(s.library_inline_id.as_deref(),Some("tv"));
+    assert_eq!(s.media_connections,vec![a,b]);
 }
 #[cfg(test)]
 #[test]
