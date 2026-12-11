@@ -224,7 +224,9 @@ mod tests{
         let project_path=t.path().join("archive.json.das");
         crate::project::create_managed(&project_path,&p).unwrap();
         p=crate::project::load(&project_path).unwrap();
+        p.capacities=vec![100_000_000];p.reserve=plan.reserve;p.strategy=plan.strategy;
         p.plan=Some(plan);p.prepared_images=vec![first.clone()];
+        p.validate().unwrap();
         let one=project_readiness(&p).unwrap();
         assert_eq!(one.discs.len(),1);assert!(one.discs[0].request.is_some());
         assert_eq!(project_disc_request(&p,1).unwrap().image,first);
