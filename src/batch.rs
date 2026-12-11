@@ -190,6 +190,61 @@ fn execute_inner(requests:Vec<Request>,journal:&Path,link:Option<&crate::jobs::L
 mod tests{
     use super::*;
     fn request(id:&str)->Request{Request{recorder:id.into(),image:"image.iso".into(),manifest:"manifest.json".into(),sha256:"a".repeat(64)}}
+    // Synthetic metadata only: these files are deliberately not burnable images.
+    fn association_fixture(root:&Path,name:&str,manifest:&crate::image::PreparedDisc)->PathBuf{
+        let image=root.join(format!("{name}.iso"));
+        std::fs::write(&image,vec![0u8;2048]).unwrap();
+        let image=image.canonicalize().unwrap();
+        let sidecar=crate::file_kind::Kind::Manifest.normalize(&image).unwrap();
+        let mut record=serde_json::to_value(manifest).unwrap();
+        record["managed_image_version"]=serde_json::json!(1);
+        record["image_receipt"]=serde_json::json!({"number":manifest.number,"label":manifest.label,"bytes":2048,"sha256":"a".repeat(64),"filesystem":"UDF 2.01","output":image,"verified_files":manifest.files.len()});
+        std::fs::write(sidecar,serde_json::to_vec(&record).unwrap()).unwrap();
+        image
+    }
+    #[test]fn indexed_association_refuses_wrong_disc_and_preserves_ambiguity(){
+        let t=tempfile::tempdir().unwrap();
+        let source=t.path().join("file.bin");std::fs::write(&source,b"abc").unwrap();
+        let entry=crate::Entry{source:source.canonicalize().unwrap(),archive:"file.bin".into(),bytes:3,sha256:None};
+        let plan=crate::plan_mixed(&[entry],&[100_000_000],0,crate::Strategy::Hybrid).unwrap();
+        let disc=&plan.discs[0];
+        let manifest=crate::image::prepare(&plan,disc.number).unwrap();
+        let first=association_fixture(t.path(),"first",&manifest);
+        let second=association_fixture(t.path(),"second",&manifest);
+        for path in [&first,&second]{
+            let legacy=managed_request(path,&plan).unwrap();
+            let (receipt,sidecar)=crate::image::load_managed_image(path).unwrap().unwrap();
+            let direct=request_for_disc(receipt,sidecar,disc,plan.reserve).unwrap();
+            assert_eq!(serde_json::to_value(legacy).unwrap(),serde_json::to_value(direct).unwrap());
+        }
+        let mut wrong=disc.clone();wrong.number+=1;
+        let (receipt,sidecar)=crate::image::load_managed_image(&first).unwrap().unwrap();
+        assert!(request_for_disc(receipt,sidecar,&wrong,plan.reserve).is_err());
+        let mut p=crate::project::Project::default();
+        let project_path=t.path().join("archive.json.das");
+        crate::project::create_managed(&project_path,&p).unwrap();
+        p=crate::project::load(&project_path).unwrap();
+        p.plan=Some(plan);p.prepared_images=vec![first.clone()];
+        let one=project_readiness(&p).unwrap();
+        assert_eq!(one.discs.len(),1);assert!(one.discs[0].request.is_some());
+        assert_eq!(project_disc_request(&p,1).unwrap().image,first);
+        p.prepared_images.push(second);
+        let ambiguous=project_readiness(&p).unwrap();
+        assert!(ambiguous.discs[0].request.is_none());
+        assert!(ambiguous.discs[0].status.contains("multiple matching"));
+        assert!(project_disc_request(&p,1).unwrap_err().to_string().contains("found 2"));
+    }
+    #[test]fn indexed_disc_lookup_scalability(){
+        let entry=crate::Entry{source:"fixture.bin".into(),archive:"fixture.bin".into(),bytes:1,sha256:None};
+        let plan=crate::plan_mixed(&[entry],&[100_000_000],0,crate::Strategy::Hybrid).unwrap();
+        let mut discs=Vec::with_capacity(44_000);
+        for number in 1..=44_000{let mut d=plan.discs[0].clone();d.number=number;discs.push(d);}
+        let start=std::time::Instant::now();
+        let index:std::collections::HashMap<_,_>=discs.iter().map(|d|(d.number,d)).collect();
+        for number in (1..=44_000).rev(){assert_eq!(index.get(&number).unwrap().number,number);}
+        assert!(index.get(&44_001).is_none());
+        println!("INDEXED_DISC_LOOKUP_MEASUREMENT discs=44000 lookups=44001 elapsed_us={}",start.elapsed().as_micros());
+    }
     #[test]fn readiness_and_disc_assignment_preserve_cancellation(){
         let p=crate::project::Project::default();
         let flag=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
