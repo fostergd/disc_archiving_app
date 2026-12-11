@@ -1078,6 +1078,7 @@ impl Studio{
     // image/recording work simply because the next task is suggested.
     fn next_workspace(&self)->(usize,&'static str){
         if self.initial_source_drafts_pending(){return (0,"Review pending source selections");}
+        if self.combined_hold.is_some(){return (0,"Resolve source review issues");}
         if self.media_proposal.is_some(){return (13,"Review prepared media proposal");}
         if let Some(plan)=&self.plan{
             if self.dirty||self.inventory_stale||!plan.oversized.is_empty()||plan.discs.is_empty(){return (1,"Review disc assignments");}
@@ -5572,6 +5573,17 @@ mod redesigned_workspace_smoke_tests{
         assert!(s.managed_image_target(n).is_some());assert!(s.worker.is_none());
         assert!(s.image_receipt.is_none()&&s.verify_receipt.is_none());
         s.plan.as_mut().unwrap().discs[0].files.clear();assert!(s.managed_image_target(n).is_none());
+    }
+    #[test]
+    fn overview_routes_combined_source_holds_to_library(){
+        let mut s=Studio::default();
+        s.combined_hold=Some(disc_archive::media_append::CombinedHold{revision:"fixture".into(),rows:vec![]});
+        assert_eq!(s.next_workspace(),(0,"Resolve source review issues"));
+        assert!(s.combined_hold.is_some()&&s.worker.is_none()&&!s.dirty);
+        s.global_selection_dirty=true;
+        assert_eq!(s.next_workspace(),(0,"Review pending source selections"));
+        s.global_selection_dirty=false;s.combined_hold=None;
+        assert_eq!(s.next_workspace(),(0,"Select and check sources"));
     }
     #[test]
     fn overview_next_workspace_is_navigation_only(){
