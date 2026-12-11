@@ -3794,10 +3794,11 @@ impl Studio{
         if !self.global_selection_dirty{self.reset_provider_membership();}
         let scope_pending=self.provider_scope_drafts_pending();
         let membership_editable=self.worker.is_none()&&self.burn_requests.is_empty()&&!scope_pending;
+        let reload_allowed=provider_registry_reload_allowed(self.worker.is_some(),!self.burn_requests.is_empty(),self.global_selection_dirty,scope_pending);
         let can_adopt=!self.dirty&&!self.initial_source_drafts_pending()&&self.worker.is_none()&&self.burn_requests.is_empty()&&self.project_revision.is_some()&&self.project_path.is_some();
         ui.horizontal_wrapped(|ui|{
             if ui.button("Configure services").clicked(){self.tab=14;}
-            if ui.add_enabled(!self.global_selection_dirty,egui::Button::new("Reload configured services")).clicked(){self.reload_global_registry();}
+            if ui.add_enabled(reload_allowed,egui::Button::new("Reload configured services")).on_hover_text("Finish pending work and apply or discard provider drafts before reloading configured services.").clicked(){self.reload_global_registry();}
             if ui.add_enabled(!scope_pending&&!self.global_selection_dirty,egui::Button::new("Detailed media observations")).clicked(){self.tab=13;}
         });
         if self.global_registry.is_none(){ui.weak("Global settings unavailable; existing project connections remain visible.");}
@@ -3899,14 +3900,14 @@ impl Studio{
                     }
                     PickerSpan::Provider(id)=>{
                         let (service,name)=&providers[id];
-                        let existing=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(id)).cloned();
+                        let existing=self.media_connections.iter().any(|c|c.instance.eq_ignore_ascii_case(id));
                         let pending=self.inline_cache.get(id).is_some_and(|cache|cache.rules.as_ref().is_some_and(|r|!r.matches_scope(&cache.saved.scope)));
                         let mixed=pending||(self.global_selected.contains(id)&&!self.global_whole.contains(id));
                         let mut checked=!mixed&&self.global_whole.contains(id);
                         ui.push_id(("picker_provider",id),|ui|ui.horizontal(|ui|{
                             ui.set_min_height(26.);ui.add_space(16.);
                             let expanded=self.inline_expanded.contains(id);
-                            if ui.add_enabled(existing.is_some()&&!self.global_selection_dirty&&self.worker.is_none(),egui::Button::new(if expanded{"v"}else{">"}).small()).clicked(){
+                            if ui.add_enabled(existing&&!self.global_selection_dirty&&self.worker.is_none(),egui::Button::new(if expanded{"v"}else{">"}).small()).clicked(){
                                 expand=Some((id.clone(),!expanded));focus=Some(id.clone());
                             }
                             let full=format!("{} | {}",service.label(),name);
@@ -3921,7 +3922,7 @@ impl Studio{
                                 if mixed&&ui.add_enabled(membership_editable,egui::Button::new("Deselect")).clicked(){self.global_selected.remove(id);self.global_whole.remove(id);self.global_selection_dirty=!self.provider_membership_changes().is_empty();ui.close_menu();}
                                 if ui.button("Copy service name").clicked(){ui.ctx().copy_text(name.clone());ui.close_menu();}
                             });
-                            if ui.add_enabled(existing.is_some()&&!self.global_selection_dirty&&self.worker.is_none(),egui::Button::new("Details").small().selected(self.picker_focus.as_ref()==Some(id))).clicked(){focus=Some(id.clone());}
+                            if ui.add_enabled(existing&&!self.global_selection_dirty&&self.worker.is_none(),egui::Button::new("Details").small().selected(self.picker_focus.as_ref()==Some(id))).clicked(){focus=Some(id.clone());}
                         }));
                     }
                     PickerSpan::Media(id,_)=>{
@@ -4581,6 +4582,16 @@ fn provider_group_state_is_explicit_and_ignores_unlisted_providers(){
     assert_eq!(provider_group_selection(expanded.iter(),&selected,&whole,false),(false,true));
     assert!(!selected.contains("new"));assert!(!whole.contains("new"));
     assert_eq!(provider_group_selection(std::iter::empty(),&selected,&whole,false),(false,false));
+}
+fn provider_registry_reload_allowed(worker:bool,recording:bool,membership_pending:bool,scope_pending:bool)->bool{
+    !worker&&!recording&&!membership_pending&&!scope_pending
+}
+#[cfg(test)]
+#[test]
+fn provider_registry_reload_preserves_pending_work(){
+    for mask in 0..16{
+        assert_eq!(provider_registry_reload_allowed(mask&1!=0,mask&2!=0,mask&4!=0,mask&8!=0),mask==0);
+    }
 }
 fn workspace_scroll_reset(last:Option<usize>,next:usize)->bool{last!=Some(next)}
 #[cfg(test)]
