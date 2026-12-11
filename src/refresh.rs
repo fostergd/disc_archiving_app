@@ -376,9 +376,19 @@ pub struct Proposal{
     pub new_discs:Vec<Disc>,
     pub unassigned:Vec<Entry>,
 }
-fn clean_candidates(report:&Report)->Result<Vec<Entry>>{
+fn clean_candidates(report:&Report)->Result<impl Iterator<Item=&Entry>>{
     if !report.history_complete||!report.warnings.is_empty(){bail!("Resolve refresh or history warnings before updating the plan");}
-    Ok(report.rows.iter().filter(|r|r.kind==Kind::New).map(|r|r.entry.clone()).collect())
+    Ok(report.rows.iter().filter(|r|r.kind==Kind::New).map(|r|&r.entry))
+}
+fn reviewed_candidate_metadata_matches<'a,'b>(reviewed:impl Iterator<Item=&'a Entry>,current:impl Iterator<Item=&'b Entry>)->bool{
+    // Live inspection produces metadata-only entries. Retain exact path,
+    // archive and size comparison; reviewed checksums are checked separately.
+    let mut reviewed=reviewed;let mut current=current;
+    loop{match (reviewed.next(),current.next()){
+        (None,None)=>return true,
+        (Some(a),Some(b)) if a.source==b.source&&a.archive==b.archive&&a.bytes==b.bytes&&b.sha256.is_none()=>{},
+        _=>return false,
+    }}
 }
 pub(crate) fn file_stamp(e:&Entry)->Result<std::time::SystemTime>{
     let m=progress::io_boundary(||std::fs::symlink_metadata(&e.source))??;
@@ -474,15 +484,18 @@ pub fn propose_saved(path:&Path,expected:&str,reviewed:&Report)->Result<Proposal
     progress::checkpoint()?;
     let (p,rev)=crate::project::load_revision(path)?;
     if rev!=expected{bail!("Project changed; repeat refresh");}
-    let candidates=clean_candidates(reviewed)?;
-    if candidates.is_empty(){bail!("No candidate additions");}
-    let current=inspect_saved(path,expected)?;
-    if clean_candidates(&current)?!=candidates{bail!("Candidate list changed; repeat refresh");}
+    let mut candidates=clean_candidates(reviewed)?.peekable();
+    if candidates.peek().is_none(){bail!("No candidate additions");}
+    {
+        let current=inspect_saved(path,expected)?;
+        if !clean_candidates(&current)?.eq(clean_candidates(reviewed)?){bail!("Candidate list changed; repeat refresh");}
+    }
     let history=bound_history(&p)?;
     let mut known=known_hashes(&p,&history);
     let mut additions=Vec::new();let mut held_duplicates=Vec::new();
-    for mut e in candidates{
+    for candidate in candidates{
         progress::checkpoint()?;
+        let mut e=candidate.clone();
         let modified=file_stamp(&e)?;
         // Explicit plan review binds content even when initial inventory scanning is metadata-only.
         {
@@ -507,11 +520,13 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
     if proposal.additions.is_empty(){bail!("No reviewed additions");}
     // Re-read live metadata and history. Do not add newly discovered files
     // behind the user's back, even if they fit the same plan.
-    let current=clean_candidates(&inspect_saved(path,expected)?)?;
-    let mut reviewed:Vec<_>=proposal.additions.iter().map(|a|a.entry.clone()).chain(proposal.held_duplicates.iter().cloned()).collect();
-    for e in &mut reviewed{e.sha256=None;}
-    sort_entries(&mut reviewed);
-    if reviewed!=current{bail!("Candidate list changed; repeat refresh");}
+    {
+        let current=inspect_saved(path,expected)?;
+        let mut reviewed:Vec<_>=proposal.additions.iter().map(|a|&a.entry).chain(proposal.held_duplicates.iter()).map(|e|(e.archive.to_lowercase(),e)).collect();
+        // Preserve the original stable natural archive-name ordering.
+        reviewed.sort_by(|(ka,a),(kb,b)|natural_cmp_folded(&a.archive,&b.archive,ka,kb));
+        if !reviewed_candidate_metadata_matches(reviewed.iter().map(|(_,e)|*e),clean_candidates(&current)?){bail!("Candidate list changed; repeat refresh");}
+    }
     let history=bound_history(&p)?;
     let mut hashes=known_hashes(&p,&history);
     for a in &proposal.additions{
@@ -606,6 +621,19 @@ mod tests{
         }
         compact_times.sort_unstable();reference_times.sort_unstable();
         println!("COMPACT_REFRESH_INDEX_COMPARISON identities=44000 evidence_rows=88000 trials=3 compact_median_us={} legacy_median_us={} compact_source_summaries=44000 legacy_owned_entries=88000",compact_times[1],reference_times[1]);
+    }
+    #[test]
+    fn borrowed_candidate_comparison_preserves_metadata_and_order(){
+        let a=Entry{source:PathBuf::from("a"),archive:"file2".into(),bytes:1,sha256:Some("a".repeat(64))};
+        let b=Entry{source:PathBuf::from("b"),archive:"file10".into(),bytes:2,sha256:Some("b".repeat(64))};
+        let mut live=vec![b.clone(),a.clone()];for e in &mut live{e.sha256=None;}sort_entries(&mut live);
+        let mut refs=vec![(b.archive.to_lowercase(),&b),(a.archive.to_lowercase(),&a)];
+        refs.sort_by(|(ka,a),(kb,b)|natural_cmp_folded(&a.archive,&b.archive,ka,kb));
+        assert!(reviewed_candidate_metadata_matches(refs.iter().map(|(_,e)|*e),live.iter()));
+        assert!(!reviewed_candidate_metadata_matches([&b,&a].into_iter(),live.iter()));
+        assert!(!reviewed_candidate_metadata_matches([&a].into_iter(),live.iter()));
+        live[1].bytes=3;assert!(!reviewed_candidate_metadata_matches([&a,&b].into_iter(),live.iter()));
+        live[1].bytes=2;live[1].sha256=b.sha256.clone();assert!(!reviewed_candidate_metadata_matches([&a,&b].into_iter(),live.iter()));
     }
     #[test]
     fn reused_candidate_stamp_rejects_changed_metadata_and_matches_full_hash(){
