@@ -3215,7 +3215,10 @@ impl Studio{
                     ui.weak("A separate Library selection for this provider is also pending. Choose which draft to keep; saved selection is unchanged.");
                     if ui.add_enabled(self.worker.is_none(),egui::Button::new("Keep detailed draft; discard conflicting Library draft")).clicked(){self.discard_conflicting_cached_scope();}
                 }
-                if self.global_selection_dirty{ui.weak("Provider membership changes are pending. Resolve them in Library before saving this selection.");}
+                if self.global_selection_dirty{
+                    ui.weak("Provider membership changes are pending. Save is blocked until the conflict is resolved.");
+                    if ui.add_enabled(self.worker.is_none(),egui::Button::new("Keep detailed draft; discard membership changes")).clicked(){self.discard_conflicting_membership();}
+                }
                 ui.horizontal_wrapped(|ui|{
                     if ui.add_enabled(self.worker.is_none(),egui::Button::new("Resume detailed selection")).clicked(){self.media_scope_open=true;self.media_config_open=false;}
                     if ui.add_enabled(self.worker.is_none(),egui::Button::new("Discard detailed selection")).clicked(){self.discard_detailed_scope_draft();}
@@ -3835,6 +3838,15 @@ impl Studio{
             if !existing.contains_key(id){changes.push((id.clone(),"Add entire service"));}
         }
         changes
+    }
+    // A detailed scope and an unapplied membership change cannot be
+    // committed together. Explicitly discarding membership must preserve
+    // the detailed editor, cached scopes, and the project snapshot.
+    fn discard_conflicting_membership(&mut self)->bool{
+        if self.worker.is_some()||!self.global_selection_dirty||!self.detailed_scope_draft_pending(){return false;}
+        self.reset_provider_membership();
+        self.status="Unapplied provider membership changes discarded; detailed selection retained.".into();self.status_error=false;
+        true
     }
     fn reset_provider_membership(&mut self){
         self.global_selected=self.media_connections.iter().map(|c|c.instance.to_ascii_lowercase()).collect();
@@ -4752,6 +4764,27 @@ fn detailed_scope_drafts_survive_close_and_block_transitions(){
     s.discard_detailed_scope_draft();assert!(!s.project_has_unsaved_work());
     s.activate_inline_tree(a.clone());assert_eq!(s.library_inline_id.as_deref(),Some("tv"));
     assert_eq!(s.media_connections,vec![a,b]);
+}
+#[cfg(test)]
+#[test]
+fn conflicting_membership_discard_preserves_scope_and_project(){
+    use disc_archive::media::{ConnectionSettings,Scope,Service};
+    let mut s=Studio::default();
+    let a=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let b=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    s.media_connections=vec![a.clone(),b.clone()];
+    s.activate_inline_tree(b.clone());s.media_hierarchy.as_mut().unwrap().set_parent(2,None,false);s.stash_inline_tree();
+    s.select_saved_media(a.clone());s.media_hierarchy.as_mut().unwrap().set_parent(3,None,false);
+    let detailed=s.media_hierarchy.clone();
+    s.reset_provider_membership();
+    s.global_selected.remove("tv");s.global_whole.remove("tv");s.global_selected.insert("new".into());s.global_selection_dirty=true;
+    assert!(s.apply_provider_membership().is_err());
+    assert!(s.discard_conflicting_membership());
+    assert!(!s.global_selection_dirty&&s.provider_membership_changes().is_empty());
+    assert_eq!(s.media_hierarchy,detailed);assert!(s.detailed_scope_draft_pending());
+    assert!(s.cached_scope_pending("music"));
+    assert_eq!(s.media_connections,vec![a,b]);assert!(!s.dirty);
+    assert!(!s.discard_conflicting_membership());
 }
 #[cfg(test)]
 #[test]
