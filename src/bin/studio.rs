@@ -2240,15 +2240,15 @@ impl Studio{
         use disc_archive::media::Scope;
         if self.media_scope_empty{return true;}
         if self.media_scope_all{return !saved.scope.is_all();}
-        let roots:Vec<String>=self.media_scope_roots.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect();
+        let mut roots:Vec<String>=self.media_scope_roots.lines().map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect();
         let Ok(mut parent_ids)=self.media_scope_ids.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::parse::<u64>).collect::<Result<Vec<_>,_>>()else{return true;};
-        parent_ids.sort_unstable();
+        roots.sort();roots.dedup();parent_ids.sort_unstable();parent_ids.dedup();
         let draft=if self.media_scope_paths.is_empty()&&self.media_scope_excluded.is_empty(){Scope::Selected{roots,parent_ids}}
         else if self.media_scope_excluded.is_empty(){Scope::Paths{roots,parent_ids,paths:self.media_scope_paths.iter().cloned().collect()}}
         else{Scope::PathRules{roots,parent_ids,paths:self.media_scope_paths.iter().cloned().collect(),excluded:self.media_scope_excluded.iter().cloned().collect()}};
         let mut original=saved.scope.clone();
         match &mut original{
-            Scope::Selected{parent_ids,..}|Scope::Paths{parent_ids,..}|Scope::PathRules{parent_ids,..}=>parent_ids.sort_unstable(),
+            Scope::Selected{roots,parent_ids}|Scope::Paths{roots,parent_ids,..}|Scope::PathRules{roots,parent_ids,..}=>{roots.sort();roots.dedup();parent_ids.sort_unstable();parent_ids.dedup();},
             _=>{}
         }
         draft!=original
@@ -3471,11 +3471,13 @@ impl Studio{
                     self.media_connections.push(connection);self.global_selection_dirty=false;self.dirty=true;self.media_http=false;self.media_delete=false;self.media_result_stale=true;
                 }
                 }
-                let valid_scope=!self.media_scope_empty&&settings.validate().is_ok();
+                let cached_scope_pending=self.inline_cache.get(&settings.instance.to_ascii_lowercase()).is_some_and(|cache|cache.rules.as_ref().is_some_and(|rules|!rules.matches_scope(&cache.saved.scope)));
+                let valid_scope=!self.media_scope_empty&&settings.validate().is_ok()&&!cached_scope_pending&&!self.global_selection_dirty;
+                if cached_scope_pending{ui.weak("Apply or discard the cached Library scope before saving a detailed selection.");}
                 if !self.media_config_open&&!valid_scope{ui.label("Choose at least one library or root, or explicitly select All libraries.");}
                 if (!self.media_config_open&&ui.add_enabled(same_connection&&valid_scope&&existing.as_ref().is_some_and(|c|c.scope!=settings.scope),egui::Button::new("Save media selection")).clicked())||save_scope_request&&same_connection&&valid_scope{
                     self.media_connections.retain(|c|!c.instance.eq_ignore_ascii_case(&settings.instance));
-                    self.media_connections.push(settings.clone());self.global_selection_dirty=false;self.dirty=true;self.media_result_stale=true;if save_scope_request{self.media_scope_open=false;}
+                    self.media_connections.push(settings.clone());self.inline_cache.remove(&settings.instance.to_ascii_lowercase());self.load_scope_draft(&settings.scope);self.dirty=true;self.media_result_stale=true;if save_scope_request{self.media_scope_open=false;}
                 }
                 if save_scope_request&&(!same_connection||!valid_scope){self.status="Save a valid service and select a valid scope first".into();self.status_error=true;}
                 let mut trusted=self.media_http_trust.iter().any(|t|t.matches(settings));
@@ -4717,6 +4719,7 @@ fn detailed_scope_drafts_survive_close_and_block_transitions(){
     s.media_connections=vec![a.clone(),b.clone()];
     s.select_saved_media(a.clone());
     assert!(!s.detailed_scope_draft_pending());
+    s.media_scope_roots="/tv\n/tv".into();s.media_scope_ids="42, 42".into();assert!(!s.detailed_scope_draft_pending());
     s.media_scope_open=true;s.media_scope_ids="invalid".into();s.media_scope_open=false;
     assert!(s.project_has_unsaved_work()&&!s.can_open_saved_project());
     s.open_saved_project_dialog(&egui::Context::default());
