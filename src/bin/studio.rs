@@ -3757,6 +3757,16 @@ impl Studio{
             self.media_tree_collapsed=cache.paths;self.media_unified_rows=cache.rows;self.media_result_status=cache.status;
         }
     }
+    // A legacy inspection is a navigation action, not permission to
+    // replace or discard a hierarchy draft prepared in the same frame.
+    fn inspect_inline_legacy_scope(&mut self,id:&str)->bool{
+        if self.worker.is_some()||self.library_inline_id.as_deref()!=Some(id)||self.media_hierarchy.is_some(){return false;}
+        self.stash_inline_tree();
+        self.inline_expanded.remove(id);
+        self.picker_focus=None;
+        self.media_scope_open=true;self.media_config_open=false;self.tab=13;
+        true
+    }
     fn start_distinct_provider_draft(&mut self,entry:&disc_archive::media::RegisteredService)->anyhow::Result<()>{
         let mut draft=entry.connection()?;
         // Require explicit new identity, authorization and credential entry.
@@ -4062,7 +4072,7 @@ impl Studio{
         if let Some((id,open))=expand{
             if open{
                 self.inline_expanded.insert(id.clone());
-                if let Some(c)=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(&id)).cloned(){self.activate_inline_tree(c);self.stash_inline_tree();}
+                if let Some(c)=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(&id)).cloned(){self.activate_inline_tree(c);if self.library_inline_id.as_deref()==Some(id.as_str()){self.stash_inline_tree();}}
             }else{self.inline_expanded.remove(&id);}
         }
         if let Some((id,parent))=branch_request{
@@ -4269,7 +4279,7 @@ impl Studio{
                 }
             }
             if ui.button("Start replacement hierarchical draft").on_hover_text("This starts an empty replacement, not a conversion. Existing observations and archive assignments remain unchanged.").clicked(){self.media_hierarchy=Some(HierarchyRules::new(false));}
-            if ui.button("Inspect legacy selection").clicked(){self.inline_expanded.remove(&id);self.inline_cache.remove(&id);self.library_inline_id=None;self.media_scope_open=true;self.tab=13;return;}
+            if ui.add_enabled(self.worker.is_none()&&self.media_hierarchy.is_none(),egui::Button::new("Inspect legacy selection")).clicked()&&self.inspect_inline_legacy_scope(&id){return;}
         }
         if let Some(rules)=self.media_hierarchy.as_mut(){
             let mixed=!rules.uniform();let mut all=rules.all&&!mixed;
@@ -4768,6 +4778,27 @@ fn detailed_scope_drafts_survive_close_and_block_transitions(){
     s.discard_detailed_scope_draft();assert!(!s.project_has_unsaved_work());
     s.activate_inline_tree(a.clone());assert_eq!(s.library_inline_id.as_deref(),Some("tv"));
     assert_eq!(s.media_connections,vec![a,b]);
+}
+#[cfg(test)]
+#[test]
+fn legacy_inspection_preserves_replacement_drafts_and_cached_browse(){
+    use disc_archive::media::{ConnectionSettings,Scope,Service,HierarchyRules};
+    let mut s=Studio::default();
+    let a=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::Selected{roots:vec!["/tv".into()],parent_ids:vec![42]},mappings:vec![]};
+    s.media_connections=vec![a.clone()];
+    s.activate_inline_tree(a.clone());
+    assert!(s.media_hierarchy.is_none());
+    assert!(!s.inspect_inline_legacy_scope("other"));
+    s.media_hierarchy=Some(HierarchyRules::new(false));
+    assert!(!s.inspect_inline_legacy_scope("tv"));
+    assert!(s.media_hierarchy.is_some());
+    assert_eq!(s.library_inline_id.as_deref(),Some("tv"));
+    s.discard_cached_scope_draft("tv");
+    s.activate_inline_tree(a.clone());
+    assert!(s.inspect_inline_legacy_scope("tv"));
+    assert!(s.library_inline_id.is_none()&&s.inline_cache.contains_key("tv"));
+    assert!(s.media_scope_open&&s.tab==13);
+    assert_eq!(s.media_connections,vec![a]);assert!(!s.dirty);
 }
 #[cfg(test)]
 #[test]
