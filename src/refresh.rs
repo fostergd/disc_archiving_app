@@ -195,24 +195,33 @@ fn overlaps(a:&Path,b:&Path)->bool{
     let a=PathBuf::from(key(a));let b=PathBuf::from(key(b));
     a.starts_with(&b)||b.starts_with(&a)
 }
+// Classification only needs normalized identities, size consistency and
+// whether any matching evidence was recorded. Do not duplicate entire
+// inventory/plan entries (including paths and hashes) in the refresh index.
+struct IndexedSource{archive:String,bytes:u64,archive_conflict:bool,size_conflict:bool,recorded:bool}
+struct IndexedArchive{source:String,conflict:bool}
 #[derive(Default)]
-struct Index{by_source:HashMap<String,Vec<(Entry,bool)>>,by_archive:HashMap<String,HashSet<String>>}
+struct Index{by_source:HashMap<String,IndexedSource>,by_archive:HashMap<String,IndexedArchive>}
 impl Index{
-    fn add(&mut self,e:Entry,recorded:bool){
-        let source=key(&e.source);
-        self.by_archive.entry(e.archive.to_lowercase()).or_default().insert(source.clone());
-        self.by_source.entry(source).or_default().push((e,recorded));
+    fn add(&mut self,e:&Entry,recorded:bool){
+        let source=key(&e.source);let archive=e.archive.to_lowercase();
+        self.by_archive.entry(archive.clone()).and_modify(|old|old.conflict|=old.source!=source)
+            .or_insert_with(||IndexedArchive{source:source.clone(),conflict:false});
+        self.by_source.entry(source).and_modify(|old|{
+            old.archive_conflict|=old.archive!=archive;
+            old.size_conflict|=old.bytes!=e.bytes;
+            old.recorded|=recorded;
+        }).or_insert(IndexedSource{archive,bytes:e.bytes,archive_conflict:false,size_conflict:false,recorded});
     }
     fn classify(&self,e:&Entry)->Kind{
-        let source=key(&e.source);
-        let archive=e.archive.to_lowercase();
-        if self.by_archive.get(&archive).is_some_and(|paths|paths.iter().any(|p|p!=&source)){return Kind::Conflict;}
+        let source=key(&e.source);let archive=e.archive.to_lowercase();
+        if self.by_archive.get(&archive).is_some_and(|old|old.conflict||old.source!=source){return Kind::Conflict;}
         match self.by_source.get(&source){
             None=>Kind::New,
             Some(old)=>{
-                if old.iter().any(|(f,_)|f.archive.to_lowercase()!=archive){return Kind::Conflict;}
-                if old.iter().any(|(f,_)|f.bytes!=e.bytes){return Kind::Changed;}
-                if old.iter().any(|(_,recorded)|*recorded){Kind::Recorded}else{Kind::Known}
+                if old.archive_conflict||old.archive!=archive{return Kind::Conflict;}
+                if old.size_conflict||old.bytes!=e.bytes{return Kind::Changed;}
+                if old.recorded{Kind::Recorded}else{Kind::Known}
             }
         }
     }
@@ -233,8 +242,8 @@ pub fn inspect(p:&Project)->Result<Report>{
     if !inventory.errors.is_empty(){bail!("Resolve initial scan errors before refreshing");}
     let mut report=Report{rows:vec![],warnings:vec![],history_complete:false};
     let mut index=Index::default();
-    for f in &inventory.files{progress::checkpoint()?;index.add(f.clone(),false);}
-    if let Some(plan)=&p.plan{for f in plan.discs.iter().flat_map(|d|&d.files).chain(&plan.oversized){progress::checkpoint()?;index.add(f.clone(),false);}}
+    for f in &inventory.files{progress::checkpoint()?;index.add(f,false);}
+    if let Some(plan)=&p.plan{for f in plan.discs.iter().flat_map(|d|&d.files).chain(&plan.oversized){progress::checkpoint()?;index.add(f,false);}}
     let mut uncertain=Index::default();
     match p.recording_history.as_ref().map(|l|l.snapshot()){
         Some(Ok(snapshot))=>{
@@ -246,7 +255,7 @@ pub fn inspect(p:&Project)->Result<Report>{
                     for f in m.files{
                         progress::checkpoint()?;
                         let e=Entry{source:f.source,archive:f.archive,bytes:f.bytes,sha256:Some(f.sha256)};
-                        if r.job.state=="written_unverified"{index.add(e,true);}else{uncertain.add(e,false);}
+                        if r.job.state=="written_unverified"{index.add(&e,true);}else{uncertain.add(&e,false);}
                     }
                 }else{report.history_complete=false;report.warnings.push("A recording attempt lacks its manifest; review history before applying any additions".into());}
             }
@@ -536,6 +545,37 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
 mod tests{
     use super::*;
     fn put(root:&Path,name:&str,data:&[u8]){std::fs::write(root.join(name),data).unwrap();}
+    #[test]
+    fn compact_refresh_index_matches_reference_classification(){
+        // Compare against the original full-entry classification algorithm,
+        // including conflicting evidence, duplicates and insertion order.
+        let entry=|source:&str,archive:&str,bytes:u64|Entry{source:PathBuf::from(source),archive:archive.into(),bytes,sha256:Some("a".repeat(64))};
+        let mut evidence=vec![(entry("one","A.bin",1),false),(entry("one","a.BIN",1),true),(entry("two","B.bin",2),false),(entry("two","B.bin",3),false),(entry("three","C.bin",3),false),(entry("three","D.bin",3),true),(entry("four","E.bin",4),false),(entry("five","e.BIN",4),false)];
+        let reference=|rows:&[(Entry,bool)],e:&Entry|{
+            let source=key(&e.source);let archive=e.archive.to_lowercase();
+            if rows.iter().any(|(f,_)|f.archive.to_lowercase()==archive&&key(&f.source)!=source){return Kind::Conflict;}
+            let old:Vec<_>=rows.iter().filter(|(f,_)|key(&f.source)==source).collect();
+            if old.is_empty(){return Kind::New;}
+            if old.iter().any(|(f,_)|f.archive.to_lowercase()!=archive){return Kind::Conflict;}
+            if old.iter().any(|(f,_)|f.bytes!=e.bytes){return Kind::Changed;}
+            if old.iter().any(|(_,recorded)|*recorded){Kind::Recorded}else{Kind::Known}
+        };
+        for _ in 0..2{
+            let mut index=Index::default();for (e,r) in &evidence{index.add(e,*r);}
+            assert_eq!(index.by_source.len(),5);assert_eq!(index.by_archive.len(),5);
+            for source in ["one","two","three","four","five","new"]{
+                for archive in ["A.bin","a.BIN","B.bin","C.bin","D.bin","E.bin","new.bin"]{
+                    for bytes in 1..=5{let e=entry(source,archive,bytes);assert_eq!(index.classify(&e),reference(&evidence,&e));}
+                }
+            }
+            evidence.reverse();
+        }
+        let mut index=Index::default();
+        let start=std::time::Instant::now();
+        for i in 0..44_000{let e=entry(&format!("root/{i}"),&format!("root/{i}.bin"),i);index.add(&e,false);index.add(&e,true);}
+        assert_eq!(index.by_source.len(),44_000);assert_eq!(index.by_archive.len(),44_000);
+        println!("COMPACT_REFRESH_INDEX_MEASUREMENT identities=44000 evidence_rows=88000 elapsed_ms={}",start.elapsed().as_millis());
+    }
     #[test]
     fn reused_candidate_stamp_rejects_changed_metadata_and_matches_full_hash(){
         let t=tempfile::tempdir().unwrap();let path=t.path().join("candidate.bin");std::fs::write(&path,b"abc").unwrap();
