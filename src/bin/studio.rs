@@ -2266,6 +2266,11 @@ impl Studio{
             self.status="Detailed selection discarded; saved scope unchanged.".into();self.status_error=false;
         }
     }
+    // Compute once per tree frame, rather than comparing potentially large
+    // detailed scope rules separately for each visible provider span.
+    fn cached_tree_edits_allowed(&self)->bool{
+        self.worker.is_none()&&!self.global_selection_dirty&&!self.detailed_scope_draft_pending()
+    }
     fn provider_scope_drafts_pending(&self)->bool{
         self.detailed_scope_draft_pending()||self.inline_cache.values().any(|cache|cache.rules.as_ref().is_some_and(|rules|!rules.matches_scope(&cache.saved.scope)))
         ||self.library_inline_id.is_some()&&self.media_hierarchy.as_ref().is_some_and(|rules|self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(&self.media_instance)).is_some_and(|c|!rules.matches_scope(&c.scope)))
@@ -3915,6 +3920,7 @@ impl Studio{
         if !self.global_selection_dirty{self.reset_provider_membership();}
         let scope_pending=self.provider_scope_drafts_pending();
         let membership_editable=self.worker.is_none()&&self.burn_requests.is_empty()&&!scope_pending;
+        let cached_tree_editable=self.cached_tree_edits_allowed();
         let reload_allowed=self.registry_reload_allowed();
         let can_adopt=!self.dirty&&!self.initial_source_drafts_pending()&&self.worker.is_none()&&self.burn_requests.is_empty()&&self.project_revision.is_some()&&self.project_path.is_some();
         ui.horizontal_wrapped(|ui|{
@@ -4049,7 +4055,7 @@ impl Studio{
                     }
                     PickerSpan::Media(id,_)=>{
                         let trusted=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(id)).is_some_and(|c|media_action_allowed(c,MediaAction::Discover,self.media_http_trust.iter().any(|t|t.matches(c)),false));
-                        let enabled=self.worker.is_none()&&!self.global_selection_dirty&&!self.detailed_scope_draft_pending();
+                        let enabled=cached_tree_editable&&!self.global_selection_dirty;
                         if let Some(cache)=self.inline_cache.get_mut(id){
                             let mut rebuild=false;
                             for index in visible{
@@ -4782,6 +4788,24 @@ fn detailed_scope_drafts_survive_close_and_block_transitions(){
     s.discard_detailed_scope_draft();assert!(!s.project_has_unsaved_work());
     s.activate_inline_tree(a.clone());assert_eq!(s.library_inline_id.as_deref(),Some("tv"));
     assert_eq!(s.media_connections,vec![a,b]);
+}
+#[cfg(test)]
+#[test]
+fn cached_tree_edit_guard_tracks_pending_detailed_and_membership_drafts(){
+    use disc_archive::media::{ConnectionSettings,Scope,Service};
+    let mut s=Studio::default();
+    let a=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let b=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    s.media_connections=vec![a.clone(),b.clone()];
+    s.activate_inline_tree(b.clone());s.media_hierarchy.as_mut().unwrap().set_parent(2,None,false);s.stash_inline_tree();
+    assert!(s.cached_tree_edits_allowed());
+    s.select_saved_media(a.clone());s.media_hierarchy.as_mut().unwrap().set_parent(3,None,false);
+    assert!(!s.cached_tree_edits_allowed());
+    s.discard_detailed_scope_draft();
+    assert!(s.cached_tree_edits_allowed()&&s.cached_scope_pending("music"));
+    s.global_selection_dirty=true;assert!(!s.cached_tree_edits_allowed());
+    s.reset_provider_membership();assert!(s.cached_tree_edits_allowed());
+    assert_eq!(s.media_connections,vec![a,b]);assert!(!s.dirty);
 }
 #[cfg(test)]
 #[test]
