@@ -4198,6 +4198,15 @@ impl Studio{
             self.stash_inline_tree();self.tab=13;self.run_media_action(ui.ctx(),saved,MediaAction::Load);
         }
     }
+    // Registry mutations may change the meaning of pending project selections.
+    // Check again at the persistence boundary, not only in the widgets.
+    fn persist_global_registry(&mut self,prior:&disc_archive::media::ServiceRegistry,next:disc_archive::media::ServiceRegistry)->anyhow::Result<()>{
+        if !self.registry_reload_allowed(){anyhow::bail!("Finish pending work and apply or discard provider drafts before changing configured services");}
+        let base=Self::registry_base()?;
+        disc_archive::media::ServiceRegistry::save(&base,prior,&next)?;
+        self.global_registry=Some(next);
+        Ok(())
+    }
     fn global_services_ui(&mut self,ui:&mut egui::Ui){
         use disc_archive::media::{ConnectionSettings,Scope,Service,Mapping,RegisteredService,HttpTrust};
         workspace_heading(ui,"APPLICATION SETTINGS","Settings","Application preferences and media services. No project is required.");
@@ -4213,6 +4222,8 @@ impl Studio{
         if !self.global_registry_attempted&&self.registry_reload_allowed(){self.reload_global_registry();}
         if ui.add_enabled(self.registry_reload_allowed(),egui::Button::new("Reload saved connections")).on_hover_text("Finish pending work and apply or discard provider drafts before reloading configured services.").clicked(){self.reload_global_registry();}
         let Some(registry)=self.global_registry.clone() else{ui.label("Service registry unavailable.");return;};
+        let registry_edit_allowed=self.registry_reload_allowed();
+        if !registry_edit_allowed{ui.weak("Finish pending work and apply or discard provider drafts in Library / sources before saving or removing configured services. You can continue editing connection details here.");}
         for entry in &registry.services{
             ui.horizontal_wrapped(|ui|{
                 ui.strong(format!("{} | {}",entry.profile.service.label(),entry.profile.instance));
@@ -4266,7 +4277,7 @@ impl Studio{
             let entry=RegisteredService{profile:disc_archive::media::ServiceProfile::from_connection(c),http_trust:if self.global_http&&c.base_url.starts_with("http://"){Some(HttpTrust::for_connection(c))}else{None}};
             let valid=entry.connection().is_ok();
             let exact_saved=registry.services.contains(&entry);
-            if ui.add_enabled(valid,egui::Button::new("Save connection")).clicked(){save=Some(entry.clone());}
+            if ui.add_enabled(valid&&registry_edit_allowed,egui::Button::new("Save connection")).clicked(){save=Some(entry.clone());}
             ui.strong("API key");
             ui.weak("Stored in Windows Credential Manager for the exact connection. Save the connection before entering or replacing its key.");
             if ui.add_enabled(exact_saved,egui::Button::new("Enter / replace API key")).clicked(){key=Some(c.clone());}
@@ -4274,22 +4285,22 @@ impl Studio{
             ui.collapsing("Remove global connection",|ui|{
                 ui.weak("Removes only this application-wide entry. Existing project snapshots, observations and stored credentials remain.");
                 ui.checkbox(&mut self.global_remove_confirm,"Confirm removal from application settings");
-                if ui.add_enabled(exact_saved&&self.global_remove_confirm,egui::Button::new("Remove connection")).clicked(){remove_global=Some(c.instance.clone());}
+                if ui.add_enabled(exact_saved&&self.global_remove_confirm&&registry_edit_allowed,egui::Button::new("Remove connection")).clicked(){remove_global=Some(c.instance.clone());}
             });
             if ui.add_enabled(exact_saved&&(c.base_url.starts_with("https://")||self.global_http),egui::Button::new("Test connection")).clicked(){test=Some((c.clone(),self.global_http));}
             if ui.button("Close editor").clicked(){cancel=true;}
         }
         if let Some(entry)=save{
             let mut next=registry.clone();let replace=self.global_edit_id.as_ref()==Some(&entry.profile.instance);
-            match next.upsert(entry.clone(),replace).and_then(|_|Self::registry_base().and_then(|base|disc_archive::media::ServiceRegistry::save(&base,&registry,&next))){
-                Ok(())=>{self.global_registry=Some(next);self.global_selection_dirty=false;self.global_edit_id=Some(entry.profile.instance);self.status="Application service saved; existing project settings unchanged. Review mapping update in Library to adopt it.".into();}
+            match next.upsert(entry.clone(),replace).and_then(|_|self.persist_global_registry(&registry,next)){
+                Ok(())=>{self.global_edit_id=Some(entry.profile.instance);self.status="Application service saved; existing project settings unchanged. Review mapping update in Library to adopt it.".into();}
                 Err(e)=>{self.status=format!("Service save failed: {e}");self.status_error=true;}
             }
         }
         if let Some(id)=remove_global{
             let mut next=registry.clone();next.services.retain(|e|!e.profile.instance.eq_ignore_ascii_case(&id));
-            match Self::registry_base().and_then(|base|disc_archive::media::ServiceRegistry::save(&base,&registry,&next)){
-                Ok(())=>{self.global_registry=Some(next);self.global_selection_dirty=false;self.status="Global connection removed; project snapshots and credentials retained.".into();cancel=true;}
+            match self.persist_global_registry(&registry,next){
+                Ok(())=>{self.status="Global connection removed; project snapshots and credentials retained.".into();cancel=true;}
                 Err(e)=>{self.status=format!("Service removal failed: {e}");self.status_error=true;}
             }
         }
@@ -4592,6 +4603,28 @@ fn provider_group_state_is_explicit_and_ignores_unlisted_providers(){
 }
 fn provider_registry_reload_allowed(worker:bool,recording:bool,membership_pending:bool,scope_pending:bool)->bool{
     !worker&&!recording&&!membership_pending&&!scope_pending
+}
+#[cfg(test)]
+#[test]
+fn provider_registry_mutation_preserves_pending_work(){
+    use disc_archive::media::{ConnectionSettings,Scope,Service,ServiceRegistry};
+    let mut s=Studio::default();
+    let prior=ServiceRegistry::default();
+    s.global_registry=Some(prior.clone());
+    s.global_selected.insert("pending".into());s.global_whole.insert("pending".into());s.global_selection_dirty=true;
+    assert!(s.persist_global_registry(&prior,prior.clone()).unwrap_err().to_string().contains("provider drafts"));
+    assert!(s.global_selection_dirty&&s.global_selected.contains("pending")&&s.global_whole.contains("pending"));
+    s.reset_provider_membership();
+    let c=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    s.media_connections=vec![c.clone()];s.reset_provider_membership();s.activate_inline_tree(c.clone());
+    s.media_hierarchy.as_mut().unwrap().set_parent(1,None,false);
+    assert!(s.provider_scope_drafts_pending());
+    assert!(s.persist_global_registry(&prior,prior.clone()).is_err());
+    assert!(s.provider_scope_drafts_pending());assert_eq!(s.media_connections,vec![c]);assert!(!s.dirty);
+    s.stash_inline_tree();s.discard_cached_scope_draft("tv");
+    let (_tx,rx)=std::sync::mpsc::channel();s.worker=Some(rx);
+    assert!(s.persist_global_registry(&prior,prior.clone()).is_err());
+    assert!(s.global_registry.as_ref().unwrap().services.is_empty());
 }
 #[cfg(test)]
 #[test]
