@@ -762,6 +762,17 @@ impl Studio{
     fn project_has_unsaved_work(&self)->bool{
         self.dirty||self.initial_source_drafts_pending()
     }
+    fn can_open_saved_project(&self)->bool{
+        !self.project_has_unsaved_work()&&self.worker.is_none()&&self.plan.is_none()&&self.inventory.is_none()
+    }
+    fn open_saved_project_dialog(&mut self,ctx:&egui::Context){
+        if !self.can_open_saved_project(){
+            self.status="Finish pending work and apply or discard unsaved project selections before opening a project.".into();self.status_error=true;return;
+        }
+        if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){
+            self.spawn(ctx,move||open_project_work(path));
+        }
+    }
     fn guard_project_save(&mut self)->bool{
         if self.initial_source_drafts_pending(){
             self.status="Apply or discard provider selection drafts in Library / sources before saving the project.".into();self.status_error=true;return false;
@@ -1099,12 +1110,7 @@ impl Studio{
                 if ui.add_enabled(new_project,egui::Button::new("Create managed project")).clicked(){self.create_managed_project_dialog(ctx);}
                 let (next,label)=self.next_workspace();
                 if ui.add_enabled(self.worker.is_none(),primary_button(ui,label).min_size(egui::vec2(180.0,40.0))).clicked(){self.tab=next;}
-                let can_open=!self.dirty&&self.plan.is_none()&&self.inventory.is_none();
-                if ui.add_enabled(can_open,egui::Button::new("Open saved project").min_size(egui::vec2(170.0,40.0))).clicked(){
-                    if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){
-                        self.spawn(ctx,move||{open_project_work(path)});
-                    }
-                }
+                if ui.add_enabled(self.can_open_saved_project(),egui::Button::new("Open saved project").min_size(egui::vec2(170.0,40.0))).clicked(){self.open_saved_project_dialog(ctx);}
                 if ui.button("Save project").clicked(){self.save_current_project(ctx);}
                 if ui.button("Save new project revision (Save As)").clicked(){self.save_project_dialog(ctx);}
             });
@@ -2042,7 +2048,7 @@ impl Studio{
     fn manual_archive_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         ui.collapsing("Mark files already archived elsewhere",|ui|{
             ui.label("Owner declarations are not app recordings or verified disc evidence. Fingerprint selected files once; matching versions are excluded from future planning.");
-            let can=self.project_path.is_some()&&self.project_revision.is_some()&&!self.dirty&&!self.inventory_stale&&self.worker.is_none()&&self.burn_requests.is_empty();
+            let can=self.project_path.is_some()&&self.project_revision.is_some()&&!self.project_has_unsaved_work()&&!self.inventory_stale&&self.worker.is_none()&&self.burn_requests.is_empty();
             if editable_field(ui,&mut self.manual_filter,"Filter file or folder name"){self.manual_confirm=false;}
             if editable_field(ui,&mut self.manual_note,"Optional disc/location/reference"){self.manual_confirm=false;}
             let filter=self.manual_filter.trim().to_lowercase();
@@ -3027,7 +3033,7 @@ impl Studio{
         });
     }
     fn media_version_action(&mut self,ctx:&egui::Context,s:disc_archive::media_append::Selection,bind:bool){
-        if self.dirty||self.worker.is_some()||self.media_result_stale||!self.burn_requests.is_empty(){return;}
+        if self.project_has_unsaved_work()||self.worker.is_some()||self.media_result_stale||!self.burn_requests.is_empty(){return;}
         let (Some(path),Some(rev))=(self.project_path.clone(),self.project_revision.clone())else{return;};
         let shared=self.shared_history_path.clone();self.media_version_review=None;self.media_version_proposal=None;self.media_version_confirm=false;
         self.spawn_named(ctx,"Review media source provenance",move||{
@@ -3051,6 +3057,9 @@ impl Studio{
     }
     // Selecting a saved service is a local UI operation, not a request or project edit.
     fn select_saved_media(&mut self,c:disc_archive::media::ConnectionSettings){
+        // Switching to another workspace/provider must not overwrite an
+        // active inline scope. stash_inline_tree takes the ID before saving.
+        self.stash_inline_tree();
         self.library_inline_id=None;
         self.media_service=c.service;self.media_instance=c.instance;self.media_url=c.base_url;
         self.media_mappings=c.mappings.into_iter().map(|m|(m.remote_root,m.local_root.display().to_string())).collect();
@@ -4432,7 +4441,7 @@ impl Studio{
             ui.add_enabled_ui(self.worker.is_none(),|ui|{
                 ui.horizontal_wrapped(|ui|{
                     ui.menu_button("Project",|ui|{
-                    if ui.add_enabled(!self.project_has_unsaved_work()&&self.plan.is_none()&&self.inventory.is_none(),egui::Button::new("Open project")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){self.spawn(ctx,move||{open_project_work(path)});}}
+                    if ui.add_enabled(self.can_open_saved_project(),egui::Button::new("Open project")).clicked(){ui.close_menu();self.open_saved_project_dialog(ctx);}
                     if ui.button("Save project").clicked(){ui.close_menu();self.save_current_project(ctx);}
                 if ui.button("Save new project revision (Save As)").clicked(){ui.close_menu();self.save_project_dialog(ctx);}
                     if ui.button("Close project").clicked(){ui.close_menu();self.tab=5;}
@@ -4618,6 +4627,27 @@ fn provider_group_state_is_explicit_and_ignores_unlisted_providers(){
 }
 fn provider_registry_reload_allowed(worker:bool,recording:bool,membership_pending:bool,scope_pending:bool)->bool{
     !worker&&!recording&&!membership_pending&&!scope_pending
+}
+#[cfg(test)]
+#[test]
+fn provider_open_and_transition_preserve_pending_drafts(){
+    use disc_archive::media::{ConnectionSettings,Scope,Service};
+    let ctx=egui::Context::default();let mut s=Studio::default();
+    assert!(s.can_open_saved_project());
+    s.global_selected.insert("pending".into());s.global_selection_dirty=true;
+    assert!(!s.can_open_saved_project());s.open_saved_project_dialog(&ctx);
+    assert!(s.worker.is_none()&&s.status_error&&s.global_selected.contains("pending"));
+    s.reset_provider_membership();
+    let a=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let b=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    s.media_connections=vec![a.clone(),b.clone()];s.reset_provider_membership();
+    s.activate_inline_tree(a.clone());s.media_hierarchy.as_mut().unwrap().set_parent(1,None,false);
+    assert!(!s.can_open_saved_project());s.open_saved_project_dialog(&ctx);
+    assert!(s.worker.is_none()&&s.provider_scope_drafts_pending());
+    s.select_saved_media(b);
+    assert!(s.inline_cache.contains_key("tv")&&s.provider_scope_drafts_pending());
+    s.activate_inline_tree(a);
+    assert!(s.provider_scope_drafts_pending());
 }
 #[cfg(test)]
 #[test]
