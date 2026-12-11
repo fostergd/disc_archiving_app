@@ -205,13 +205,15 @@ struct Index{by_source:HashMap<String,IndexedSource>,by_archive:HashMap<String,I
 impl Index{
     fn add(&mut self,e:&Entry,recorded:bool){
         let source=key(&e.source);let archive=e.archive.to_lowercase();
-        self.by_archive.entry(archive.clone()).and_modify(|old|old.conflict|=old.source!=source)
-            .or_insert_with(||IndexedArchive{source:source.clone(),conflict:false});
-        self.by_source.entry(source).and_modify(|old|{
+        // Repeated inventory/plan evidence only updates flags. Do not allocate
+        // owned duplicate map keys or summary strings for occupied entries.
+        if let Some(old)=self.by_archive.get_mut(&archive){old.conflict|=old.source!=source;}
+        else{self.by_archive.insert(archive.clone(),IndexedArchive{source:source.clone(),conflict:false});}
+        if let Some(old)=self.by_source.get_mut(&source){
             old.archive_conflict|=old.archive!=archive;
             old.size_conflict|=old.bytes!=e.bytes;
             old.recorded|=recorded;
-        }).or_insert(IndexedSource{archive,bytes:e.bytes,archive_conflict:false,size_conflict:false,recorded});
+        }else{self.by_source.insert(source,IndexedSource{archive,bytes:e.bytes,archive_conflict:false,size_conflict:false,recorded});}
     }
     fn classify(&self,e:&Entry)->Kind{
         let source=key(&e.source);let archive=e.archive.to_lowercase();
@@ -248,6 +250,7 @@ pub fn inspect(p:&Project)->Result<Report>{
     let inventory=p.inventory.as_ref().context("Scan the initial inventory before refreshing")?;
     if !inventory.errors.is_empty(){bail!("Resolve initial scan errors before refreshing");}
     let mut report=Report{rows:vec![],warnings:vec![],history_complete:false};
+    progress::checkpoint()?;
     let mut index=Index::default();
     for f in &inventory.files{progress::checkpoint()?;index.add(f,false);}
     if let Some(plan)=&p.plan{for f in plan.discs.iter().flat_map(|d|&d.files).chain(&plan.oversized){progress::checkpoint()?;index.add(f,false);}}
@@ -567,6 +570,21 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
 mod tests{
     use super::*;
     fn put(root:&Path,name:&str,data:&[u8]){std::fs::write(root.join(name),data).unwrap();}
+    #[test]
+    fn repeated_refresh_evidence_retains_conflict_and_recorded_flags(){
+        let mut index=Index::default();
+        let mut e=Entry{source:"fixture.bin".into(),archive:"Fixture.bin".into(),bytes:3,sha256:None};
+        for _ in 0..1000{index.add(&e,false);}
+        index.add(&e,true);
+        assert_eq!(index.classify(&e),Kind::Recorded);
+        assert_eq!((index.by_source.len(),index.by_archive.len()),(1,1));
+        e.bytes=4;index.add(&e,false);e.bytes=3;
+        assert_eq!(index.classify(&e),Kind::Changed);
+        e.archive="Other.bin".into();index.add(&e,false);
+        assert_eq!(index.classify(&e),Kind::Conflict);
+        e.archive="Fixture.bin".into();
+        assert_eq!(index.classify(&e),Kind::Conflict);
+    }
     #[test]
     fn refresh_snapshot_reuse_preserves_report_and_revision_guard(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("source");std::fs::create_dir(&root).unwrap();
