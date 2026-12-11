@@ -4142,8 +4142,12 @@ impl Studio{
                     }
                     if ui.button("Edit mappings in settings").clicked(){self.open_provider_mapping_editor(c.clone());}
                     if self.tab==0{
-                        self.activate_inline_tree(c);self.inline_provider_ui(ui);
-                        if self.worker.is_none(){self.stash_inline_tree();}
+                        let id=c.instance.to_ascii_lowercase();
+                        self.activate_inline_tree(c);
+                        if self.library_inline_id.as_deref()==Some(id.as_str()){
+                            self.inline_provider_ui(ui);
+                            if self.worker.is_none(){self.stash_inline_tree();}
+                        }
                     }
                 }else{self.picker_focus=None;}
             }
@@ -4244,7 +4248,7 @@ impl Studio{
         let can_browse=self.worker.is_none()&&!self.global_selection_dirty&&media_action_allowed(&saved,MediaAction::Discover,trusted,false);
         ui.horizontal_wrapped(|ui|{
             if ui.add_enabled(can_browse,egui::Button::new(if self.media_library.is_some(){"Reload library"}else{"Discover library"})).clicked(){self.inline_expanded.insert(id.clone());self.run_inline_browse(ui.ctx(),saved.clone(),None);}
-            if ui.button("Discard draft and collapse").clicked(){self.inline_expanded.remove(&id);self.inline_cache.remove(&id);self.picker_focus=None;self.select_saved_media(saved.clone());}
+            if ui.add_enabled(self.worker.is_none(),egui::Button::new("Discard draft and collapse")).clicked(){self.discard_cached_scope_draft(&id);}
         });
         if self.library_inline_id.is_none(){return;}
         if !can_browse{ui.weak("Apply provider selection and authorize the exact endpoint before browsing.");}
@@ -4764,6 +4768,25 @@ fn detailed_scope_drafts_survive_close_and_block_transitions(){
     s.discard_detailed_scope_draft();assert!(!s.project_has_unsaved_work());
     s.activate_inline_tree(a.clone());assert_eq!(s.library_inline_id.as_deref(),Some("tv"));
     assert_eq!(s.media_connections,vec![a,b]);
+}
+#[cfg(test)]
+#[test]
+fn active_inline_discard_does_not_resurrect_scope_or_touch_other_provider(){
+    use disc_archive::media::{ConnectionSettings,Scope,Service};
+    let mut s=Studio::default();
+    let a=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let b=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    s.media_connections=vec![a.clone(),b.clone()];
+    s.activate_inline_tree(b.clone());s.media_hierarchy.as_mut().unwrap().set_parent(2,None,false);s.stash_inline_tree();
+    s.activate_inline_tree(a.clone());s.media_hierarchy.as_mut().unwrap().set_parent(3,None,false);
+    s.inline_expanded.insert("tv".into());s.picker_focus=Some("tv".into());
+    s.discard_cached_scope_draft("tv");
+    assert!(s.library_inline_id.is_none()&&!s.inline_cache.contains_key("tv"));
+    assert!(!s.inline_expanded.contains("tv")&&s.picker_focus.is_none());
+    assert!(s.cached_scope_pending("music"));
+    s.stash_inline_tree();s.activate_inline_tree(a.clone());
+    assert!(s.media_hierarchy.as_ref().unwrap().matches_scope(&a.scope));
+    assert_eq!(s.media_connections,vec![a,b]);assert!(!s.dirty);
 }
 #[cfg(test)]
 #[test]
