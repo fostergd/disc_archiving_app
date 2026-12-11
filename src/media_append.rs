@@ -386,7 +386,10 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
         selections.push(Selection{settings:c.clone(),observation_id:id,file_id});
     }
     drop(p);
+    #[cfg(test)] let review_started=std::time::Instant::now();
     let reviewed=review_selections(project,rev,&selections,shared)?;
+    #[cfg(test)] if total==MAX_BATCH{println!("FULL_BATCH_STAGE stage=checksum_review_and_store elapsed_ms={}",review_started.elapsed().as_millis());}
+    #[cfg(test)] let duplicate_started=std::time::Instant::now();
     selections.sort_by_cached_key(|s|(s.settings.instance.to_ascii_lowercase(),s.observation_id,s.file_id));
     if reviewed.len()!=selections.len(){bail!("Incomplete combined review");}
     // The local content index was captured before retaining media review rows.
@@ -405,7 +408,11 @@ pub fn review_all_saved_scopes(project:&Path,rev:&str,shared:Option<&Path>)->Res
     }
     if !rows.is_empty(){return Ok(CombinedReview::Held(CombinedHold{revision:rev.into(),rows}));}
     drop((metadata,local_hashes,media_hashes));
-    Ok(CombinedReview::Ready(propose_selections_inner(project,rev,std::borrow::Cow::Owned(selections))?))
+    #[cfg(test)] if total==MAX_BATCH{println!("FULL_BATCH_STAGE stage=duplicate_summary elapsed_ms={}",duplicate_started.elapsed().as_millis());}
+    #[cfg(test)] let proposal_started=std::time::Instant::now();
+    let proposal=propose_selections_inner(project,rev,std::borrow::Cow::Owned(selections))?;
+    #[cfg(test)] if total==MAX_BATCH{println!("FULL_BATCH_STAGE stage=proposal_revalidation_and_plan elapsed_ms={}",proposal_started.elapsed().as_millis());}
+    Ok(CombinedReview::Ready(proposal))
 }
 
 pub fn review_selections(project:&Path,rev:&str,selections:&[Selection],shared:Option<&Path>)->Result<Vec<(u64,media_match::MatchReport)>>{
@@ -416,7 +423,7 @@ pub fn review_selections(project:&Path,rev:&str,selections:&[Selection],shared:O
     let mut seen=HashSet::new();
     for s in &ordered{if !seen.insert((s.settings.instance.to_ascii_lowercase(),s.file_id)){bail!("Repeated candidate ID");}}
     drop(seen);
-    let mut reviewed=Vec::new();
+    let mut reviewed=Vec::with_capacity(ordered.len());
     for group in ordered.chunk_by(|a,b|a.settings.instance.eq_ignore_ascii_case(&b.settings.instance)&&a.observation_id==b.observation_id){
         let first=&group[0];
         if group.iter().any(|s|s.settings!=first.settings){bail!("Inconsistent provider selection");}
@@ -463,7 +470,7 @@ fn propose_selections_inner(project:&Path,rev:&str,selections:std::borrow::Cow<'
     let initial=saved.plan.is_none();
     let history=refresh::bound_history(&saved)?;
     let p=planning_base(saved,&history)?;
-    let mut evidence=vec![];let mut additions=vec![];let mut provenance=vec![];
+    let mut evidence=Vec::with_capacity(ordered.len());let mut additions=Vec::with_capacity(ordered.len());let mut provenance=Vec::with_capacity(ordered.len());
     let mut paths=HashSet::new();let mut hashes=HashSet::new();let mut names=HashSet::new();
     let mut physical=HashSet::new();
     let known=refresh::known_hashes(&p,&history);
@@ -537,7 +544,11 @@ pub fn apply_owned(project:&Path,proposal:Proposal)->Result<String>{
 }
 fn apply_inner(project:&Path,proposal:std::borrow::Cow<'_,Proposal>)->Result<String>{
     progress::checkpoint()?;
+    #[cfg(test)] let validation_started=std::time::Instant::now();
     let current=propose_selections(project,&proposal.revision,&proposal.selections)?;
+    #[cfg(test)] let full_batch=current.selections.len()==MAX_BATCH;
+    #[cfg(test)] if full_batch{println!("FULL_BATCH_STAGE stage=apply_proposal_revalidation elapsed_ms={}",validation_started.elapsed().as_millis());}
+    #[cfg(test)] let commit_started=std::time::Instant::now();
     if current.evidence!=proposal.evidence||current.additions!=proposal.additions||current.provenance!=proposal.provenance||current.initial!=proposal.initial||
         current.new_discs!=proposal.new_discs||current.unassigned!=proposal.unassigned{bail!("Reviewed proposal changed; repeat review");}
     // The fresh proposal has been compared in full. It retains the
@@ -568,7 +579,12 @@ fn apply_inner(project:&Path,proposal:std::borrow::Cow<'_,Proposal>)->Result<Str
     sort_entries(&mut inventory.files);
     let plan=p.plan.as_mut().context("Missing plan")?;
     plan.discs.extend(discs);plan.oversized.extend(unassigned);
-    p.validate()?;progress::checkpoint()?;crate::project::save_revision(project,&rev,&p)
+    p.validate()?;progress::checkpoint()?;
+    #[cfg(test)] if full_batch{println!("FULL_BATCH_STAGE stage=apply_reconstruct_and_validate elapsed_ms={}",commit_started.elapsed().as_millis());}
+    #[cfg(test)] let save_started=std::time::Instant::now();
+    let result=crate::project::save_revision(project,&rev,&p);
+    #[cfg(test)] if full_batch{println!("FULL_BATCH_STAGE stage=apply_save_revision elapsed_ms={}",save_started.elapsed().as_millis());}
+    result
 }
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
