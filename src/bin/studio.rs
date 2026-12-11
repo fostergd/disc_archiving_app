@@ -759,7 +759,17 @@ impl Studio{
             Err(e)=>{self.status=format!("{e:#}");self.status_error=true;}
         }
     }
+    fn project_has_unsaved_work(&self)->bool{
+        self.dirty||self.initial_source_drafts_pending()
+    }
+    fn guard_project_save(&mut self)->bool{
+        if self.initial_source_drafts_pending(){
+            self.status="Apply or discard provider selection drafts in Library / sources before saving the project.".into();self.status_error=true;return false;
+        }
+        true
+    }
     fn save_project_dialog(&mut self,ctx:&egui::Context){
+        if !self.guard_project_save(){return;}
         match self.snapshot(){
             Ok(project)=>{
                 let mut dialog=rfd::FileDialog::new().add_filter("Disc Archive project",&["das"]).set_file_name("archive.json.das");
@@ -772,6 +782,7 @@ impl Studio{
         }
     }
     fn save_current_project(&mut self,ctx:&egui::Context){
+        if !self.guard_project_save(){return;}
         let (Some(path),Some(revision))=(self.project_path.clone(),self.project_revision.clone())else{
             self.save_project_dialog(ctx);return;
         };
@@ -791,7 +802,7 @@ impl Studio{
     }
     fn maybe_autosave(&mut self,ctx:&egui::Context){
         // Never start autosave during exit, a worker, or explicit close/review.
-        if !self.dirty||self.worker.is_some()||self.close_prompt||self.exit_authorized
+        if !self.dirty||self.initial_source_drafts_pending()||self.worker.is_some()||self.close_prompt||self.exit_authorized
             ||self.tab==5||self.autosave_blocked||self.project_revision.is_none()
             ||self.burn_confirm||self.verify_confirm||self.reconcile_confirm{
             self.autosave_due=None;return;
@@ -4377,7 +4388,7 @@ impl Studio{
         let initial_tab=self.tab;
         self.poll();
         if ctx.input(|i|i.viewport().close_requested()){
-            if self.dirty||self.worker.is_some(){
+            if self.project_has_unsaved_work()||self.worker.is_some(){
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_prompt=true;
             }else{
@@ -4391,7 +4402,7 @@ impl Studio{
             egui::Window::new("Close application?").collapsible(false).resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO).show(ctx,|ui|{
                     if self.worker.is_some(){ui.label("Work is still running. Wait for it to finish before exiting.");}
-                    else{ui.label("Unsaved project changes will be discarded when the application exits.");}
+                    else{ui.label("Unsaved project changes and unapplied provider selections will be discarded when the application exits.");}
                     if ui.button("Keep working").clicked(){self.close_prompt=false;}
                     if ui.add_enabled(self.worker.is_none(),egui::Button::new("Discard and exit")).clicked(){
                         self.authorize_exit(ctx);
@@ -4414,14 +4425,14 @@ impl Studio{
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     if ui.add_enabled(self.worker.is_none(),egui::Button::new("Settings")).clicked(){self.tab=14;}
-                    if self.dirty{ui.label(egui::RichText::new("Unsaved changes").strong());}
+                    if self.project_has_unsaved_work(){ui.label(egui::RichText::new("Unsaved changes").strong());}
                 });
             });
             ui.add_space(5.0);
             ui.add_enabled_ui(self.worker.is_none(),|ui|{
                 ui.horizontal_wrapped(|ui|{
                     ui.menu_button("Project",|ui|{
-                    if ui.add_enabled(!self.dirty&&self.plan.is_none()&&self.inventory.is_none(),egui::Button::new("Open project")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){self.spawn(ctx,move||{open_project_work(path)});}}
+                    if ui.add_enabled(!self.project_has_unsaved_work()&&self.plan.is_none()&&self.inventory.is_none(),egui::Button::new("Open project")).clicked(){ui.close_menu();if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das","json"]).pick_file(){self.spawn(ctx,move||{open_project_work(path)});}}
                     if ui.button("Save project").clicked(){ui.close_menu();self.save_current_project(ctx);}
                 if ui.button("Save new project revision (Save As)").clicked(){ui.close_menu();self.save_project_dialog(ctx);}
                     if ui.button("Close project").clicked(){ui.close_menu();self.tab=5;}
@@ -4527,8 +4538,12 @@ impl Studio{
                 12=>self.storage_ui(ui),
                 13=>self.media_settings_ui(ui),
                 14=>self.global_services_ui(ui),
-                5=>{ui.heading("Close project");ui.label("Closing the project discards all unsaved project settings, inventory and plan. Saved files, catalogs and journals are not deleted.");if self.dirty{ui.strong("Unsaved changes remain.");if ui.button("Save project").clicked(){self.save_current_project(ctx);}
-                if ui.button("Save new project revision (Save As)").clicked(){self.save_project_dialog(ctx);}}if ui.add_enabled(self.worker.is_none(),egui::Button::new("Confirm close project")).clicked(){*self=Self::default();}if ui.button("Cancel").clicked(){self.tab=11;}},
+                5=>{ui.heading("Close project");ui.label("Closing the project discards unsaved project settings, inventory, plan and unapplied provider selections. Saved files, catalogs and journals are not deleted.");
+                if self.initial_source_drafts_pending(){ui.strong("Provider selection drafts remain unapplied.");if ui.button("Review provider drafts").clicked(){self.tab=0;}}
+                else if self.dirty{ui.strong("Unsaved changes remain.");if ui.button("Save project").clicked(){self.save_current_project(ctx);}
+                if ui.button("Save new project revision (Save As)").clicked(){self.save_project_dialog(ctx);}}
+                let close_label=if self.project_has_unsaved_work(){"Discard unsaved work and close project"}else{"Confirm close project"};
+                if ui.add_enabled(self.worker.is_none(),egui::Button::new(close_label)).clicked(){*self=Self::default();}if ui.button("Cancel").clicked(){self.tab=11;}},
                 _=>{ui.label("Closing disc plan discards unsaved edits.");if ui.button("Confirm close plan").clicked(){self.plan=None;self.selected=None;self.dirty=true;self.tab=0;self.status="Plan closed".into();}if ui.button("Cancel").clicked(){self.tab=1;}}
             });});
         });
@@ -4603,6 +4618,26 @@ fn provider_group_state_is_explicit_and_ignores_unlisted_providers(){
 }
 fn provider_registry_reload_allowed(worker:bool,recording:bool,membership_pending:bool,scope_pending:bool)->bool{
     !worker&&!recording&&!membership_pending&&!scope_pending
+}
+#[cfg(test)]
+#[test]
+fn provider_drafts_block_save_and_count_as_unsaved_work(){
+    let ctx=egui::Context::default();
+    let mut s=Studio::default();
+    s.global_selected.insert("pending".into());s.global_whole.insert("pending".into());s.global_selection_dirty=true;
+    assert!(!s.dirty&&s.project_has_unsaved_work());
+    s.save_current_project(&ctx);assert!(s.status_error&&s.worker.is_none());
+    s.save_project_dialog(&ctx);assert!(s.status_error&&s.worker.is_none());
+    assert!(s.global_selection_dirty&&s.global_selected.contains("pending")&&s.global_whole.contains("pending"));
+    s.dirty=true;s.autosave_due=Some(std::time::Instant::now());
+    s.maybe_autosave(&ctx);assert!(s.autosave_due.is_none()&&s.worker.is_none());
+    s.dirty=false;s.reset_provider_membership();assert!(!s.project_has_unsaved_work());
+    let c=disc_archive::media::ConnectionSettings{instance:"tv".into(),service:disc_archive::media::Service::Sonarr,base_url:"https://example.invalid".into(),scope:disc_archive::media::Scope::All,mappings:vec![]};
+    s.media_connections=vec![c.clone()];s.reset_provider_membership();s.activate_inline_tree(c);
+    s.media_hierarchy.as_mut().unwrap().set_parent(1,None,false);
+    assert!(s.project_has_unsaved_work());s.stash_inline_tree();assert!(s.project_has_unsaved_work());
+    s.save_current_project(&ctx);assert!(s.worker.is_none()&&s.provider_scope_drafts_pending());
+    s.discard_cached_scope_draft("tv");assert!(!s.project_has_unsaved_work());
 }
 #[cfg(test)]
 #[test]
