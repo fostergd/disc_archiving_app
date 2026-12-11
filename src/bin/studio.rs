@@ -3924,6 +3924,7 @@ impl Studio{
         });
         if self.global_registry.is_none(){ui.weak("Global settings unavailable; existing project connections remain visible.");}
         if scope_pending{ui.weak("Review pending scopes together below. Membership changes require applied or discarded scopes.");}
+        if self.detailed_scope_draft_pending(){ui.weak("Tree selection is temporarily read-only while detailed selection is pending. Resume or discard the detailed draft below.");}
         let mut spans=vec![];
         for network in [false,true]{
             spans.push(PickerSpan::LocalGroup(network));
@@ -4048,7 +4049,7 @@ impl Studio{
                     }
                     PickerSpan::Media(id,_)=>{
                         let trusted=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(id)).is_some_and(|c|media_action_allowed(c,MediaAction::Discover,self.media_http_trust.iter().any(|t|t.matches(c)),false));
-                        let enabled=self.worker.is_none()&&!self.global_selection_dirty;
+                        let enabled=self.worker.is_none()&&!self.global_selection_dirty&&!self.detailed_scope_draft_pending();
                         if let Some(cache)=self.inline_cache.get_mut(id){
                             let mut rebuild=false;
                             for index in visible{
@@ -4077,7 +4078,10 @@ impl Studio{
         }
         if let Some((id,parent))=branch_request{
             if let Some(c)=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(&id)).cloned(){
-                self.picker_focus=Some(id);self.activate_inline_tree(c.clone());self.run_inline_browse(ctx,c,Some(parent));
+                self.activate_inline_tree(c.clone());
+                if self.library_inline_id.as_deref()==Some(id.as_str()){
+                    self.picker_focus=Some(id);self.run_inline_browse(ctx,c,Some(parent));
+                }
             }
         }
             if let Some((network,include))=group_change{
