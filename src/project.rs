@@ -217,7 +217,10 @@ pub(crate) fn saved_revision_token(path:&Path)->Result<String>{
     progress::checkpoint()?;
     let meta=progress::io_boundary(||std::fs::symlink_metadata(path))??;
     if redirected(&meta)||!meta.is_file(){bail!("Project must be a regular non-redirected file");}
-    let mut input=progress::io_boundary(||File::open(path))??;
+    let input=progress::io_boundary(||File::open(path))??;
+    streamed_revision_reader(input)
+}
+fn streamed_revision_reader(mut input:impl Read)->Result<String>{
     let mut hash=Sha256::new();let mut chunk=[0u8;64*1024];
     loop{
         let n=progress::io_boundary(||input.read(&mut chunk))??;
@@ -226,6 +229,50 @@ pub(crate) fn saved_revision_token(path:&Path)->Result<String>{
     }
     progress::checkpoint()?;
     Ok(format!("{:x}",hash.finalize()))
+}
+#[cfg(test)]
+#[test]
+fn streamed_revision_cancels_during_read_and_preserves_io_errors(){
+    use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    struct CancelReader{flag:Arc<AtomicBool>,reads:usize}
+    impl Read for CancelReader{
+        fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
+            self.reads+=1;
+            if self.reads==2{
+                self.flag.store(true,Ordering::Relaxed);
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted,"synthetic interrupted read"));
+            }
+            buf.fill(42);Ok(buf.len())
+        }
+    }
+    let flag=Arc::new(AtomicBool::new(false));
+    let mut reader=CancelReader{flag:flag.clone(),reads:0};
+    let err=progress::cancellable(flag,||streamed_revision_reader(&mut reader)).unwrap_err();
+    assert_eq!(reader.reads,2);assert!(err.to_string().contains("cancelled"));
+    struct FailedReader;
+    impl Read for FailedReader{
+        fn read(&mut self,_:&mut [u8])->std::io::Result<usize>{
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"synthetic revision read failure"))
+        }
+    }
+    assert!(streamed_revision_reader(FailedReader).unwrap_err().to_string().contains("synthetic revision read failure"));
+}
+#[cfg(test)]
+#[test]
+fn streamed_revision_rejects_redirected_file(){
+    let t=tempfile::tempdir().unwrap();
+    let path=t.path().join("actual.json.das");let link=t.path().join("linked.json.das");
+    save_new_revision(&path,&Project::default()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&path,&link).unwrap();
+    #[cfg(windows)]
+    if let Err(e)=std::os::windows::fs::symlink_file(&path,&link){
+        if e.raw_os_error()==Some(1314)||e.kind()==std::io::ErrorKind::PermissionDenied{
+            println!("STREAMED_REVISION_REDIRECT_SKIPPED: symlink privilege unavailable");return;
+        }
+        panic!("Could not create test symlink: {}",e);
+    }
+    assert!(saved_revision_token(&link).unwrap_err().to_string().contains("non-redirected"));
 }
 #[cfg(test)]
 #[test]
