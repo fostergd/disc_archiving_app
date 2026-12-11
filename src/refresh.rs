@@ -331,7 +331,7 @@ pub fn inspect(p:&Project)->Result<Report>{
     }
     let mut fresh=Index::default();
     let mut seen=HashSet::new();
-    for f in &candidates{progress::checkpoint()?;fresh.add(f.clone(),false);seen.insert(key(&f.source));}
+    for f in &candidates{progress::checkpoint()?;fresh.add(f,false);seen.insert(key(&f.source));}
     for f in candidates{
         progress::checkpoint()?;
         let kind=if fresh.classify(&f)==Kind::Conflict{Kind::Conflict}
@@ -676,7 +676,7 @@ mod tests{
     fn historical_and_path_collisions_are_not_new(){
         let mut idx=Index::default();
         let e=Entry{source:"file.bin".into(),archive:"folder/file.bin".into(),bytes:3,sha256:Some("a".repeat(64))};
-        idx.add(e.clone(),true);assert_eq!(idx.classify(&e),Kind::Recorded);
+        idx.add(&e,true);assert_eq!(idx.classify(&e),Kind::Recorded);
         let mut changed=e.clone();changed.bytes+=1;assert_eq!(idx.classify(&changed),Kind::Changed);
         let mut alias=e;alias.source="other.bin".into();assert_eq!(idx.classify(&alias),Kind::Conflict);
     }
