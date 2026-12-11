@@ -2268,6 +2268,11 @@ impl Studio{
     }
     // Compute once per tree frame, rather than comparing potentially large
     // detailed scope rules separately for each visible provider span.
+    fn pending_cached_scope_ids(&self)->Vec<String>{
+        let mut ids:Vec<_>=self.inline_cache.iter().filter(|(_,cache)|cache.rules.as_ref().is_some_and(|r|!r.matches_scope(&cache.saved.scope))).map(|(id,_)|id.clone()).collect();
+        ids.sort();
+        ids
+    }
     fn cached_tree_edits_allowed(&self)->bool{
         self.worker.is_none()&&!self.global_selection_dirty&&!self.detailed_scope_draft_pending()
     }
@@ -4177,11 +4182,13 @@ impl Studio{
             if ui.button("Return to detailed selection").clicked(){self.tab=13;self.media_config_open=false;self.media_scope_open=true;}
         }
         if self.provider_scope_drafts_pending(){
-            let pending=self.inline_cache.values().filter(|cache|cache.rules.as_ref().is_some_and(|r|!r.matches_scope(&cache.saved.scope))).count();
+            let pending=self.pending_cached_scope_ids();
             ui.separator();
-            ui.strong(format!("{pending} provider scope draft(s) pending"));
+            if !pending.is_empty(){ui.strong(format!("{} Library provider scope draft(s) pending",pending.len()));}
+            if self.detailed_scope_draft_pending(){ui.weak("Detailed draft must be resolved separately before applying Library scopes.");}
             let mut discard_scope=None;
-            for cache in self.inline_cache.values().filter(|cache|cache.rules.as_ref().is_some_and(|r|!r.matches_scope(&cache.saved.scope))){
+            for id in &pending{
+                let Some(cache)=self.inline_cache.get(id)else{continue;};
                 let mut next=cache.saved.clone();next.scope=cache.rules.as_ref().unwrap().scope();
                 ui.horizontal_wrapped(|ui|{
                     ui.label(&next.instance);
@@ -4192,7 +4199,7 @@ impl Studio{
                 });
             }
             if let Some(id)=discard_scope{self.discard_cached_scope_draft(&id);}
-            if ui.add_enabled(self.worker.is_none()&&!self.global_selection_dirty&&!self.detailed_scope_draft_pending()&&self.burn_requests.is_empty(),primary_button(ui,"Apply all provider scopes")).clicked(){
+            if ui.add_enabled(!pending.is_empty()&&self.worker.is_none()&&!self.global_selection_dirty&&!self.detailed_scope_draft_pending()&&self.burn_requests.is_empty(),primary_button(ui,"Apply all provider scopes")).clicked(){
                 if let Err(e)=self.apply_provider_scope_drafts(){self.status=e.to_string();self.status_error=true;}
             }
         }
@@ -4788,6 +4795,23 @@ fn detailed_scope_drafts_survive_close_and_block_transitions(){
     s.discard_detailed_scope_draft();assert!(!s.project_has_unsaved_work());
     s.activate_inline_tree(a.clone());assert_eq!(s.library_inline_id.as_deref(),Some("tv"));
     assert_eq!(s.media_connections,vec![a,b]);
+}
+#[cfg(test)]
+#[test]
+fn pending_library_scope_summary_is_sorted_and_excludes_detailed_draft(){
+    use disc_archive::media::{ConnectionSettings,Scope,Service};
+    let mut s=Studio::default();
+    let make=|name:&str|ConnectionSettings{instance:name.into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let a=make("zeta");let b=make("alpha");let c=make("middle");
+    s.media_connections=vec![a.clone(),b.clone(),c.clone()];
+    for saved in [&a,&b]{s.activate_inline_tree(saved.clone());s.media_hierarchy.as_mut().unwrap().set_parent(2,None,false);s.stash_inline_tree();}
+    s.select_saved_media(c.clone());s.media_hierarchy.as_mut().unwrap().set_parent(3,None,false);
+    assert!(s.detailed_scope_draft_pending());
+    assert_eq!(s.pending_cached_scope_ids(),vec!["alpha".to_owned(),"zeta".to_owned()]);
+    s.discard_cached_scope_draft("alpha");
+    assert_eq!(s.pending_cached_scope_ids(),vec!["zeta".to_owned()]);
+    assert!(s.detailed_scope_draft_pending());
+    assert_eq!(s.media_connections,vec![a,b,c]);assert!(!s.dirty);
 }
 #[cfg(test)]
 #[test]
