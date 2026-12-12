@@ -51,6 +51,47 @@ fn target(c:&ConnectionSettings)->Result<Vec<u16>>{
     Ok(wide(&format!("DiscArchiveStudio/Media/{:x}",h.finalize())))
 }
 fn success(ok:Bool,msg:&'static str)->Result<()>{if ok==0{bail!("{msg}");}Ok(())}
+#[repr(C)]
+struct DataBlob{len:u32,data:*mut u8}
+#[link(name="crypt32")]
+extern "system"{
+    fn CryptProtectData(input:*const DataBlob,description:*const u16,entropy:*const DataBlob,reserved:Handle,prompt:Handle,flags:u32,out:*mut DataBlob)->Bool;
+    fn CryptUnprotectData(input:*const DataBlob,description:*mut *mut u16,entropy:*const DataBlob,reserved:Handle,prompt:Handle,flags:u32,out:*mut DataBlob)->Bool;
+}
+#[link(name="kernel32")]
+extern "system"{fn LocalFree(p:Handle)->Handle;}
+struct OwnedBlob(DataBlob);
+impl Drop for OwnedBlob{fn drop(&mut self){unsafe{if !self.0.data.is_null(){for i in 0..self.0.len as usize{std::ptr::write_volatile(self.0.data.add(i),0);}LocalFree(self.0.data.cast());}}}}
+fn machine_crypt(c:&ConnectionSettings,bytes:&[u8],protect:bool)->Result<OwnedBlob>{
+    if bytes.is_empty()||bytes.len()>65536{bail!("Invalid machine credential length");}
+    let identity=target(c)?;
+    let entropy=DataBlob{len:(identity.len()*2) as u32,data:identity.as_ptr() as *mut u8};
+    let input=DataBlob{len:bytes.len() as u32,data:bytes.as_ptr() as *mut u8};
+    let mut out=OwnedBlob(DataBlob{len:0,data:null_mut()});
+    let ok=unsafe{if protect{CryptProtectData(&input,null(),&entropy,null_mut(),null_mut(),5,&mut out.0)}else{CryptUnprotectData(&input,null_mut(),&entropy,null_mut(),null_mut(),1,&mut out.0)}};
+    success(ok,"Machine credential encryption or decryption failed")?;
+    if out.0.data.is_null()||out.0.len==0||out.0.len>65536{bail!("Invalid machine credential response");}Ok(out)
+}
+pub fn encrypt_machine_key(c:&ConnectionSettings,key:&ApiKey)->Result<Vec<u8>>{
+    let blob=machine_crypt(c,&key.0,true)?;
+    Ok(unsafe{std::slice::from_raw_parts(blob.0.data,blob.0.len as usize)}.to_vec())
+}
+pub fn decrypt_machine_key(c:&ConnectionSettings,bytes:&[u8])->Result<ApiKey>{
+    let blob=machine_crypt(c,bytes,false)?;
+    let bytes=unsafe{std::slice::from_raw_parts(blob.0.data,blob.0.len as usize)};
+    ApiKey::new(std::str::from_utf8(bytes).context("Invalid machine credential")?)
+}
+#[test]
+fn machine_dpapi_binds_ciphertext_to_endpoint(){
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let key=ApiKey::new("synthetic_fixture_key").unwrap();
+    let encrypted=machine_crypt(&c,&key.0,true).unwrap();
+    let bytes=unsafe{std::slice::from_raw_parts(encrypted.0.data,encrypted.0.len as usize)};
+    assert!(!bytes.windows(key.0.len()).any(|v|v==key.0));
+    let decrypted=machine_crypt(&c,bytes,false).unwrap();
+    assert_eq!(unsafe{std::slice::from_raw_parts(decrypted.0.data,decrypted.0.len as usize)},key.0);
+    let mut wrong=c.clone();wrong.base_url="https://localhost:8990".into();assert!(machine_crypt(&wrong,bytes,false).is_err());
+}
 pub fn store_key(c:&ConnectionSettings,key:&ApiKey)->Result<()>{
     let mut t=target(c)?;let mut user=wide("Disc Archive Studio");
     let value=Credential{flags:0,kind:1,target:t.as_mut_ptr(),comment:null_mut(),last_written:[0;2],

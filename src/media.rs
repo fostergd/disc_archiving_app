@@ -268,6 +268,9 @@ impl ServiceRegistry{
         temp.persist(path).map_err(|e|e.error)?;Ok(())
     }
 }
+#[cfg(windows)]
+#[path="machine_media.rs"]
+pub mod machine;
 fn registry_dir(base:&Path,create:bool)->Result<Option<PathBuf>>{
     if !base.is_absolute(){bail!("Local application data directory must be absolute");}
     let meta=std::fs::symlink_metadata(base)?;
