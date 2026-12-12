@@ -19,7 +19,11 @@ extern "system"{
     fn ConvertSecurityDescriptorToStringSecurityDescriptorW(sd:Ptr,revision:u32,flags:u32,out:*mut *mut u16,len:*mut u32)->i32;
 }
 #[link(name="kernel32")]
-extern "system"{fn LocalFree(p:Ptr)->Ptr;fn CreateDirectoryW(path:*const u16,security:*const SecurityAttributes)->i32;}
+extern "system"{
+    fn LocalFree(p:Ptr)->Ptr;
+    fn CreateDirectoryW(path:*const u16,security:*const SecurityAttributes)->i32;
+    fn CreateFileW(path:*const u16,access:u32,share:u32,security:*const SecurityAttributes,creation:u32,flags:u32,template:Ptr)->Ptr;
+}
 #[repr(C)]
 struct SecurityAttributes{len:u32,descriptor:Ptr,inherit:i32}
 struct Local(Ptr);
@@ -114,6 +118,24 @@ pub(crate) fn protect_new_file(path:&Path)->Result<()>{
     let sd=descriptor(false)?;
     if unsafe{SetFileSecurityW(wide_path(path).as_ptr(),0x80000005,sd.0)}==0{bail!("Cannot protect machine media file; administrator access required");}
     verify_path(path,false)
+}
+// CREATE_NEW and share=0 exclude both older sentinel writers and new
+// handle-backed writers. DELETE_ON_CLOSE is managed by Windows, including
+// abrupt process exit. Apply the protected ACL at creation, not afterward.
+pub(crate) fn open_mutation_lock(dir:&Path)->Result<File>{
+    use std::os::windows::io::FromRawHandle;
+    require_administrator()?;
+    verify_path(dir,true)?;
+    let sd=descriptor(false)?;
+    let attrs=SecurityAttributes{len:std::mem::size_of::<SecurityAttributes>() as u32,descriptor:sd.0,inherit:0};
+    let path=dir.join("services.lock");
+    // GENERIC_READ | GENERIC_WRITE | DELETE, CREATE_NEW,
+    // FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_NORMAL.
+    let handle=unsafe{CreateFileW(wide_path(&path).as_ptr(),0xc0010000,0,&attrs,1,0x04000080,null_mut())};
+    if handle as isize == -1{
+        bail!("Service configuration is locked or inaccessible; close other Studio instances. An older persistent lock requires administrator inspection.");
+    }
+    Ok(unsafe{File::from_raw_handle(handle)})
 }
 pub fn base()->Result<PathBuf>{
     let base=program_data()?;verify_path(&base.join("DiscArchiveStudio"),true)?;Ok(base)

@@ -285,7 +285,7 @@ impl ServiceRegistry{
         #[cfg(windows)]
         if machine_protected{machine::require_administrator()?;machine::verify_path(&base.join("DiscArchiveStudio"),true)?;}
         let dir=registry_dir(base,!machine_protected)?.context("Service registry directory missing")?;
-        let _guard=RegistryMutationLock::acquire(&dir)?;
+        let _guard=RegistryMutationLock::acquire(&dir,machine_protected)?;
         #[cfg(windows)]
         if machine_protected&&Self::load_protected(base)?!=*expected{bail!("Machine service registry changed; reload before saving");}
         if Self::load(base)?!=*expected{bail!("Service registry changed; reload before saving");}
@@ -302,23 +302,31 @@ impl ServiceRegistry{
         Ok(())
     }
 }
-struct RegistryMutationLock(PathBuf,Option<File>);
+struct RegistryMutationLock(Option<PathBuf>,Option<File>);
 impl RegistryMutationLock{
-    fn acquire(dir:&Path)->Result<Self>{
+    fn acquire(dir:&Path,machine_protected:bool)->Result<Self>{
+        #[cfg(windows)]
+        if machine_protected{
+            // Same sentinel name as previous versions: old and new writers
+            // cannot overlap. Only the creator's OS handle removes this file.
+            return Ok(Self(None,Some(machine::open_mutation_lock(dir)?)));
+        }
+        #[cfg(not(windows))]
+        let _=machine_protected;
         let lock=dir.join("services.lock");
         let file=std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).context("Service configuration is locked; inspect before retrying")?;
-        Ok(Self(lock,Some(file)))
+        Ok(Self(Some(lock),Some(file)))
     }
 }
 impl Drop for RegistryMutationLock{
-    fn drop(&mut self){drop(self.1.take());let _=std::fs::remove_file(&self.0);}
+    fn drop(&mut self){drop(self.1.take());if let Some(path)=&self.0{let _=std::fs::remove_file(path);}}
 }
 #[cfg(windows)]
 pub(crate) fn with_machine_service_mutation_at<T>(base:&Path,entry:&RegisteredService,action:impl FnOnce()->Result<T>)->Result<T>{
     machine::require_administrator()?;
     let dir=base.join("DiscArchiveStudio");
     machine::verify_path(&dir,true)?;
-    let _guard=RegistryMutationLock::acquire(&dir)?;
+    let _guard=RegistryMutationLock::acquire(&dir,true)?;
     if !ServiceRegistry::load_protected(base)?.services.contains(entry){bail!("Application connection changed; reload before changing its credential");}
     action()
 }
@@ -348,6 +356,31 @@ fn machine_registry_and_credential_mutations_share_lock_and_reject_stale_entries
     assert!(with_machine_service_mutation_at(base,&entry,||{called=true;Ok(())}).is_err());
     assert!(!called);
     assert!(!base.join("DiscArchiveStudio").join("services.lock").exists());
+}
+#[cfg(all(test,windows))]
+#[test]
+fn machine_mutation_lock_recovers_on_handle_close_without_wrapper_cleanup(){
+    let root=tempfile::tempdir().unwrap();
+    machine::provision_at(root.path()).unwrap();
+    let dir=root.path().join("DiscArchiveStudio");
+    let lock=dir.join("services.lock");
+    let mut guard=RegistryMutationLock::acquire(&dir,true).unwrap();
+    assert!(RegistryMutationLock::acquire(&dir,true).is_err());
+    // A separate thread must also fail while the original handle is held.
+    let other=dir.clone();
+    assert!(std::thread::spawn(move||RegistryMutationLock::acquire(&other,true).is_err()).join().unwrap());
+    // Windows closes the handle on process termination; bypass Rust Drop.
+    drop(guard.1.take());
+    std::mem::forget(guard);
+    assert!(!lock.exists());
+    drop(RegistryMutationLock::acquire(&dir,true).unwrap());
+    assert!(!lock.exists());
+    // Older-version sentinel cannot be safely classified as abandoned.
+    std::fs::write(&lock,b"legacy").unwrap();
+    assert!(RegistryMutationLock::acquire(&dir,true).is_err());
+    assert_eq!(std::fs::read(&lock).unwrap(),b"legacy");
+    std::fs::remove_file(&lock).unwrap();
+    drop(RegistryMutationLock::acquire(&dir,true).unwrap());
 }
 #[cfg(windows)]
 #[path="machine_media.rs"]
