@@ -114,10 +114,58 @@ fn machine_dpapi_binds_ciphertext_to_endpoint(){
     assert_eq!(unsafe{std::slice::from_raw_parts(decrypted.0.data,decrypted.0.len as usize)},key.0);
     let mut wrong=c.clone();wrong.base_url="https://localhost:8990".into();assert!(machine_crypt(&wrong,bytes,false).is_err());
 }
-fn machine_key_path(c:&ConnectionSettings)->Result<PathBuf>{
+fn machine_key_name(c:&ConnectionSettings)->Result<String>{
     let identity=target(c)?;
     let mut hash=Sha256::new();for unit in identity{hash.update(unit.to_le_bytes());}
-    Ok(crate::media::machine::base()?.join("DiscArchiveStudio").join(format!("credential-{:x}.dpapi",hash.finalize())))
+    Ok(format!("credential-{:x}.dpapi",hash.finalize()))
+}
+fn machine_key_path(c:&ConnectionSettings)->Result<PathBuf>{
+    Ok(crate::media::machine::base()?.join("DiscArchiveStudio").join(machine_key_name(c)?))
+}
+/// Explicitly revoke a retained key using the endpoint identity from a
+/// saved project. Never infer that an unregistered key is unused.
+pub fn delete_retained_key(c:&ConnectionSettings)->Result<()>{
+    delete_retained_key_at(&crate::media::machine::base()?,c)
+}
+fn delete_retained_key_at(base:&Path,c:&ConnectionSettings)->Result<()>{
+    let name=machine_key_name(c)?;
+    crate::media::with_machine_registry_lock_at(base,|registry|{
+        for entry in &registry.services{
+            if machine_key_name(&entry.connection()?)?==name{
+                bail!("This credential belongs to a registered endpoint; remove it using its Application settings connection");
+            }
+        }
+        let path=base.join("DiscArchiveStudio").join(&name);
+        // Confirm the ciphertext matches the reviewed endpoint before removal.
+        let _key=load_key_at(&path,c)?;
+        delete_key_at(&path)
+    })
+}
+#[test]
+fn retained_credential_removal_is_explicit_and_rejects_registered_identity(){
+    use crate::media::{RegisteredService,ServiceRegistry};
+    let root=tempfile::tempdir().unwrap();
+    let base=root.path();
+    crate::media::machine::provision_at(base).unwrap();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let key=ApiKey::new("fixture_retained_key").unwrap();
+    let path=base.join("DiscArchiveStudio").join(machine_key_name(&c).unwrap());
+    store_key_at(&path,&c,&key).unwrap();
+    let mut registry=ServiceRegistry::default();
+    registry.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    ServiceRegistry::save_impl(base,&ServiceRegistry::default(),&registry,true).unwrap();
+    let mut alias=c.clone();alias.instance="FIXTURE".into();alias.base_url.push('/');
+    assert!(delete_retained_key_at(base,&alias).is_err());
+    assert_eq!(load_key_at(&path,&c).unwrap().0,key.0);
+    ServiceRegistry::save_impl(base,&registry,&ServiceRegistry::default(),true).unwrap();
+    crate::media::machine::with_standard_token(||assert!(delete_retained_key_at(base,&c).is_err()));
+    assert_eq!(load_key_at(&path,&c).unwrap().0,key.0);
+    crate::media::with_machine_registry_lock_at(base,|_|{
+        assert!(delete_retained_key_at(base,&c).is_err());Ok(())
+    }).unwrap();
+    delete_retained_key_at(base,&c).unwrap();
+    assert!(!path.exists());
+    assert!(delete_retained_key_at(base,&c).is_err());
 }
 pub fn store_key(entry:&crate::media::RegisteredService,key:&ApiKey)->Result<()>{
     let c=entry.connection()?;

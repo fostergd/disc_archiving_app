@@ -4534,6 +4534,27 @@ impl Studio{
                 ui.weak("Copies connection details only. Existing project scope, observation, keys and authorization are not rewritten.");
             });
         }
+        let mut retained_remove=None;
+        if !self.media_connections.is_empty(){
+            ui.collapsing("Retained credentials from this project",|ui|{
+                ui.weak("An old endpoint may still be used by other saved projects. Removing its key revokes future access for every Windows user; no project or archive history is removed. No automatic deletion occurs.");
+                for c in &self.media_connections{
+                    // The backend rechecks canonical credential identity under
+                    // the shared lock, including case and trailing slash aliases.
+                    if registry.services.iter().any(|e|e.profile.service==c.service&&e.profile.instance.eq_ignore_ascii_case(&c.instance)&&e.profile.base_url.trim_end_matches('/')==c.base_url.trim_end_matches('/')){continue;}
+                    ui.push_id(("retained_key",&c.instance,&c.base_url,c.service.label()),|ui|{
+                        ui.label(format!("{} | {} | {}",c.service.label(),c.instance,c.base_url));
+                        let id=ui.id().with("confirmed");
+                        let mut confirmed=ui.ctx().data(|d|d.get_temp::<bool>(id).unwrap_or(false));
+                        ui.checkbox(&mut confirmed,"Confirm revocation for this exact retained endpoint");
+                        if ui.add_enabled(confirmed&&registry_edit_allowed,egui::Button::new("Remove retained key")).clicked(){
+                            retained_remove=Some(c.clone());confirmed=false;
+                        }
+                        ui.ctx().data_mut(|d|d.insert_temp(id,confirmed));
+                    });
+                }
+            });
+        }
         let mut save=None;let mut key=None;let mut test=None;let mut remove_global=None;let mut key_status=None;let mut remove_key=None;let mut cancel=false;
         if let Some(c)=self.global_draft.as_mut(){
             let before=(c.instance.clone(),c.service,c.base_url.clone());
@@ -4594,7 +4615,13 @@ impl Studio{
             }
         }
         if cancel{self.global_draft=None;self.global_edit_id=None;self.global_http=false;self.global_remove_confirm=false;self.global_key_remove_confirm=false;}
-        if let Some(entry)=remove_key{
+        if let Some(c)=retained_remove{
+            if !self.registry_reload_allowed(){self.status="Finish pending work before removing credentials.".into();self.status_error=true;return;}
+            self.spawn_named(ui.ctx(),"Removing retained credential",move||{
+                #[cfg(windows)]{disc_archive::media_api::delete_retained_key(&c)?;Ok(Work::Exported("Retained API key removed; project snapshots unchanged".into()))}
+                #[cfg(not(windows))]{let _=c;anyhow::bail!("Windows machine credential storage is required")}
+            });
+        }else if let Some(entry)=remove_key{
             if !self.registry_reload_allowed(){self.status="Finish pending work before removing credentials.".into();self.status_error=true;return;}
             self.spawn_named(ui.ctx(),"Removing service credential",move||{
                 #[cfg(windows)]{

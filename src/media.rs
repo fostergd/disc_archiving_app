@@ -277,7 +277,7 @@ impl ServiceRegistry{
         let value:Self=serde_json::from_slice(&bytes)?;value.validate()?;Ok(value)
     }
     pub fn save(base:&Path,expected:&Self,next:&Self)->Result<()>{Self::save_impl(base,expected,next,false)}
-    fn save_impl(base:&Path,expected:&Self,next:&Self,machine_protected:bool)->Result<()>{
+    pub(crate) fn save_impl(base:&Path,expected:&Self,next:&Self,machine_protected:bool)->Result<()>{
         use std::io::Write;
         next.validate()?;
         let bytes=serde_json::to_vec_pretty(next)?;
@@ -323,12 +323,19 @@ impl Drop for RegistryMutationLock{
 }
 #[cfg(windows)]
 pub(crate) fn with_machine_service_mutation_at<T>(base:&Path,entry:&RegisteredService,action:impl FnOnce()->Result<T>)->Result<T>{
+    with_machine_registry_lock_at(base,|registry|{
+        if !registry.services.contains(entry){bail!("Application connection changed; reload before changing its credential");}
+        action()
+    })
+}
+#[cfg(windows)]
+pub(crate) fn with_machine_registry_lock_at<T>(base:&Path,action:impl FnOnce(&ServiceRegistry)->Result<T>)->Result<T>{
     machine::require_administrator()?;
     let dir=base.join("DiscArchiveStudio");
     machine::verify_path(&dir,true)?;
     let _guard=RegistryMutationLock::acquire(&dir,true)?;
-    if !ServiceRegistry::load_protected(base)?.services.contains(entry){bail!("Application connection changed; reload before changing its credential");}
-    action()
+    let registry=ServiceRegistry::load_protected(base)?;
+    action(&registry)
 }
 #[cfg(windows)]
 pub(crate) fn with_machine_service_mutation<T>(entry:&RegisteredService,action:impl FnOnce()->Result<T>)->Result<T>{
