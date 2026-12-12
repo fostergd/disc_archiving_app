@@ -237,6 +237,12 @@ impl ServiceRegistry{
         }
         Self::load_impl(base)
     }
+    /// Bind an explicit migration review to both source and destination
+    /// snapshots. Reject changed input instead of silently importing it.
+    pub fn review_legacy_profiles(&self,legacy:&Self)->Result<LegacyMigrationReview>{
+        let next=self.merge_legacy_profiles(legacy)?;
+        Ok(LegacyMigrationReview{prior:self.clone(),legacy:legacy.clone(),next})
+    }
     pub fn merge_legacy_profiles(&self,legacy:&Self)->Result<Self>{
         self.validate()?;legacy.validate()?;
         let mut next=self.clone();
@@ -323,6 +329,22 @@ impl ServiceRegistry{
         Ok(())
     }
 }
+pub struct LegacyMigrationReview{
+    prior:ServiceRegistry,
+    legacy:ServiceRegistry,
+    next:ServiceRegistry,
+}
+impl LegacyMigrationReview{
+    pub fn added(&self)->impl Iterator<Item=&RegisteredService>{
+        self.next.services.iter().filter(|e|!self.prior.services.iter().any(|p|p.profile.instance.eq_ignore_ascii_case(&e.profile.instance)))
+    }
+    pub fn confirm(self,current:&ServiceRegistry,legacy:&ServiceRegistry)->Result<ServiceRegistry>{
+        if current!=&self.prior||legacy!=&self.legacy{
+            bail!("Legacy migration source or destination changed; review again");
+        }
+        Ok(self.next)
+    }
+}
 struct RegistryMutationLock(Option<PathBuf>,Option<File>);
 impl RegistryMutationLock{
     fn acquire(dir:&Path,machine_protected:bool)->Result<Self>{
@@ -361,6 +383,18 @@ pub(crate) fn with_machine_registry_lock_at<T>(base:&Path,action:impl FnOnce(&Se
 #[cfg(windows)]
 pub(crate) fn with_machine_service_mutation<T>(entry:&RegisteredService,action:impl FnOnce()->Result<T>)->Result<T>{
     with_machine_service_mutation_at(&machine::base()?,entry,action)
+}
+#[test]
+fn legacy_migration_review_rejects_changed_source_or_destination(){
+    let prior=ServiceRegistry::default();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let mut legacy=prior.clone();legacy.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    let review=prior.review_legacy_profiles(&legacy).unwrap();
+    assert_eq!(review.added().count(),1);
+    let mut changed=legacy.clone();changed.services[0].profile.base_url="https://localhost:8990".into();
+    assert!(review.confirm(&prior,&changed).is_err());
+    assert!(prior.review_legacy_profiles(&legacy).unwrap().confirm(&legacy,&legacy).is_err());
+    assert_eq!(prior.review_legacy_profiles(&legacy).unwrap().confirm(&prior,&legacy).unwrap(),legacy);
 }
 #[cfg(all(test,windows))]
 #[test]
