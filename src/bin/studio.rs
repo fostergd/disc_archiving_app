@@ -3125,8 +3125,8 @@ impl Studio{
                 #[cfg(windows)]{
                     use disc_archive::media_api as api;
                     let result=match action{
-                        MediaAction::Store=>MediaActionResult::Message(if api::prompt_and_store_key(&c)?{"API key stored for this Windows user and connection"}else{"Credential entry cancelled; previous key unchanged"}),
-                        MediaAction::Delete=>{api::delete_key(&c)?;MediaActionResult::Message("API key removed from Windows Credential Manager")},
+                        MediaAction::Store=>MediaActionResult::Message(if api::prompt_and_store_key(&c)?{"API key stored for this machine and connection"}else{"Credential entry cancelled; previous key unchanged"}),
+                        MediaAction::Delete=>{api::delete_key(&c)?;MediaActionResult::Message("Machine API key removed")},
                         MediaAction::Test=>{
                             let key=api::load_key(&c)?;let mut get=api::WindowsGet::new(&c,key,allow_http)?;
                             MediaActionResult::Version(api::detect(&c,&mut get)?)
@@ -3856,7 +3856,12 @@ impl Studio{
         });
     }
     fn registry_base()->anyhow::Result<PathBuf>{
-        Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(||anyhow::anyhow!("LOCALAPPDATA is unavailable"))?))
+        #[cfg(windows)]{disc_archive::media::machine::base()}
+        #[cfg(not(windows))]{anyhow::bail!("Machine media storage requires Windows")}
+    }
+    fn load_machine_registry()->anyhow::Result<disc_archive::media::ServiceRegistry>{
+        #[cfg(windows)]{disc_archive::media::ServiceRegistry::load_machine()}
+        #[cfg(not(windows))]{anyhow::bail!("Machine media storage requires Windows")}
     }
     fn registry_reload_allowed(&self)->bool{
         provider_registry_reload_allowed(self.worker.is_some(),!self.burn_requests.is_empty(),self.global_selection_dirty,self.provider_scope_drafts_pending())
@@ -3868,7 +3873,7 @@ impl Studio{
             self.status="Finish pending work and apply or discard provider drafts before reloading configured services.".into();self.status_error=true;return;
         }
         self.global_registry_attempted=true;
-        match Self::registry_base().and_then(|base|disc_archive::media::ServiceRegistry::load(&base)){
+        match Self::load_machine_registry(){
             Ok(registry)=>{self.global_registry=Some(registry);self.global_selected.clear();}
             Err(e)=>{self.global_registry=None;self.status=format!("Service registry unavailable: {e}");self.status_error=true;}
         }
@@ -4469,8 +4474,8 @@ impl Studio{
     // Check again at the persistence boundary, not only in the widgets.
     fn persist_global_registry(&mut self,prior:&disc_archive::media::ServiceRegistry,next:disc_archive::media::ServiceRegistry)->anyhow::Result<()>{
         if !self.registry_reload_allowed(){anyhow::bail!("Finish pending work and apply or discard provider drafts before changing configured services");}
-        let base=Self::registry_base()?;
-        disc_archive::media::ServiceRegistry::save(&base,prior,&next)?;
+        #[cfg(windows)]{disc_archive::media::ServiceRegistry::save_machine(prior,&next)?;}
+        #[cfg(not(windows))]{let _=(prior,&next);anyhow::bail!("Machine media storage requires Windows");}
         self.global_registry=Some(next);
         Ok(())
     }
@@ -4484,13 +4489,24 @@ impl Studio{
         });
         if appearance!=previous{apply_theme(ui.ctx(),appearance);}
         ui.separator();ui.heading("Media service connections");
-        ui.weak("Configure services once for this Windows user.");
+        ui.weak("Services and path mappings are shared by all Windows users. Administrator access is required to change them.");
         if self.project_path.is_some()&&ui.button("Return to Library / sources").clicked(){self.settings_open=false;self.tab=0;}
         if !self.global_registry_attempted&&self.registry_reload_allowed(){self.reload_global_registry();}
         if ui.add_enabled(self.registry_reload_allowed(),egui::Button::new("Reload saved connections")).on_hover_text("Finish pending work and apply or discard provider drafts before reloading configured services.").clicked(){self.reload_global_registry();}
-        let Some(registry)=self.global_registry.clone() else{ui.label("Service registry unavailable.");return;};
+        let Some(registry)=self.global_registry.clone() else{
+            ui.label("Machine service registry unavailable. Configure protected storage as administrator.");
+            #[cfg(windows)]
+            if ui.button("Initialize machine service storage").clicked(){
+                match disc_archive::media::machine::provision(){Ok(_)=>self.reload_global_registry(),Err(e)=>{self.status=e.to_string();self.status_error=true;}}
+            }
+            return;
+        };
         let registry_edit_allowed=self.registry_reload_allowed();
         if !registry_edit_allowed{ui.weak("Finish pending work and apply or discard provider drafts in Library / sources before saving or removing configured services. You can continue editing connection details here.");}
+        if ui.add_enabled(registry_edit_allowed,egui::Button::new("Import legacy user service profiles")).on_hover_text("Explicitly copy profiles and mappings only; conflicts reject the whole import. Re-enter keys and review HTTP authorization separately.").clicked(){
+            let result=(||->anyhow::Result<()>{let base=PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(||anyhow::anyhow!("Legacy profile directory unavailable"))?);let legacy=disc_archive::media::ServiceRegistry::load(&base)?;let next=registry.merge_legacy_profiles(&legacy)?;self.persist_global_registry(&registry,next)})();
+            match result{Ok(())=>{self.status="Legacy profiles imported; keys and HTTP trust were not migrated.".into();self.status_error=false;},Err(e)=>{self.status=e.to_string();self.status_error=true;}}
+        }
         for entry in &registry.services{
             ui.horizontal_wrapped(|ui|{
                 ui.strong(format!("{} | {}",entry.profile.service.label(),entry.profile.instance));
@@ -4546,7 +4562,7 @@ impl Studio{
             let exact_saved=registry.services.contains(&entry);
             if ui.add_enabled(valid&&registry_edit_allowed,egui::Button::new("Save connection")).clicked(){save=Some(entry.clone());}
             ui.strong("API key");
-            ui.weak("Stored in Windows Credential Manager for the exact connection. Save the connection before entering or replacing its key.");
+            ui.weak("Stored encrypted on this machine for the exact connection. Save the connection before entering or replacing its key.");
             if ui.add_enabled(exact_saved,egui::Button::new("Enter / replace API key")).clicked(){key=Some(c.clone());}
             if ui.add_enabled(exact_saved,egui::Button::new("Check stored key")).clicked(){key_status=Some(c.clone());}
             ui.collapsing("Remove global connection",|ui|{
@@ -4575,12 +4591,12 @@ impl Studio{
         if let Some(c)=key_status{
             self.spawn_named(ui.ctx(),"Checking stored credential",move||{
                 #[cfg(windows)]{let _key=disc_archive::media_api::load_key(&c)?;Ok(Work::Exported("API key is available for this connection".into()))}
-                #[cfg(not(windows))]{let _=c;anyhow::bail!("Windows Credential Manager is required")}
+                #[cfg(not(windows))]{let _=c;anyhow::bail!("Windows machine credential storage is required")}
             });
         }else if let Some(c)=key{
             self.spawn_named(ui.ctx(),"Saving service credential",move||{
-                #[cfg(windows)]{Ok(Work::Exported(if disc_archive::media_api::prompt_and_store_key(&c)?{"API key stored for this Windows user and endpoint".into()}else{"Credential entry cancelled".into()}))}
-                #[cfg(not(windows))]{let _=c;anyhow::bail!("Windows Credential Manager is required")}
+                #[cfg(windows)]{Ok(Work::Exported(if disc_archive::media_api::prompt_and_store_key(&c)?{"API key stored for this machine and endpoint".into()}else{"Credential entry cancelled".into()}))}
+                #[cfg(not(windows))]{let _=c;anyhow::bail!("Windows machine credential storage is required")}
             });
         }else if let Some((c,trust))=test{
             self.spawn_named(ui.ctx(),"Testing service connection",move||{

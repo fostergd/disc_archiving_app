@@ -237,6 +237,23 @@ impl ServiceRegistry{
         }
         Ok(next)
     }
+    #[cfg(windows)]
+    pub fn load_machine()->Result<Self>{
+        let base=machine::base()?;
+        let path=base.join("DiscArchiveStudio").join("services.json");
+        match std::fs::symlink_metadata(&path){
+            Ok(_)=>machine::verify_path(&path,false)?,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+        }
+        Self::load(&base)
+    }
+    #[cfg(windows)]
+    pub fn save_machine(expected:&Self,next:&Self)->Result<()>{
+        let base=machine::base()?;
+        if Self::load_machine()?!=*expected{bail!("Machine service registry changed; reload before saving");}
+        Self::save_impl(&base,expected,next,true)
+    }
     // Local-only read; a missing registry is empty, not an instruction to create it.
     pub fn load(base:&Path)->Result<Self>{
         let Some(dir)=registry_dir(base,false)? else{return Ok(Self::default());};
@@ -250,7 +267,8 @@ impl ServiceRegistry{
         if bytes.len()>1024*1024{bail!("Service registry exceeds size limit");}
         let value:Self=serde_json::from_slice(&bytes)?;value.validate()?;Ok(value)
     }
-    pub fn save(base:&Path,expected:&Self,next:&Self)->Result<()>{
+    pub fn save(base:&Path,expected:&Self,next:&Self)->Result<()>{Self::save_impl(base,expected,next,false)}
+    fn save_impl(base:&Path,expected:&Self,next:&Self,machine_protected:bool)->Result<()>{
         use std::io::Write;
         next.validate()?;
         let bytes=serde_json::to_vec_pretty(next)?;
@@ -261,11 +279,20 @@ impl ServiceRegistry{
         struct Lock(PathBuf,Option<File>);
         impl Drop for Lock{fn drop(&mut self){drop(self.1.take());let _=std::fs::remove_file(&self.0);}}
         let _guard=Lock(lock,Some(file));
+        #[cfg(windows)]
+        if machine_protected&&Self::load_machine()?!=*expected{bail!("Machine service registry changed; reload before saving");}
         if Self::load(base)?!=*expected{bail!("Service registry changed; reload before saving");}
         let path=dir.join("services.json");
         let mut temp=tempfile::NamedTempFile::new_in(&dir)?;
+        #[cfg(windows)]
+        if machine_protected{machine::protect_new_file(temp.path())?;}
+        #[cfg(not(windows))]
+        let _=machine_protected;
         temp.write_all(&bytes)?;temp.as_file().sync_all()?;
-        temp.persist(path).map_err(|e|e.error)?;Ok(())
+        temp.persist(&path).map_err(|e|e.error)?;
+        #[cfg(windows)]
+        if machine_protected{machine::verify_path(&path,false)?;}
+        Ok(())
     }
 }
 #[cfg(windows)]

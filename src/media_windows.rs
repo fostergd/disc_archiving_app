@@ -4,19 +4,6 @@ use std::{ffi::c_void,ptr::{null,null_mut}};
 type Handle=*mut c_void;
 type Bool=i32;
 #[repr(C)]
-struct Credential{
-    flags:u32,kind:u32,target:*mut u16,comment:*mut u16,last_written:[u32;2],
-    blob_size:u32,blob:*mut u8,persist:u32,attribute_count:u32,
-    attributes:*mut c_void,target_alias:*mut u16,user:*mut u16,
-}
-#[link(name="advapi32")]
-extern "system"{
-    fn CredWriteW(c:*const Credential,flags:u32)->Bool;
-    fn CredReadW(target:*const u16,kind:u32,flags:u32,out:*mut *mut Credential)->Bool;
-    fn CredDeleteW(target:*const u16,kind:u32,flags:u32)->Bool;
-    fn CredFree(p:*mut c_void);
-}
-#[repr(C)]
 struct CredUiInfo{size:u32,parent:Handle,message:*const u16,caption:*const u16,banner:Handle}
 #[link(name="credui")]
 extern "system"{
@@ -92,27 +79,31 @@ fn machine_dpapi_binds_ciphertext_to_endpoint(){
     assert_eq!(unsafe{std::slice::from_raw_parts(decrypted.0.data,decrypted.0.len as usize)},key.0);
     let mut wrong=c.clone();wrong.base_url="https://localhost:8990".into();assert!(machine_crypt(&wrong,bytes,false).is_err());
 }
+fn machine_key_path(c:&ConnectionSettings)->Result<PathBuf>{
+    let identity=target(c)?;
+    let mut hash=Sha256::new();for unit in identity{hash.update(unit.to_le_bytes());}
+    Ok(crate::media::machine::base()?.join("DiscArchiveStudio").join(format!("credential-{:x}.dpapi",hash.finalize())))
+}
 pub fn store_key(c:&ConnectionSettings,key:&ApiKey)->Result<()>{
-    let mut t=target(c)?;let mut user=wide("Disc Archive Studio");
-    let value=Credential{flags:0,kind:1,target:t.as_mut_ptr(),comment:null_mut(),last_written:[0;2],
-        blob_size:key.0.len() as u32,blob:key.0.as_ptr() as *mut u8,persist:2,attribute_count:0,attributes:null_mut(),target_alias:null_mut(),user:user.as_mut_ptr()};
-    success(unsafe{CredWriteW(&value,0)},"Windows Credential Manager could not store the API key")
+    use std::io::Write;
+    let path=machine_key_path(c)?;
+    match std::fs::symlink_metadata(&path){
+        Ok(_)=>crate::media::machine::verify_path(&path,false)?,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.into()),
+    }
+    let bytes=encrypt_machine_key(c,key)?;
+    let mut temp=tempfile::NamedTempFile::new_in(path.parent().context("Missing credential directory")?)?;
+    crate::media::machine::protect_new_file(temp.path())?;
+    temp.write_all(&bytes)?;temp.as_file().sync_all()?;
+    temp.persist(&path).map_err(|e|e.error)?;
+    crate::media::machine::verify_path(&path,false)
 }
 pub fn load_key(c:&ConnectionSettings)->Result<ApiKey>{
-    let t=target(c)?;let mut p=null_mut();
-    success(unsafe{CredReadW(t.as_ptr(),1,0,&mut p)},"No accessible API key for this connection")?;
-    if p.is_null(){bail!("Invalid credential response");}
-    struct Owned(*mut Credential);
-    impl Drop for Owned{fn drop(&mut self){unsafe{
-        let value=&*self.0;
-        if !value.blob.is_null()&&value.blob_size<=256{for i in 0..value.blob_size as usize{std::ptr::write_volatile(value.blob.add(i),0);}}
-        CredFree(self.0.cast());
-    }}}
-    let guard=Owned(p);
-    let value=unsafe{&*guard.0};
-    if value.blob.is_null()||value.blob_size==0||value.blob_size>256{bail!("Invalid stored API key");}
-    let bytes=unsafe{std::slice::from_raw_parts(value.blob,value.blob_size as usize)};
-    ApiKey::new(std::str::from_utf8(bytes).map_err(|_|anyhow::anyhow!("Invalid stored API key"))?)
+    let path=machine_key_path(c)?;
+    crate::media::machine::verify_path(&path,false).context("No accessible machine API key; configure in Application settings")?;
+    let mut bytes=Vec::new();File::open(path)?.take(65537).read_to_end(&mut bytes)?;
+    decrypt_machine_key(c,&bytes)
 }
 /// The OS password field is deliberately outside egui's text editing,
 /// selection, copy and undo history. The dialog itself never persists a key.
@@ -122,7 +113,7 @@ pub fn prompt_and_store_key(c:&ConnectionSettings)->Result<bool>{
     let mut prompt_target=target(c)?;prompt_target.pop();
     prompt_target.extend("/Prompt".encode_utf16());prompt_target.push(0);
     let caption=wide("Disc Archive Studio - media API key");
-    let message=wide(&format!("Enter the {} API key for {} in the password field. Do not enter your Windows password. OK stores the key in your Windows Credential Manager.",c.service.label(),c.base_url));
+    let message=wide(&format!("Enter the {} API key for {} in the password field. Do not enter your Windows password. OK stores the encrypted key for all Windows users on this machine.",c.service.label(),c.base_url));
     let info=CredUiInfo{size:std::mem::size_of::<CredUiInfo>() as u32,parent:null_mut(),message:message.as_ptr(),caption:caption.as_ptr(),banner:null_mut()};
     let mut user=[0u16;514];let label=wide("Media API key");user[..label.len()].copy_from_slice(&label);
     struct Password([u16;257]);
@@ -143,7 +134,7 @@ pub fn prompt_and_store_key(c:&ConnectionSettings)->Result<bool>{
     store_key(c,&key)?;Ok(true)
 }
 pub fn delete_key(c:&ConnectionSettings)->Result<()>{
-    let t=target(c)?;success(unsafe{CredDeleteW(t.as_ptr(),1,0)},"Windows Credential Manager could not remove the API key")
+    let path=machine_key_path(c)?;crate::media::machine::verify_path(&path,false)?;std::fs::remove_file(path)?;Ok(())
 }
 struct Internet(Handle);
 impl Internet{

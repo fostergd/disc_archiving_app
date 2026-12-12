@@ -10,11 +10,15 @@ extern "system"{fn SHGetKnownFolderPath(id:*const Guid,flags:u32,token:Ptr,out:*
 extern "system"{fn CoTaskMemFree(p:Ptr);}
 #[link(name="advapi32")]
 extern "system"{
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s:*const u16,revision:u32,out:*mut Ptr,len:*mut u32)->i32;
+    fn SetFileSecurityW(name:*const u16,flags:u32,sd:Ptr)->i32;
     fn GetNamedSecurityInfoW(name:*const u16,kind:u32,flags:u32,owner:*mut Ptr,group:*mut Ptr,dacl:*mut Ptr,sacl:*mut Ptr,sd:*mut Ptr)->u32;
     fn ConvertSecurityDescriptorToStringSecurityDescriptorW(sd:Ptr,revision:u32,flags:u32,out:*mut *mut u16,len:*mut u32)->i32;
 }
 #[link(name="kernel32")]
-extern "system"{fn LocalFree(p:Ptr)->Ptr;}
+extern "system"{fn LocalFree(p:Ptr)->Ptr;fn CreateDirectoryW(path:*const u16,security:*const SecurityAttributes)->i32;}
+#[repr(C)]
+struct SecurityAttributes{len:u32,descriptor:Ptr,inherit:i32}
 struct Local(Ptr);
 impl Drop for Local{fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(self.0);}}}}
 fn utf16(p:*const u16)->Result<Vec<u16>>{
@@ -61,6 +65,38 @@ pub fn verify_path(path:&Path,directory:bool)->Result<()>{
     let out=Local(out.cast());if ok==0{bail!("Cannot inspect machine media storage permissions");}
     let descriptor=String::from_utf16(&utf16(out.0.cast())?)?;
     if !accepted_descriptor(&descriptor,directory){bail!("Machine media storage permissions are not approved; administrator provisioning required");}Ok(())
+}
+fn wide_path(path:&Path)->Vec<u16>{
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+fn descriptor(directory:bool)->Result<Local>{
+    let flags=if directory{"OICI"}else{""};
+    let s=format!("O:BAD:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};0x1200a9;;;BU)");
+    let wide:Vec<u16>=s.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd=null_mut();
+    let ok=unsafe{ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(),1,&mut sd,null_mut())};
+    let sd=Local(sd);if ok==0{bail!("Cannot construct machine storage permissions");}Ok(sd)
+}
+// Create only a new protected directory, atomically with its descriptor.
+// Never take ownership of or repair a pre-existing untrusted directory.
+pub fn provision()->Result<PathBuf>{
+    let base=program_data()?;let path=base.join("DiscArchiveStudio");
+    match std::fs::symlink_metadata(&path){
+        Ok(_)=>{verify_path(&path,true)?;return Ok(base);}
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.into()),
+    }
+    let sd=descriptor(true)?;
+    let attrs=SecurityAttributes{len:std::mem::size_of::<SecurityAttributes>() as u32,descriptor:sd.0,inherit:0};
+    if unsafe{CreateDirectoryW(wide_path(&path).as_ptr(),&attrs)}==0{bail!("Cannot provision protected machine media storage; run Application settings as administrator");}
+    verify_path(&path,true)?;Ok(base)
+}
+// Called only for new temporary files inside the verified protected directory.
+pub(crate) fn protect_new_file(path:&Path)->Result<()>{
+    let sd=descriptor(false)?;
+    if unsafe{SetFileSecurityW(wide_path(path).as_ptr(),0x80000005,sd.0)}==0{bail!("Cannot protect machine media file; administrator access required");}
+    verify_path(path,false)
 }
 pub fn base()->Result<PathBuf>{
     let base=program_data()?;verify_path(&base.join("DiscArchiveStudio"),true)?;Ok(base)
