@@ -222,6 +222,21 @@ impl ServiceRegistry{
         }else{next.services.push(entry);}
         next.services.sort_by_key(|e|e.profile.instance.to_ascii_lowercase());next.validate()?;*self=next;Ok(())
     }
+    /// Prepare explicit migration of non-secret profiles. Exact duplicates are
+    /// harmless; conflicting IDs fail the entire operation. Legacy HTTP trust
+    /// is never promoted into a machine-wide authorization.
+    pub fn merge_legacy_profiles(&self,legacy:&Self)->Result<Self>{
+        self.validate()?;legacy.validate()?;
+        let mut next=self.clone();
+        for entry in &legacy.services{
+            if let Some(existing)=next.services.iter().find(|e|e.profile.instance.eq_ignore_ascii_case(&entry.profile.instance)){
+                if existing.profile!=entry.profile{bail!("Legacy service conflicts with a configured machine service; resolve the ID explicitly");}
+                continue;
+            }
+            next.upsert(RegisteredService{profile:entry.profile.clone(),http_trust:None},false)?;
+        }
+        Ok(next)
+    }
     // Local-only read; a missing registry is empty, not an instruction to create it.
     pub fn load(base:&Path)->Result<Self>{
         let Some(dir)=registry_dir(base,false)? else{return Ok(Self::default());};
@@ -644,6 +659,20 @@ fn per_user_service_profile_library_is_explicit_and_non_overwriting(){
 }
 
 #[cfg(test)]
+#[test]
+fn legacy_registry_merge_is_atomic_and_never_promotes_http_trust(){
+    let c=ConnectionSettings{instance:"legacy".into(),service:Service::Sonarr,base_url:"http://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let mut legacy=ServiceRegistry::default();
+    let mut entry=RegisteredService::from_connection(&c);entry.http_trust=Some(HttpTrust::for_connection(&c));
+    legacy.upsert(entry,false).unwrap();
+    let empty=ServiceRegistry::default();
+    let merged=empty.merge_legacy_profiles(&legacy).unwrap();
+    assert_eq!(merged.services.len(),1);assert!(merged.services[0].http_trust.is_none());
+    assert_eq!(merged.merge_legacy_profiles(&legacy).unwrap(),merged);
+    let mut conflict=c.clone();conflict.base_url="http://localhost:8990".into();
+    let mut other=ServiceRegistry::default();other.upsert(RegisteredService::from_connection(&conflict),false).unwrap();
+    assert!(merged.merge_legacy_profiles(&other).is_err());assert!(empty.services.is_empty());
+}
 #[test]
 fn application_registry_is_scope_free_revision_guarded_and_conflict_safe(){
     let t=tempfile::tempdir().unwrap();let base=t.path();
