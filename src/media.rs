@@ -352,6 +352,33 @@ pub(crate) fn with_machine_service_mutation<T>(entry:&RegisteredService,action:i
 }
 #[cfg(all(test,windows))]
 #[test]
+fn reviewed_registry_guard_blocks_replacement_without_elevation(){
+    let root=tempfile::tempdir().unwrap();
+    let base=root.path();machine::provision_at(base).unwrap();
+    let empty=ServiceRegistry::default();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let entry=RegisteredService::from_connection(&c);
+    let mut registry=empty.clone();registry.upsert(entry.clone(),false).unwrap();
+    ServiceRegistry::save_impl(base,&empty,&registry,true).unwrap();
+    let path=base.join("DiscArchiveStudio").join("services.json");
+    let before=std::fs::read(&path).unwrap();
+    with_reviewed_registry(base,&entry,||{
+        // A separate elevated writer must fail while the review handle lives.
+        let b=base.to_path_buf();let expected=registry.clone();
+        assert!(std::thread::spawn(move||ServiceRegistry::save_impl(&b,&expected,&ServiceRegistry::default(),true).is_err()).join().unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(),before);
+        Ok(())
+    }).unwrap();
+    machine::with_standard_token(||{
+        with_reviewed_registry(base,&entry,||{
+            assert!(machine::require_administrator().is_err());Ok(())
+        }).unwrap();
+    });
+    ServiceRegistry::save_impl(base,&registry,&empty,true).unwrap();
+    assert!(with_reviewed_registry(base,&entry,||Ok(())).is_err());
+}
+#[cfg(all(test,windows))]
+#[test]
 fn generic_registry_save_cannot_bypass_protected_storage(){
     let root=tempfile::tempdir().unwrap();
     let base=root.path();
@@ -504,11 +531,31 @@ pub fn mapping_update(saved:&ConnectionSettings,entry:&RegisteredService)->Resul
 /// Adopt the exact mapping snapshot reviewed by the owner. Only the current
 /// project connection changes; old observations and accepted archive entries
 /// remain bound to their original settings. Never perform a network check.
+// Hold a read-only Windows file handle that denies writes and replacement
+// for the entire project transaction. Ordinary project users need not be
+// administrators; the registry writer's atomic replacement fails while
+// this handle is open. Non-Windows legacy fixtures use the existing lock.
+fn with_reviewed_registry<T>(base:&Path,reviewed:&RegisteredService,action:impl FnOnce()->Result<T>)->Result<T>{
+    let dir=registry_dir(base,false)?.context("Service registry directory missing")?;
+    #[cfg(windows)]
+    let _guard={
+        use std::os::windows::fs::OpenOptionsExt;
+        let path=dir.join("services.json");
+        if machine::is_protected_registry_base(base)?{machine::verify_path(&path,false)?;}
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(&path)
+            .context("Cannot hold reviewed registry; reload before applying changes")?
+    };
+    #[cfg(not(windows))]
+    let _guard=RegistryMutationLock::acquire(&dir,false)?;
+    if !ServiceRegistry::load_for_review(base)?.services.contains(reviewed){
+        bail!("Application connection changed; reload and review again");
+    }
+    action()
+}
 pub fn adopt_project_mappings(project:&Path,revision:&str,registry_base:&Path,saved:&ConnectionSettings,reviewed:&RegisteredService)->Result<String>{
+    with_reviewed_registry(registry_base,reviewed,||{
     let (mut p,actual)=crate::project::load_revision(project)?;
     if actual!=revision{bail!("Project changed; reopen before mapping repair");}
-    let registry=ServiceRegistry::load_for_review(registry_base)?;
-    if !registry.services.contains(reviewed){bail!("Global connection changed; reload and review mappings again");}
     let next=mapping_update(saved,reviewed)?;
     let slot=p.media_connections.iter_mut().find(|c|**c==*saved).context("Saved project connection changed")?;
     if *slot==next{bail!("Project mappings already match the reviewed global connection");}
@@ -516,6 +563,7 @@ pub fn adopt_project_mappings(project:&Path,revision:&str,registry_base:&Path,sa
     p.validate()?;
     if !ServiceRegistry::load_for_review(registry_base)?.services.contains(reviewed){bail!("Global connection changed during mapping review");}
     crate::project::save_revision(project,revision,&p)
+    })
 }
 /// Endpoint replacement is deliberately not a mapping repair. API parent
 /// IDs can denote different files on another server. Only unused managed
@@ -532,6 +580,7 @@ pub fn endpoint_replacement(saved:&ConnectionSettings,entry:&RegisteredService)-
     Ok(next)
 }
 pub fn adopt_unused_endpoint(project:&Path,revision:&str,registry_base:&Path,saved:&ConnectionSettings,reviewed:&RegisteredService)->Result<String>{
+    with_reviewed_registry(registry_base,reviewed,||{
     let next=endpoint_replacement(saved,reviewed)?;
     let (p,actual)=crate::project::load_revision(project)?;
     if actual!=revision||!p.media_connections.contains(saved){bail!("Saved project connection changed; reopen before replacement");}
@@ -555,6 +604,7 @@ pub fn adopt_unused_endpoint(project:&Path,revision:&str,registry_base:&Path,sav
         p.validate()?;
         if !ServiceRegistry::load_for_review(registry_base)?.services.contains(reviewed){bail!("Application connection changed during review");}
         crate::project::save_revision(project,revision,&p)
+    })
     })
 }
 /// Resolve a set of explicitly chosen global providers without rewriting a
