@@ -667,12 +667,13 @@ impl Studio{
     fn media_proposal_review_ui(&mut self,ui:&mut egui::Ui)->bool{
             let mut apply_request=false;let mut discard_proposal=false;
             let can_confirm=self.synchronize_media_confirmation();
+            let blocker=self.media_proposal_blocker();
             if let Some(proposal)=&self.media_proposal{
                 let review=|ui:&mut egui::Ui|{
                     ui.heading("Review proposed disc assignments");
                     ui.strong(format!("{} additions | {} new discs | {} unassigned",proposal.additions.len(),proposal.new_discs.len(),proposal.unassigned.len()));
                     ui.weak("Review the proposed assignments. Nothing is added to the archive until you explicitly apply.");
-                    if !can_confirm{ui.colored_label(ui.visuals().warn_fg_color,"Apply unavailable: current saved review or workspace readiness has changed.");}
+                    if let Some(reason)=blocker{ui.colored_label(ui.visuals().warn_fg_color,format!("Apply unavailable: {reason}"));}
                     egui::ScrollArea::vertical().id_salt("media_proposal_details").max_height(300.).show_rows(ui,24.,Self::media_proposal_row_count(proposal),|ui,range|{
                         for index in range{
                             let Some(text)=Self::media_proposal_row(proposal,index)else{continue;};
@@ -682,7 +683,7 @@ impl Studio{
                     });
                     ui.add_enabled(can_confirm,egui::Checkbox::new(&mut self.media_apply_confirm,if proposal.initial{"Confirm reviewed initial archive plan"}else{"Confirm reviewed append-only plan"}));
                     ui.horizontal_wrapped(|ui|{
-                        if ui.add_enabled(can_confirm&&self.media_apply_confirm,primary_button(ui,"Apply reviewed media proposal")).clicked(){apply_request=true;}
+                        if ui.add_enabled(can_confirm&&self.media_apply_confirm,primary_button(ui,if proposal.initial{"Apply reviewed initial archive"}else{"Apply reviewed media proposal"})).clicked(){apply_request=true;}
                         if ui.add_enabled(self.worker.is_none(),egui::Button::new("Discard proposal")).clicked(){discard_proposal=true;}
                     });
                 };
@@ -693,11 +694,19 @@ impl Studio{
             if discard_proposal{self.discard_media_proposal();apply_request=false;}
         apply_request
     }
+    fn media_proposal_blocker(&self)->Option<&'static str>{
+        let Some(p)=&self.media_proposal else{return Some("No prepared proposal");};
+        if self.project_path.is_none()||self.project_revision.as_ref()!=Some(&p.revision){return Some("Saved project revision changed; prepare a fresh proposal");}
+        if self.initial_source_drafts_pending(){return Some("Apply or discard pending source selection drafts first");}
+        if self.dirty{return Some("Unsaved project changes; save and review again");}
+        if self.media_result_stale{return Some("Source observation is stale; review again");}
+        if self.worker.is_some(){return Some("Wait for the current operation to finish");}
+        if !self.burn_requests.is_empty(){return Some("Clear pending recording authorization before applying");}
+        if self.exit_authorized||self.close_prompt{return Some("Project is closing");}
+        None
+    }
     fn media_proposal_ready(&self)->bool{
-        self.media_proposal.as_ref().is_some_and(|p|self.project_revision.as_ref()==Some(&p.revision))
-            &&!self.dirty&&!self.media_result_stale&&self.worker.is_none()&&self.burn_requests.is_empty()
-            &&self.project_path.is_some()&&!self.exit_authorized&&!self.close_prompt
-            &&!self.initial_source_drafts_pending()
+        self.media_proposal_blocker().is_none()
     }
     fn synchronize_media_confirmation(&mut self)->bool{
         let ready=self.media_proposal_ready();
@@ -5803,16 +5812,19 @@ mod redesigned_workspace_smoke_tests{
         assert_eq!(s.media_proposal_workspace(),Some(13));assert_eq!(s.next_workspace(),(13,"Review prepared media proposal"));
         s.media_proposal.as_mut().unwrap().initial=true;
         assert!(s.synchronize_media_confirmation());assert!(s.take_confirmed_media_proposal().is_none());
+        assert_eq!(s.media_proposal_blocker(),None);
         s.media_apply_confirm=true;s.project_revision=Some("different".into());
+        assert_eq!(s.media_proposal_blocker(),Some("Saved project revision changed; prepare a fresh proposal"));
         assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);assert!(s.media_proposal.is_some());
         s.project_revision=Some(rev.clone());s.media_apply_confirm=true;s.global_selection_dirty=true;
+        assert_eq!(s.media_proposal_blocker(),Some("Apply or discard pending source selection drafts first"));
         assert!(!s.synchronize_media_confirmation());assert!(!s.media_apply_confirm);s.global_selection_dirty=false;
         // Exercise a cached provider scope draft separately from membership.
         s.activate_inline_tree(c.clone());s.media_hierarchy.as_mut().unwrap().set_parent(7,None,false);s.stash_inline_tree();
         s.media_proposal=Some(proposal());s.media_result_stale=false;s.media_apply_confirm=true;
         assert!(s.provider_scope_drafts_pending());assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);
         s.inline_cache.clear();assert!(!s.provider_scope_drafts_pending());assert!(s.media_proposal_ready());
-        s.media_apply_confirm=true;s.dirty=true;assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);s.dirty=false;
+        s.media_apply_confirm=true;s.dirty=true;assert_eq!(s.media_proposal_blocker(),Some("Unsaved project changes; save and review again"));assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);s.dirty=false;
         s.media_apply_confirm=true;s.close_prompt=true;assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);s.close_prompt=false;
         s.media_apply_confirm=true;s.media_result_stale=true;assert!(s.take_confirmed_media_proposal().is_none());assert!(!s.media_apply_confirm);s.media_result_stale=false;
         s.media_queue.push(disc_archive::media_append::Selection{settings:c.clone(),observation_id:1,file_id:7});
