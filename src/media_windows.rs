@@ -122,6 +122,57 @@ fn machine_key_name(c:&ConnectionSettings)->Result<String>{
 fn machine_key_path(c:&ConnectionSettings)->Result<PathBuf>{
     Ok(crate::media::machine::base()?.join("DiscArchiveStudio").join(machine_key_name(c)?))
 }
+/// A read-only count of protected credential files. Unmatched names do
+/// not prove that an endpoint is unused; historical projects may refer to it.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct CredentialInventory{
+    pub registered:usize,
+    pub retained:usize,
+    pub unverified:usize,
+}
+pub fn credential_inventory()->Result<CredentialInventory>{
+    let base=crate::media::machine::base()?;
+    credential_inventory_at(&base,&crate::media::ServiceRegistry::load_machine()?)
+}
+fn credential_inventory_at(base:&Path,registry:&crate::media::ServiceRegistry)->Result<CredentialInventory>{
+    let dir=base.join("DiscArchiveStudio");
+    crate::media::machine::verify_path(&dir,true)?;
+    let mut known=std::collections::BTreeSet::new();
+    for entry in &registry.services{known.insert(machine_key_name(&entry.connection()?)?);}
+    let mut report=CredentialInventory{registered:0,retained:0,unverified:0};
+    for item in std::fs::read_dir(&dir)?{
+        let item=item?;
+        let name=item.file_name();
+        let Some(name)=name.to_str()else{continue;};
+        let Some(hash)=name.strip_prefix("credential-").and_then(|v|v.strip_suffix(".dpapi"))else{continue;};
+        if hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||crate::media::machine::verify_path(&item.path(),false).is_err(){
+            report.unverified+=1;continue;
+        }
+        if known.contains(name){report.registered+=1;}else{report.retained+=1;}
+    }
+    Ok(report)
+}
+#[test]
+fn machine_credential_inventory_counts_retained_without_deleting_or_decrypting(){
+    use crate::media::{RegisteredService,ServiceRegistry};
+    let root=tempfile::tempdir().unwrap();
+    let base=root.path();
+    crate::media::machine::provision_at(base).unwrap();
+    let dir=base.join("DiscArchiveStudio");
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let mut old=c.clone();old.base_url="https://localhost:8990".into();
+    let key=ApiKey::new("fixture_inventory_key").unwrap();
+    let active=dir.join(machine_key_name(&c).unwrap());
+    let retained=dir.join(machine_key_name(&old).unwrap());
+    store_key_at(&active,&c,&key).unwrap();store_key_at(&retained,&old,&key).unwrap();
+    let before=std::fs::read(&retained).unwrap();
+    std::fs::write(dir.join("credential-invalid.dpapi"),b"unverified").unwrap();
+    let mut registry=ServiceRegistry::default();
+    registry.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    assert_eq!(credential_inventory_at(base,&registry).unwrap(),CredentialInventory{registered:1,retained:1,unverified:1});
+    assert_eq!(std::fs::read(&retained).unwrap(),before);
+    assert!(active.exists());
+}
 /// Explicitly revoke a retained key using the endpoint identity from a
 /// saved project. Never infer that an unregistered key is unused.
 pub fn delete_retained_key(c:&ConnectionSettings)->Result<()>{

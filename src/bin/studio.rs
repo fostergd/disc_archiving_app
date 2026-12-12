@@ -4534,6 +4534,15 @@ impl Studio{
                 ui.weak("Copies connection details only. Existing project scope, observation, keys and authorization are not rewritten.");
             });
         }
+        if ui.add_enabled(registry_edit_allowed,egui::Button::new("Review machine credential inventory")).on_hover_text("Read-only count of registered, retained and unverified credential files. No key values are read or deleted.").clicked(){
+            self.spawn_named(ui.ctx(),"Reviewing machine credentials",move||{
+                #[cfg(windows)]{
+                    let r=disc_archive::media_api::credential_inventory()?;
+                    Ok(Work::Exported(format!("Credential inventory: {} registered, {} retained (may be used by older projects), {} unverified. No credentials removed.",r.registered,r.retained,r.unverified)))
+                }
+                #[cfg(not(windows))]{anyhow::bail!("Windows machine credential storage is required")}
+            });
+        }
         let mut retained_remove=None;
         if !self.media_connections.is_empty(){
             ui.collapsing("Retained credentials from this project",|ui|{
