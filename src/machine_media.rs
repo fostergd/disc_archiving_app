@@ -143,6 +143,55 @@ fn native_protected_registry_replacement_and_conflict(){
     assert!(provision_at(unsafe_root.path()).is_err());
 }
 #[test]
+fn native_standard_token_can_read_but_cannot_modify_registry(){
+    // A filtered token is a real Windows access check, not a second account.
+    // Disable the Administrators SID and privileges before impersonating it.
+    #[repr(C)]
+    struct SidAndAttributes{sid:Ptr,attributes:u32}
+    #[link(name="advapi32")]
+    extern "system"{
+        fn OpenProcessToken(process:Ptr,access:u32,token:*mut Ptr)->i32;
+        fn CreateRestrictedToken(token:Ptr,flags:u32,disable_count:u32,disable:*const SidAndAttributes,
+            delete_count:u32,delete:Ptr,restrict_count:u32,restrict:Ptr,out:*mut Ptr)->i32;
+        fn ImpersonateLoggedOnUser(token:Ptr)->i32;
+        fn RevertToSelf()->i32;
+    }
+    #[link(name="kernel32")]
+    extern "system"{fn GetCurrentProcess()->Ptr;fn CloseHandle(handle:Ptr)->i32;}
+    struct Token(Ptr);
+    impl Drop for Token{fn drop(&mut self){if !self.0.is_null(){unsafe{CloseHandle(self.0);}}}}
+    struct Sid(Ptr);
+    impl Drop for Sid{fn drop(&mut self){if !self.0.is_null(){unsafe{FreeSid(self.0);}}}}
+    struct Impersonation;
+    impl Drop for Impersonation{fn drop(&mut self){if unsafe{RevertToSelf()}==0{std::process::abort();}}}
+    require_administrator().unwrap();
+    let root=tempfile::tempdir().unwrap();
+    provision_at(root.path()).unwrap();
+    let empty=ServiceRegistry::default();
+    ServiceRegistry::save_impl(root.path(),&empty,&empty,true).unwrap();
+    let dir=root.path().join("DiscArchiveStudio");
+    let path=dir.join("services.json");
+    let mut original=Token(null_mut());
+    assert_ne!(unsafe{OpenProcessToken(GetCurrentProcess(),0x000b,&mut original.0)},0);
+    let mut admin=Sid(null_mut());
+    assert_ne!(unsafe{AllocateAndInitializeSid(&[0,0,0,0,0,5],2,32,544,0,0,0,0,0,0,&mut admin.0)},0);
+    let disabled=SidAndAttributes{sid:admin.0,attributes:0};
+    let mut filtered=Token(null_mut());
+    assert_ne!(unsafe{CreateRestrictedToken(original.0,1,1,&disabled,0,null_mut(),0,null_mut(),&mut filtered.0)},0);
+    assert_ne!(unsafe{ImpersonateLoggedOnUser(filtered.0)},0);
+    let guard=Impersonation;
+    let admin_denied=require_administrator().is_err();
+    let read_ok=ServiceRegistry::load_protected(root.path()).is_ok();
+    let write_denied=std::fs::OpenOptions::new().write(true).open(&path).is_err();
+    let create_denied=std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join("denied.tmp")).is_err();
+    let save_denied=ServiceRegistry::save_impl(root.path(),&empty,&empty,true).is_err();
+    drop(guard);
+    assert!(admin_denied,"filtered token was accepted as administrator");
+    assert!(read_ok,"filtered token could not read the protected registry");
+    assert!(write_denied&&create_denied&&save_denied,"filtered token could modify shared configuration");
+    assert_eq!(ServiceRegistry::load_protected(root.path()).unwrap(),empty);
+}
+#[test]
 fn machine_acl_rejects_writable_users_and_unprotected_owner(){
     let good="O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
     assert!(accepted_descriptor(good,true));
