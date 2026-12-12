@@ -803,6 +803,10 @@ impl Studio{
         draft.global_registry_attempted=self.global_registry_attempted;
         self.wizard=Some(Box::new(draft));self.wizard_step=0;true
     }
+    fn sync_wizard_registry(&mut self,draft:&Studio){
+        self.global_registry=draft.global_registry.clone();
+        self.global_registry_attempted=draft.global_registry_attempted;
+    }
     fn wizard_project(&self)->anyhow::Result<disc_archive::project::Project>{
         if !self.can_create_managed(){anyhow::bail!("Finish browsing and apply or discard selection drafts first");}
         if self.sources.is_empty()&&self.media_connections.is_empty(){anyhow::bail!("Select at least one source");}
@@ -812,6 +816,7 @@ impl Studio{
     fn project_wizard_ui(&mut self,ctx:&egui::Context){
         let Some(mut draft)=self.wizard.take()else{return;};
         draft.poll();
+        self.sync_wizard_registry(&draft);
         if self.wizard_saving{self.wizard=Some(draft);return;}
         let mut open=true;let mut cancel=false;let mut finish=false;
         let titles=["Sources","Source options","Archive and disc options","Storage","Project name and save"];
@@ -860,14 +865,23 @@ impl Studio{
             else if draft.status_error{ui.colored_label(ui.visuals().error_fg_color,&draft.status);}
         });
         if draft.worker.is_some(){self.wizard=Some(draft);return;}
-        if (cancel||!open)&&!self.settings_open{self.global_registry_attempted=false;return;}
+        if (cancel||!open)&&!self.settings_open{self.sync_wizard_registry(&draft);return;}
         if draft.settings_open{draft.settings_open=false;self.settings_open=true;}
         if self.settings_open{
             let mut settings_open=true;
             egui::Window::new("Application settings").id(egui::Id::new("application_settings_dialog")).open(&mut settings_open).resizable(true).default_width(740.).vscroll(true).show(ctx,|ui|{draft.global_services_ui(ui);});
-            if !settings_open{self.settings_open=false;draft.global_registry_attempted=false;draft.reload_global_registry();}
+            if !settings_open{
+                // A credential/settings worker belongs to the draft until
+                // completion. Do not close or reload around pending work.
+                if draft.worker.is_none(){
+                    self.settings_open=false;
+                    draft.global_registry_attempted=false;
+                    draft.reload_global_registry();
+                }
+            }
+            self.sync_wizard_registry(&draft);
         }
-        if finish&&!self.settings_open{
+        if finish&&!self.settings_open&&draft.worker.is_none(){
             match draft.wizard_project(){
                 Ok(project)=>{
                     if let Some(path)=rfd::FileDialog::new().add_filter("Disc Archive project",&["das"]).set_file_name("archive.json.das").save_file(){
@@ -876,7 +890,7 @@ impl Studio{
                             disc_archive::project::create_managed_from_selection(&path,&project)?;
                             open_project_work(path)
                         });
-                        self.global_registry_attempted=false;
+                        self.sync_wizard_registry(&draft);
                         self.wizard_saving=true;self.wizard_step=step;self.wizard=Some(draft);
                         return;
                     }
@@ -5492,6 +5506,35 @@ fn wizard_draft_cancel_preserves_existing_project_and_validates_final_fields(){
     s.wizard=None;
     assert_eq!(s.project_name,"Existing");assert!(s.sources.is_empty());assert!(!s.dirty);assert!(s.worker.is_none());
     s.dirty=true;assert!(!s.begin_project_wizard());
+}
+#[cfg(test)]
+#[test]
+fn wizard_registry_sync_preserves_parent_and_draft_selection_boundaries(){
+    use disc_archive::media::{ServiceRegistry,ConnectionSettings,RegisteredService,Service,Scope};
+    let mut s=Studio::default();s.project_name="Existing".into();
+    s.global_registry=Some(ServiceRegistry::default());
+    s.global_registry_attempted=true;
+    assert!(s.begin_project_wizard());
+    let mut draft=s.wizard.take().unwrap();
+    let c=ConnectionSettings{instance:"new_music".into(),service:Service::Lidarr,base_url:"https://localhost:8686".into(),mappings:vec![],scope:Scope::All};
+    let mut next=ServiceRegistry::default();
+    next.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    draft.global_registry=Some(next.clone());
+    draft.global_registry_attempted=true;
+    draft.project_name="Draft".into();
+    draft.media_connections.push(c.clone());
+    s.sync_wizard_registry(&draft);
+    assert_eq!(s.global_registry.as_ref(),Some(&next));
+    assert!(s.media_connections.is_empty());
+    assert_eq!(s.project_name,"Existing");
+    assert!(!s.dirty);
+    // Cancellation leaves shared settings available, not the draft project.
+    drop(draft);
+    assert!(s.begin_project_wizard());
+    let again=s.wizard.as_ref().unwrap();
+    assert_eq!(again.global_registry.as_ref(),Some(&next));
+    assert!(again.media_connections.is_empty());
+    assert!(again.global_selected.is_empty());
 }
 #[cfg(test)]
 #[test]
