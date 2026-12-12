@@ -346,6 +346,7 @@ fn picker_visible_spans(spans:&[PickerSpan],range:std::ops::Range<usize>)->Vec<(
     visible
 }
 struct Studio {
+    settings_open:bool,
     picker_focus:Option<String>,
     inline_expanded:std::collections::BTreeSet<String>,
     inline_cache:std::collections::BTreeMap<String,InlineTree>,
@@ -386,7 +387,7 @@ struct Studio {
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
-    fn default()->Self{Self{picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
+    fn default()->Self{Self{settings_open:false,picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
         worker:None,activity:None,activity_started:None,media_cancel:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),inventory_filter:InventoryFilter::default(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,image_receipt_recovered:false,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
@@ -1201,7 +1202,7 @@ impl Studio{
             ];
             for (index,(tab,label,detail)) in steps.into_iter().enumerate(){
                 ui.push_id(("guided_setup",index),|ui|ui.horizontal_wrapped(|ui|{
-                    if ui.button(label).clicked(){self.tab=tab;}
+                    if ui.button(label).clicked(){if tab==14{self.settings_open=true;}else{self.tab=tab;}}
                     ui.weak(detail);
                 }));
             }
@@ -3264,14 +3265,13 @@ impl Studio{
                 }
             });
             if let Some(c)=chosen{if self.guard_detailed_scope_transition(){self.select_saved_media(c);self.media_config_open=false;}}
-            if self.media_connections.is_empty(){ui.label("No saved service yet. Add a service or import a reusable profile in Service setup.");}
+            self.media_config_open=false;
+            if !self.global_registry_attempted&&self.registry_reload_allowed(){self.reload_global_registry();}
+            if self.global_registry.as_ref().is_some_and(|r|r.services.is_empty()){ui.label("No media services configured. Open Application settings to configure Sonarr, Radarr or Lidarr.");}
+            if self.media_connections.is_empty(){ui.label("No saved project service selection. Choose configured services in Library / sources.");}
             ui.horizontal_wrapped(|ui|{
-                if ui.selectable_label(!self.media_config_open,"Library & review").clicked(){self.media_config_open=false;self.media_remove_confirm=false;}
-                if ui.selectable_label(self.media_config_open,"Service setup").clicked()&&self.guard_detailed_scope_transition(){self.media_config_open=true;self.media_scope_open=false;}
-                if ui.button("Add service").clicked()&&self.guard_detailed_scope_transition(){
-                    self.select_saved_media(ConnectionSettings{instance:String::new(),service:Service::Sonarr,base_url:String::new(),mappings:vec![],scope:disc_archive::media::Scope::All});
-                    self.media_config_open=true;
-                }
+                if ui.button("Application settings").clicked(){self.settings_open=true;}
+                if ui.button("Library / sources").clicked(){self.tab=0;}
             });
             if self.detailed_scope_draft_pending(){
                 ui.strong("Detailed media selection pending. Save or discard before changing providers or project revision.");
@@ -3813,7 +3813,7 @@ impl Studio{
         // Do not alter the existing registry or project connection.
         draft.instance.clear();
         self.global_draft=Some(draft);self.global_edit_id=None;self.global_http=false;self.global_remove_confirm=false;
-        self.tab=14;self.status="Enter a distinct provider ID, save the connection, enter its own API key and authorize HTTP only if needed. The historical provider is retained.".into();self.status_error=false;
+        self.settings_open=true;self.status="Enter a distinct provider ID, save the connection, enter its own API key and authorize HTTP only if needed. The historical provider is retained.".into();self.status_error=false;
         Ok(())
     }
     fn open_provider_mapping_editor(&mut self,saved:disc_archive::media::ConnectionSettings){
@@ -3829,7 +3829,7 @@ impl Studio{
             let mut draft=saved;draft.scope=Scope::All;
             self.global_draft=Some(draft);self.global_edit_id=None;self.global_http=false;
         }
-        self.global_remove_confirm=false;self.tab=14;
+        self.global_remove_confirm=false;self.settings_open=true;
     }
     fn mapping_repair_ui(&mut self,ui:&mut egui::Ui){
         let Some((revision,saved,entry))=self.pending_mapping.clone() else{return;};
@@ -3959,7 +3959,7 @@ impl Studio{
         let reload_allowed=self.registry_reload_allowed();
         let can_adopt=!self.dirty&&!self.initial_source_drafts_pending()&&self.worker.is_none()&&self.burn_requests.is_empty()&&self.project_revision.is_some()&&self.project_path.is_some();
         ui.horizontal_wrapped(|ui|{
-            if ui.button("Configure services").clicked(){self.tab=14;}
+            if ui.button("Configure services").clicked(){self.settings_open=true;}
             if ui.add_enabled(reload_allowed,egui::Button::new("Reload configured services")).on_hover_text("Finish pending work and apply or discard provider drafts before reloading configured services.").clicked(){self.reload_global_registry();}
             if ui.add_enabled(!scope_pending&&!self.global_selection_dirty,egui::Button::new("Detailed media observations")).clicked(){self.tab=13;}
         });
@@ -4387,7 +4387,7 @@ impl Studio{
         if appearance!=previous{apply_theme(ui.ctx(),appearance);}
         ui.separator();ui.heading("Media service connections");
         ui.weak("Configure services once for this Windows user.");
-        if self.project_path.is_some()&&ui.button("Return to Library / sources").clicked(){self.tab=0;}
+        if self.project_path.is_some()&&ui.button("Return to Library / sources").clicked(){self.settings_open=false;self.tab=0;}
         if !self.global_registry_attempted&&self.registry_reload_allowed(){self.reload_global_registry();}
         if ui.add_enabled(self.registry_reload_allowed(),egui::Button::new("Reload saved connections")).on_hover_text("Finish pending work and apply or discard provider drafts before reloading configured services.").clicked(){self.reload_global_registry();}
         let Some(registry)=self.global_registry.clone() else{ui.label("Service registry unavailable.");return;};
@@ -4529,7 +4529,7 @@ impl Studio{
                 }
             }
         }
-        if ui.button("Configure media services").clicked(){self.tab=14;}
+        if ui.button("Configure media services").clicked(){self.settings_open=true;}
         ui.weak("Settings are saved with a project revision. Project/catalog/journal paths remain explicitly chosen; project saves use a temporary sibling for safe publication. Free-space checks are snapshots, not reservations.");
     }
     fn authorize_exit(&mut self,ctx:&egui::Context)->bool{
@@ -4582,7 +4582,7 @@ impl Studio{
                     ui.label(egui::RichText::new("Archive workspace  /  Windows preview").small().weak());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    if ui.add_enabled(self.worker.is_none(),egui::Button::new("Settings")).clicked(){self.tab=14;}
+                    if ui.add_enabled(self.worker.is_none(),egui::Button::new("Settings")).clicked(){self.settings_open=true;}
                     if self.project_has_unsaved_work(){ui.label(egui::RichText::new("Unsaved changes").strong());}
                 });
             });
@@ -4695,7 +4695,7 @@ impl Studio{
                 10=>self.burn_ui(ui,ctx),
                 12=>self.storage_ui(ui),
                 13=>self.media_settings_ui(ui),
-                14=>self.global_services_ui(ui),
+                14=>{self.settings_open=true;self.tab=11;},
                 5=>{ui.heading("Close project");ui.label("Closing the project discards unsaved project settings, inventory, plan and unapplied provider selections. Saved files, catalogs and journals are not deleted.");
                 if self.initial_source_drafts_pending(){ui.strong("Provider selection drafts remain unapplied.");if ui.button("Review provider drafts").clicked(){self.tab=0;}}
                 else if self.dirty{ui.strong("Unsaved changes remain.");if ui.button("Save project").clicked(){self.save_current_project(ctx);}
@@ -4705,6 +4705,11 @@ impl Studio{
                 _=>{ui.label("Closing disc plan discards unsaved edits.");if ui.button("Confirm close plan").clicked(){self.plan=None;self.selected=None;self.dirty=true;self.tab=0;self.status="Plan closed".into();}if ui.button("Cancel").clicked(){self.tab=1;}}
             });});
         });
+        if self.settings_open{
+            let mut open=true;
+            egui::Window::new("Application settings").id(egui::Id::new("application_settings_dialog")).open(&mut open).resizable(true).default_width(740.).vscroll(true).show(ctx,|ui|{ui.add_enabled_ui(self.worker.is_none(),|ui|self.global_services_ui(ui));});
+            if !open{self.settings_open=false;}
+        }
         if self.tab!=initial_tab{if self.tab!=0&&self.worker.is_none(){self.stash_inline_tree();}self.burn_confirm=false;self.verify_confirm=false;self.reconcile_confirm=false;self.manual_confirm=false;if self.tab==1{self.media_checked=None;}}
         self.maybe_autosave(ctx);
         self.monitor_media(ctx);
@@ -5167,7 +5172,7 @@ fn planner_folder_and_capacity_display(){
 const NAVIGATION:&[(&str,&[(usize,&str)])]=&[
     ("ARCHIVE WORKFLOW",&[(11,"Overview"),(0,"Library / sources"),(1,"Disc planner"),(7,"Create images"),(10,"Burn discs"),(9,"Burn journal & verify"),(6,"Archive catalog")]),
     ("REVIEW & TOOLS",&[(13,"Media review"),(4,"Duplicate review"),(2,"Compare strategies"),(8,"Optical drives")]),
-    ("SETTINGS",&[(14,"Application settings"),(12,"Project storage")]),
+    ("PROJECT OPTIONS",&[(12,"Project storage")]),
 ];
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Appearance{Dark,Light,StormforgedDark,StormforgedLight}
@@ -5277,7 +5282,7 @@ fn studio_palette_and_responsive_tiles(){
 fn navigation_preserves_every_workspace(){
     let mut ids:Vec<_>=NAVIGATION.iter().flat_map(|(_,pages)|pages.iter().map(|(id,_)|*id)).collect();
     ids.sort_unstable();
-    assert_eq!(ids,vec![0,1,2,4,6,7,8,9,10,11,12,13,14]);
+    assert_eq!(ids,vec![0,1,2,4,6,7,8,9,10,11,12,13]);
     assert_eq!(Studio::default().tab,11);
 }
 fn studio_icon()->egui::IconData{
@@ -5366,7 +5371,7 @@ mod redesigned_workspace_smoke_tests{
                         let ctx=egui::Context::default();
                         apply_theme(&ctx,appearance);
                         let mut studio=Studio::default();
-                        studio.tab=tab;
+                        studio.tab=tab;studio.settings_open=true;
                         if populated{
                             studio.sources=vec!["fixture".into()];
                             studio.inventory=Some(Inventory{files:entries.clone(),..Default::default()});
@@ -5792,7 +5797,7 @@ mod redesigned_workspace_smoke_tests{
         assert!(draft.instance.is_empty());assert_eq!(draft.base_url,changed.base_url);assert_eq!(draft.scope,Scope::All);
         assert!(!s.global_http);assert!(s.global_edit_id.is_none());assert!(s.worker.is_none());assert!(!s.dirty);
         assert_eq!(s.media_connections,vec![old.clone()]);assert_eq!(s.media_http_trust,vec![HttpTrust::for_connection(&old)]);
-        assert_eq!(s.tab,14);
+        assert!(s.settings_open);assert_eq!(s.tab,11);
     }
     #[test]
     fn media_proposal_confirmation_requires_current_revision_and_explicit_action(){
