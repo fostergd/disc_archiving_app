@@ -4538,7 +4538,9 @@ impl Studio{
             self.spawn_named(ui.ctx(),"Reviewing machine credentials",move||{
                 #[cfg(windows)]{
                     let r=disc_archive::media_api::credential_inventory()?;
-                    Ok(Work::Exported(format!("Credential inventory: {} registered, {} retained (may be used by older projects), {} unverified. No credentials removed.",r.registered,r.retained,r.unverified)))
+                    let mut report=format!("Credential inventory: {} registered, {} retained (may be used by older projects), {} unverified. {} retained endpoints identified. No credentials removed.",r.registered,r.retained,r.unverified,r.identified_retained.len());
+                    for c in r.identified_retained{report.push_str(&format!("\n{} | {} | {}",c.service.label(),c.instance,c.base_url));}
+                    Ok(Work::Exported(report))
                 }
                 #[cfg(not(windows))]{anyhow::bail!("Windows machine credential storage is required")}
             });
@@ -4564,7 +4566,7 @@ impl Studio{
                 }
             });
         }
-        let mut save=None;let mut key=None;let mut test=None;let mut remove_global=None;let mut key_status=None;let mut remove_key=None;let mut cancel=false;
+        let mut save=None;let mut key=None;let mut test=None;let mut remove_global=None;let mut key_status=None;let mut remove_key=None;let mut identify_key=None;let mut cancel=false;
         if let Some(c)=self.global_draft.as_mut(){
             let before=(c.instance.clone(),c.service,c.base_url.clone());
             ui.separator();ui.strong("Connection details");
@@ -4593,6 +4595,13 @@ impl Studio{
             let exact_saved=registry.services.contains(&entry);
             if ui.add_enabled(valid&&registry_edit_allowed,egui::Button::new("Save connection")).clicked(){save=Some(entry.clone());}
             ui.strong("API key");
+            if !exact_saved&&valid{
+                ui.weak("For an existing retained key, enter its original service, name and URL. Identification records endpoint metadata only; it does not register or change a key.");
+                if ui.add_enabled(registry_edit_allowed,egui::Button::new("Identify existing retained key")).clicked(){identify_key=Some(c.clone());}
+                ui.weak("Revoking this exact retained key affects all Windows users and may prevent older projects from refreshing.");
+                ui.checkbox(&mut self.global_key_remove_confirm,"Confirm revocation of this retained endpoint");
+                if ui.add_enabled(registry_edit_allowed&&self.global_key_remove_confirm,egui::Button::new("Remove retained key by identity")).clicked(){retained_remove=Some(c.clone());self.global_key_remove_confirm=false;}
+            }
             ui.weak("Stored encrypted on this machine for the exact connection. Save the connection before entering or replacing its key.");
             if ui.add_enabled(exact_saved&&registry_edit_allowed,egui::Button::new("Enter / replace API key")).clicked(){key=Some(entry.clone());}
             if ui.add_enabled(exact_saved,egui::Button::new("Check stored key")).clicked(){key_status=Some(c.clone());}
@@ -4624,7 +4633,13 @@ impl Studio{
             }
         }
         if cancel{self.global_draft=None;self.global_edit_id=None;self.global_http=false;self.global_remove_confirm=false;self.global_key_remove_confirm=false;}
-        if let Some(c)=retained_remove{
+        if let Some(c)=identify_key{
+            if !self.registry_reload_allowed(){self.status="Finish pending work before identifying credentials.".into();self.status_error=true;return;}
+            self.spawn_named(ui.ctx(),"Identifying retained credential",move||{
+                #[cfg(windows)]{disc_archive::media_api::identify_retained_key(&c)?;Ok(Work::Exported("Credential endpoint identified; key and project snapshots unchanged".into()))}
+                #[cfg(not(windows))]{let _=c;anyhow::bail!("Windows machine credential storage is required")}
+            });
+        }else if let Some(c)=retained_remove{
             if !self.registry_reload_allowed(){self.status="Finish pending work before removing credentials.".into();self.status_error=true;return;}
             self.spawn_named(ui.ctx(),"Removing retained credential",move||{
                 #[cfg(windows)]{disc_archive::media_api::delete_retained_key(&c)?;Ok(Work::Exported("Retained API key removed; project snapshots unchanged".into()))}

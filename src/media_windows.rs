@@ -122,6 +122,66 @@ fn machine_key_name(c:&ConnectionSettings)->Result<String>{
 fn machine_key_path(c:&ConnectionSettings)->Result<PathBuf>{
     Ok(crate::media::machine::base()?.join("DiscArchiveStudio").join(machine_key_name(c)?))
 }
+// Non-secret endpoint identity only. The filename is independently derived
+// from this identity; metadata never contains keys, mappings or scope rules.
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialEndpoint{
+    instance:String,service:Service,base_url:String,
+}
+impl CredentialEndpoint{
+    fn from_connection(c:&ConnectionSettings)->Self{
+        Self{instance:c.instance.clone(),service:c.service,base_url:c.base_url.clone()}
+    }
+    fn connection(self)->ConnectionSettings{
+        ConnectionSettings{instance:self.instance,service:self.service,base_url:self.base_url,mappings:vec![],scope:Scope::All}
+    }
+}
+fn endpoint_metadata_path(path:&Path)->PathBuf{path.with_extension("endpoint.json")}
+fn write_endpoint_metadata(path:&Path,c:&ConnectionSettings)->Result<()>{
+    use std::io::Write;
+    crate::media::machine::require_administrator()?;
+    let filename=machine_key_name(c)?;
+    if path.file_name().and_then(|v|v.to_str())!=Some(filename.as_str()){bail!("Credential identity does not match filename");}
+    let meta=endpoint_metadata_path(path);
+    match std::fs::symlink_metadata(&meta){
+        Ok(_)=>crate::media::machine::verify_path(&meta,false)?,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.into()),
+    }
+    let bytes=serde_json::to_vec(&CredentialEndpoint::from_connection(c))?;
+    if bytes.len()>16384{bail!("Credential endpoint metadata exceeds size limit");}
+    let mut temp=tempfile::NamedTempFile::new_in(path.parent().context("Missing credential directory")?)?;
+    crate::media::machine::protect_new_file(temp.path())?;
+    temp.write_all(&bytes)?;temp.as_file().sync_all()?;
+    temp.persist(&meta).map_err(|e|e.error)?;
+    crate::media::machine::verify_path(&meta,false)
+}
+fn read_endpoint_metadata(path:&Path)->Result<ConnectionSettings>{
+    crate::media::machine::verify_path(path,false)?;
+    let meta=endpoint_metadata_path(path);
+    crate::media::machine::verify_path(&meta,false)?;
+    let mut bytes=Vec::new();
+    File::open(meta)?.take(16385).read_to_end(&mut bytes)?;
+    if bytes.len()>16384{bail!("Credential endpoint metadata exceeds size limit");}
+    let c=serde_json::from_slice::<CredentialEndpoint>(&bytes)?.connection();
+    let name=machine_key_name(&c)?;
+    if path.file_name().and_then(|v|v.to_str())!=Some(name.as_str()){bail!("Credential endpoint metadata does not match filename");}
+    Ok(c)
+}
+/// Explicitly identify an existing credential from a reviewed endpoint.
+/// No network access, key replacement, or project changes.
+pub fn identify_retained_key(c:&ConnectionSettings)->Result<()>{
+    identify_retained_key_at(&crate::media::machine::base()?,c)
+}
+fn identify_retained_key_at(base:&Path,c:&ConnectionSettings)->Result<()>{
+    let name=machine_key_name(c)?;
+    crate::media::with_machine_registry_lock_at(base,|_|{
+        let path=base.join("DiscArchiveStudio").join(&name);
+        let _key=load_key_at(&path,c)?;
+        write_endpoint_metadata(&path,c)
+    })
+}
 /// A read-only count of protected credential files. Unmatched names do
 /// not prove that an endpoint is unused; historical projects may refer to it.
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -129,6 +189,7 @@ pub struct CredentialInventory{
     pub registered:usize,
     pub retained:usize,
     pub unverified:usize,
+    pub identified_retained:Vec<ConnectionSettings>,
 }
 pub fn credential_inventory()->Result<CredentialInventory>{
     let base=crate::media::machine::base()?;
@@ -139,7 +200,7 @@ fn credential_inventory_at(base:&Path,registry:&crate::media::ServiceRegistry)->
     crate::media::machine::verify_path(&dir,true)?;
     let mut known=std::collections::BTreeSet::new();
     for entry in &registry.services{known.insert(machine_key_name(&entry.connection()?)?);}
-    let mut report=CredentialInventory{registered:0,retained:0,unverified:0};
+    let mut report=CredentialInventory{registered:0,retained:0,unverified:0,identified_retained:vec![]};
     for item in std::fs::read_dir(&dir)?{
         let item=item?;
         let name=item.file_name();
@@ -148,8 +209,9 @@ fn credential_inventory_at(base:&Path,registry:&crate::media::ServiceRegistry)->
         if hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||crate::media::machine::verify_path(&item.path(),false).is_err(){
             report.unverified+=1;continue;
         }
-        if known.contains(name){report.registered+=1;}else{report.retained+=1;}
+        if known.contains(name){report.registered+=1;}else{report.retained+=1;if let Ok(c)=read_endpoint_metadata(&item.path()){report.identified_retained.push(c);}}
     }
+    report.identified_retained.sort_by(|a,b|(&a.instance,&a.base_url,a.service.label()).cmp(&(&b.instance,&b.base_url,b.service.label())));
     Ok(report)
 }
 #[test]
@@ -169,9 +231,39 @@ fn machine_credential_inventory_counts_retained_without_deleting_or_decrypting()
     std::fs::write(dir.join("credential-invalid.dpapi"),b"unverified").unwrap();
     let mut registry=ServiceRegistry::default();
     registry.upsert(RegisteredService::from_connection(&c),false).unwrap();
-    assert_eq!(credential_inventory_at(base,&registry).unwrap(),CredentialInventory{registered:1,retained:1,unverified:1});
+    assert_eq!(credential_inventory_at(base,&registry).unwrap(),CredentialInventory{registered:1,retained:1,unverified:1,identified_retained:vec![]});
     assert_eq!(std::fs::read(&retained).unwrap(),before);
     assert!(active.exists());
+}
+#[test]
+fn protected_endpoint_metadata_identifies_retained_key_without_project(){
+    use crate::media::ServiceRegistry;
+    let root=tempfile::tempdir().unwrap();
+    let base=root.path();crate::media::machine::provision_at(base).unwrap();
+    let dir=base.join("DiscArchiveStudio");
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Lidarr,base_url:"https://localhost:8686".into(),mappings:vec![],scope:Scope::All};
+    let key=ApiKey::new("fixture_metadata_key").unwrap();
+    let path=dir.join(machine_key_name(&c).unwrap());
+    store_key_at(&path,&c,&key).unwrap();
+    let before=std::fs::read(&path).unwrap();
+    let empty=ServiceRegistry::default();
+    assert!(credential_inventory_at(base,&empty).unwrap().identified_retained.is_empty());
+    crate::media::machine::with_standard_token(||assert!(identify_retained_key_at(base,&c).is_err()));
+    identify_retained_key_at(base,&c).unwrap();
+    let meta=endpoint_metadata_path(&path);
+    crate::media::machine::verify_path(&meta,false).unwrap();
+    assert_eq!(credential_inventory_at(base,&empty).unwrap().identified_retained,vec![c.clone()]);
+    assert_eq!(std::fs::read(&path).unwrap(),before);
+    let data=std::fs::read(&meta).unwrap();
+    assert!(!data.windows(key.0.len()).any(|v|v==key.0));
+    let mut wrong=c.clone();wrong.base_url="https://localhost:8687".into();
+    assert!(identify_retained_key_at(base,&wrong).is_err());
+    std::fs::write(&meta,serde_json::to_vec(&CredentialEndpoint::from_connection(&wrong)).unwrap()).unwrap();
+    assert!(credential_inventory_at(base,&empty).unwrap().identified_retained.is_empty());
+    identify_retained_key_at(base,&c).unwrap();
+    let reviewed=read_endpoint_metadata(&path).unwrap();
+    delete_retained_key_at(base,&reviewed).unwrap();
+    assert!(credential_inventory_at(base,&empty).unwrap().identified_retained.is_empty());
 }
 /// Explicitly revoke a retained key using the endpoint identity from a
 /// saved project. Never infer that an unregistered key is unused.
@@ -222,6 +314,9 @@ pub fn store_key(entry:&crate::media::RegisteredService,key:&ApiKey)->Result<()>
     let c=entry.connection()?;
     crate::media::with_machine_service_mutation(entry,||{
         let path=machine_key_path(&c)?;
+        // Metadata precedes key publication. A metadata-only record after
+        // an interrupted write is ignored by inventory (no credential file).
+        write_endpoint_metadata(&path,&c)?;
         store_key_at(&path,&c,key)
     })
 }
