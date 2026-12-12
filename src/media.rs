@@ -362,11 +362,13 @@ impl LegacyMigrationReview{
         // finishes. The source is never written or elevated into trust.
         use std::os::windows::fs::OpenOptionsExt;
         if machine::is_protected_registry_base(source)?{bail!("Invalid legacy source");}
-        let dir=registry_dir(source,false)?.context("Legacy registry directory missing")?;
-        // Pin both directory components without delete sharing. Reject
-        // reparse points on the opened handles, not just the earlier paths.
-        let _base_guard=legacy_directory_guard(source)?;
-        let _dir_guard=legacy_directory_guard(&dir)?;
+        // Pin the entire source directory chain from its filesystem root
+        // downwards before any file is opened. Do not canonicalize away
+        // reparse points: each component must be an actual directory.
+        let dir=source.join("DiscArchiveStudio");
+        let _directory_guards=legacy_directory_chain(&dir)?;
+        // Recheck the source classification after acquiring the guards.
+        if machine::is_protected_registry_base(source)?{bail!("Invalid legacy source");}
         let mut source_guard=std::fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00200000).open(dir.join("services.json"))
             .context("Legacy registry changed or is busy; review again")?;
         let meta=source_guard.metadata()?;
@@ -389,11 +391,32 @@ impl LegacyMigrationReview{
     }
 }
 #[cfg(windows)]
+fn legacy_directory_chain(path:&Path)->Result<Vec<File>>{
+    use std::path::Component;
+    if !path.is_absolute(){bail!("Legacy directory must be absolute");}
+    let mut current=PathBuf::new();
+    let mut guards=Vec::new();
+    for component in path.components(){
+        match component{
+            Component::Prefix(_) => current.push(component.as_os_str()),
+            Component::RootDir | Component::Normal(_) => {
+                current.push(component.as_os_str());
+                guards.push(legacy_directory_guard(&current)?);
+            }
+            _=>bail!("Invalid legacy directory component"),
+        }
+    }
+    if guards.is_empty(){bail!("Missing legacy directory components");}
+    Ok(guards)
+}
+#[cfg(windows)]
 fn legacy_directory_guard(path:&Path)->Result<File>{
     use std::os::windows::fs::OpenOptionsExt;
     // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
-    // allow other readers/writers but deny directory deletion/rename.
-    let file=std::fs::OpenOptions::new().read(true).share_mode(3).custom_flags(0x02200000).open(path)?;
+    // FILE_READ_ATTRIBUTES rather than GENERIC_READ avoids requiring
+    // enumeration permission on every ancestor. Deny write/delete sharing
+    // to prevent reparse-point mutation or directory replacement.
+    let file=std::fs::OpenOptions::new().access_mode(0x80).share_mode(1).custom_flags(0x02200000).open(path)?;
     let meta=file.metadata()?;
     if !meta.is_dir()||redirected(&meta){bail!("Invalid legacy registry directory");}
     Ok(file)
@@ -448,6 +471,22 @@ fn legacy_migration_review_rejects_changed_source_or_destination(){
     assert!(review.confirm(&prior,&changed).is_err());
     assert!(prior.review_legacy_profiles(&legacy).unwrap().confirm(&legacy,&legacy).is_err());
     assert_eq!(prior.review_legacy_profiles(&legacy).unwrap().confirm(&prior,&legacy).unwrap(),legacy);
+}
+#[cfg(all(test,windows))]
+#[test]
+fn legacy_directory_chain_denies_ancestor_substitution(){
+    let root=tempfile::tempdir().unwrap();
+    let ancestor=root.path().join("ancestor");
+    let source=ancestor.join("legacy");
+    let dir=source.join("DiscArchiveStudio");
+    std::fs::create_dir_all(&dir).unwrap();
+    let guards=legacy_directory_chain(&dir).unwrap();
+    assert!(guards.len()>=3);
+    assert!(std::fs::rename(&ancestor,root.path().join("moved")).is_err());
+    assert!(std::fs::rename(&source,ancestor.join("replacement")).is_err());
+    assert!(legacy_directory_chain(&dir.join("..").join("DiscArchiveStudio")).is_err());
+    drop(guards);
+    std::fs::rename(&ancestor,root.path().join("moved")).unwrap();
 }
 #[cfg(all(test,windows))]
 #[test]
