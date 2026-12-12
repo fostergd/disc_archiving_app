@@ -80,6 +80,41 @@ fn native_machine_credential_file_replacement(){
     let mut wrong=c.clone();wrong.base_url="https://localhost:8990".into();assert!(load_key_at(&path,&wrong).is_err());
     let bytes=std::fs::read(&path).unwrap();assert!(!bytes.windows(second.0.len()).any(|v|v==second.0));
 }
+// Run explicitly on the disposable Windows CI runner. No account creation
+// occurs in normal tests or in the production application.
+#[test]
+#[ignore = "requires isolated CI account provisioned by Windows workflow"]
+fn distinct_windows_account_reads_but_cannot_mutate_machine_credentials(){
+    use crate::media::{RegisteredService,ServiceRegistry};
+    let base=PathBuf::from(std::env::var_os("DAS_CI_TEST_ROOT").expect("Isolated CI fixture directory required"));
+    crate::media::machine::provision_at(&base).unwrap();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let mut registry=ServiceRegistry::default();
+    registry.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    ServiceRegistry::save_impl(&base,&ServiceRegistry::default(),&registry,true).unwrap();
+    let path=base.join("DiscArchiveStudio").join(machine_key_name(&c).unwrap());
+    let key=ApiKey::new("fixture_distinct_account_key").unwrap();
+    let replacement=ApiKey::new("fixture_replacement").unwrap();
+    write_endpoint_metadata(&path,&c).unwrap();store_key_at(&path,&c,&key).unwrap();
+    let before=std::fs::read(&path).unwrap();
+    let review=credential_review_at(&path).unwrap();
+    crate::media::machine::with_distinct_test_account(||{
+        assert_eq!(ServiceRegistry::load_protected(&base).unwrap(),registry);
+        assert_eq!(load_key_at(&path,&c).unwrap().0,key.0);
+        assert_eq!(read_endpoint_metadata(&path).unwrap(),c);
+        assert!(ServiceRegistry::save_impl(&base,&registry,&ServiceRegistry::default(),true).is_err());
+        assert!(store_key_at(&path,&c,&replacement).is_err());
+        assert!(write_endpoint_metadata(&path,&c).is_err());
+        assert!(delete_key_at(&path).is_err());
+        assert!(revoke_reviewed_at(&path,&c,&review).is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+    });
+    assert_eq!(std::fs::read(&path).unwrap(),before);
+    assert_eq!(ServiceRegistry::load_protected(&base).unwrap(),registry);
+    revoke_reviewed_at(&path,&c,&review).unwrap();
+    assert!(!path.exists());assert!(!endpoint_metadata_path(&path).exists());
+}
 #[test]
 fn native_standard_token_credential_access_and_removal(){
     let root=tempfile::tempdir().unwrap();

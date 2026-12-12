@@ -197,6 +197,49 @@ pub(crate) fn with_standard_token<T>(f:impl FnOnce()->T)->T{
     let guard=Impersonation;
     let result=f();drop(guard);result
 }
+#[cfg(test)]
+pub(crate) fn with_distinct_test_account<T>(f:impl FnOnce()->T)->T{
+    #[link(name="advapi32")]
+    extern "system"{
+        fn LogonUserW(user:*const u16,domain:*const u16,password:*const u16,kind:u32,provider:u32,token:*mut Ptr)->i32;
+        fn ImpersonateLoggedOnUser(token:Ptr)->i32;
+        fn RevertToSelf()->i32;
+        fn OpenProcessToken(process:Ptr,access:u32,token:*mut Ptr)->i32;
+        fn GetTokenInformation(token:Ptr,kind:u32,out:Ptr,len:u32,needed:*mut u32)->i32;
+        fn EqualSid(a:Ptr,b:Ptr)->i32;
+    }
+    #[link(name="kernel32")]
+    extern "system"{fn GetCurrentProcess()->Ptr;fn CloseHandle(handle:Ptr)->i32;}
+    struct Token(Ptr);
+    impl Drop for Token{fn drop(&mut self){if !self.0.is_null(){unsafe{CloseHandle(self.0);}}}}
+    struct Impersonation;
+    impl Drop for Impersonation{fn drop(&mut self){if unsafe{RevertToSelf()}==0{std::process::abort();}}}
+    fn user_info(token:Ptr)->Vec<usize>{
+        let mut needed=0;
+        unsafe{GetTokenInformation(token,1,null_mut(),0,&mut needed);}
+        assert!(needed>0&&needed<65536);
+        let mut buf=vec![0usize;(needed as usize+std::mem::size_of::<usize>()-1)/std::mem::size_of::<usize>()];
+        assert_ne!(unsafe{GetTokenInformation(token,1,buf.as_mut_ptr().cast(),needed,&mut needed)},0);
+        buf
+    }
+    let user=std::env::var("DAS_CI_TEST_ACCOUNT").expect("Disposable CI account required");
+    let password=std::env::var("DAS_CI_TEST_PASSWORD").expect("Disposable CI credential required");
+    let user:Vec<u16>=user.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut password:Vec<u16>=password.encode_utf16().chain(std::iter::once(0)).collect();
+    let domain=[46u16,0];
+    let mut distinct=Token(null_mut());
+    let ok=unsafe{LogonUserW(user.as_ptr(),domain.as_ptr(),password.as_ptr(),2,0,&mut distinct.0)};
+    for unit in &mut password{unsafe{std::ptr::write_volatile(unit,0);}}
+    assert_ne!(ok,0,"Disposable account logon failed");
+    let mut original=Token(null_mut());
+    assert_ne!(unsafe{OpenProcessToken(GetCurrentProcess(),8,&mut original.0)},0);
+    let a=user_info(original.0);let b=user_info(distinct.0);
+    assert_eq!(unsafe{EqualSid(a[0] as Ptr,b[0] as Ptr)},0,"Test account must have a distinct user SID");
+    assert_ne!(unsafe{ImpersonateLoggedOnUser(distinct.0)},0);
+    let guard=Impersonation;
+    assert!(require_administrator().is_err(),"Disposable account must not be an administrator");
+    let result=f();drop(guard);result
+}
 #[test]
 fn native_standard_token_can_read_but_cannot_modify_registry(){
     require_administrator().unwrap();

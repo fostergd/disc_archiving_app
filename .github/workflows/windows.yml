@@ -62,6 +62,35 @@ jobs:
       - name: Fail early on native HTTP cancellation regressions
         run: cargo test --locked --lib --features gui media_api::native::tests::async_transport_cancels_pending_ -- --show-output --test-threads=1
       - run: cargo test --locked --all-targets --features gui -- --show-output
+      - name: Verify distinct standard Windows account machine credential access
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'DASci' + [Guid]::NewGuid().ToString('N').Substring(0,12)
+          $password = 'Aa1!' + [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
+          $root = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) ('DAS-ci-' + [Guid]::NewGuid().ToString('N'))
+          $created = $false
+          try {
+            $secure = ConvertTo-SecureString $password -AsPlainText -Force
+            New-LocalUser -Name $name -Password $secure -Description 'Disposable Disc Archive CI test account' | Out-Null
+            $created = $true
+            $sid = (Get-LocalUser -Name $name).SID.Value
+            if (-not (Get-LocalGroupMember -SID 'S-1-5-32-545' | Where-Object { $_.SID.Value -eq $sid })) { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $name }
+            New-Item -ItemType Directory -Path $root | Out-Null
+            # Only the isolated fixture parent is made traversable. The app
+            # must provision and validate its own protected child and files.
+            & icacls $root /grant '*S-1-5-32-545:(RX)' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Fixture parent ACL failed' }
+            $env:DAS_CI_TEST_ACCOUNT = $name
+            $env:DAS_CI_TEST_PASSWORD = $password
+            $env:DAS_CI_TEST_ROOT = $root
+            cargo test --locked --lib --features gui media_api::native::distinct_windows_account_reads_but_cannot_mutate_machine_credentials -- --ignored --exact --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw 'Distinct account regression failed' }
+          } finally {
+            Remove-Item Env:DAS_CI_TEST_ACCOUNT,Env:DAS_CI_TEST_PASSWORD,Env:DAS_CI_TEST_ROOT -ErrorAction SilentlyContinue
+            if ($created) { Remove-LocalUser -Name $name }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+          }
       - name: Build locked release and capture Cargo build-script outputs
         shell: powershell
         run: |
