@@ -4540,6 +4540,8 @@ impl Studio{
                     let r=disc_archive::media_api::credential_inventory()?;
                     let mut report=format!("Credential inventory: {} registered, {} retained (may be used by older projects), {} unverified. {} retained endpoints identified. No credentials removed.",r.registered,r.retained,r.unverified,r.identified_retained.len());
                     for c in r.identified_retained{report.push_str(&format!("\n{} | {} | {}",c.service.label(),c.instance,c.base_url));}
+                    report.push_str(&format!("\n{} interrupted metadata records (no credential file).",r.interrupted_metadata.len()));
+                    for c in r.interrupted_metadata{report.push_str(&format!("\nMetadata only: {} | {} | {}",c.service.label(),c.instance,c.base_url));}
                     Ok(Work::Exported(report))
                 }
                 #[cfg(not(windows))]{anyhow::bail!("Windows machine credential storage is required")}
@@ -4562,7 +4564,7 @@ impl Studio{
                 }
             });
         }
-        let mut save=None;let mut key=None;let mut test=None;let mut remove_global=None;let mut key_status=None;let mut remove_key=None;let mut identify_key=None;let mut cancel=false;
+        let mut save=None;let mut key=None;let mut test=None;let mut remove_global=None;let mut key_status=None;let mut remove_key=None;let mut identify_key=None;let mut cleanup_metadata=None;let mut cancel=false;
         if let Some(c)=self.global_draft.as_mut(){
             let before=(c.instance.clone(),c.service,c.base_url.clone());
             ui.separator();ui.strong("Connection details");
@@ -4591,6 +4593,12 @@ impl Studio{
             let exact_saved=registry.services.contains(&entry);
             if ui.add_enabled(valid&&registry_edit_allowed,egui::Button::new("Save connection")).clicked(){save=Some(entry.clone());}
             ui.strong("API key");
+            if valid{
+                ui.collapsing("Recover interrupted metadata cleanup",|ui|{
+                    ui.weak("Use the original endpoint listed in the machine inventory. Removes only protected endpoint metadata when no credential exists. Never removes an API key.");
+                    if ui.add_enabled(registry_edit_allowed,egui::Button::new("Review metadata cleanup")).clicked(){cleanup_metadata=Some(c.clone());}
+                });
+            }
             if !exact_saved&&valid{
                 ui.weak("For an existing retained key, enter its original service, name and URL. Identification records endpoint metadata only; it does not register or change a key.");
                 if ui.add_enabled(registry_edit_allowed,egui::Button::new("Identify existing retained key")).clicked(){identify_key=Some(c.clone());}
@@ -4627,7 +4635,17 @@ impl Studio{
             }
         }
         if cancel{self.global_draft=None;self.global_edit_id=None;self.global_http=false;self.global_remove_confirm=false;}
-        if let Some(c)=identify_key{
+        if let Some(c)=cleanup_metadata{
+            if !self.registry_reload_allowed(){self.status="Finish pending work before metadata cleanup.".into();self.status_error=true;return;}
+            self.spawn_named(ui.ctx(),"Recovering interrupted metadata cleanup",move||{
+                #[cfg(windows)]{
+                    if rfd::MessageDialog::new().set_title("Confirm metadata-only cleanup").set_description(format!("Remove interrupted metadata for {} | {} | {} only if no credential exists?",c.service.label(),c.instance,c.base_url)).set_buttons(rfd::MessageButtons::YesNo).show()!=rfd::MessageDialogResult::Yes{return Ok(Work::Exported("Metadata cleanup cancelled".into()));}
+                    disc_archive::media_api::cleanup_interrupted_credential_metadata(&c)?;
+                    Ok(Work::Exported("Interrupted endpoint metadata removed; no credentials or project snapshots changed".into()))
+                }
+                #[cfg(not(windows))]{let _=c;anyhow::bail!("Windows machine credential storage is required")}
+            });
+        }else if let Some(c)=identify_key{
             if !self.registry_reload_allowed(){self.status="Finish pending work before identifying credentials.".into();self.status_error=true;return;}
             self.spawn_named(ui.ctx(),"Identifying retained credential",move||{
                 #[cfg(windows)]{disc_archive::media_api::identify_retained_key(&c)?;Ok(Work::Exported("Credential endpoint identified; key and project snapshots unchanged".into()))}

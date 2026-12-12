@@ -159,6 +159,9 @@ fn write_endpoint_metadata(path:&Path,c:&ConnectionSettings)->Result<()>{
 }
 fn read_endpoint_metadata(path:&Path)->Result<ConnectionSettings>{
     crate::media::machine::verify_path(path,false)?;
+    read_endpoint_sidecar(path)
+}
+fn read_endpoint_sidecar(path:&Path)->Result<ConnectionSettings>{
     let meta=endpoint_metadata_path(path);
     crate::media::machine::verify_path(&meta,false)?;
     let mut bytes=Vec::new();
@@ -168,6 +171,64 @@ fn read_endpoint_metadata(path:&Path)->Result<ConnectionSettings>{
     let name=machine_key_name(&c)?;
     if path.file_name().and_then(|v|v.to_str())!=Some(name.as_str()){bail!("Credential endpoint metadata does not match filename");}
     Ok(c)
+}
+/// Remove only validated metadata for a missing credential. The entire
+/// operation runs under the shared mutation lock; no ciphertext is removed.
+/// A recreated credential, malformed identity, or unsafe ACL fails closed.
+pub fn cleanup_interrupted_credential_metadata(c:&ConnectionSettings)->Result<()>{
+    cleanup_interrupted_metadata_at(&crate::media::machine::base()?,c)
+}
+fn cleanup_interrupted_metadata_at(base:&Path,c:&ConnectionSettings)->Result<()>{
+    let name=machine_key_name(c)?;
+    crate::media::with_machine_registry_lock_at(base,|_|{
+        let path=base.join("DiscArchiveStudio").join(&name);
+        match std::fs::symlink_metadata(&path){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+            Ok(_)=>bail!("Credential exists; metadata cleanup refused"),
+        }
+        let reviewed=read_endpoint_sidecar(&path)?;
+        if machine_key_name(&reviewed)?!=name{bail!("Metadata endpoint changed");}
+        // Recheck immediately before unlinking; participating writers are
+        // excluded throughout. Never follow redirected credential paths.
+        match std::fs::symlink_metadata(&path){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+            Ok(_)=>bail!("Credential reappeared; metadata cleanup refused"),
+        }
+        std::fs::remove_file(endpoint_metadata_path(&path))?;
+        Ok(())
+    })
+}
+#[test]
+fn interrupted_metadata_cleanup_preserves_recreated_credentials_and_rejects_unsafe_records(){
+    let root=tempfile::tempdir().unwrap();
+    let base=root.path();crate::media::machine::provision_at(base).unwrap();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let path=base.join("DiscArchiveStudio").join(machine_key_name(&c).unwrap());
+    let meta=endpoint_metadata_path(&path);
+    let key=ApiKey::new("fixture_cleanup_key").unwrap();
+    write_endpoint_metadata(&path,&c).unwrap();
+    let before=std::fs::read(&meta).unwrap();
+    crate::media::machine::with_standard_token(||assert!(cleanup_interrupted_metadata_at(base,&c).is_err()));
+    crate::media::with_machine_registry_lock_at(base,|_|{
+        assert!(cleanup_interrupted_metadata_at(base,&c).is_err());Ok(())
+    }).unwrap();
+    assert_eq!(std::fs::read(&meta).unwrap(),before);
+    store_key_at(&path,&c,&key).unwrap();
+    let ciphertext=std::fs::read(&path).unwrap();
+    assert!(cleanup_interrupted_metadata_at(base,&c).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(),ciphertext);
+    assert_eq!(std::fs::read(&meta).unwrap(),before);
+    delete_key_at(&path).unwrap(); // Model interrupted two-file revocation.
+    let mut wrong=c.clone();wrong.base_url="https://localhost:8990".into();
+    std::fs::write(&meta,serde_json::to_vec(&CredentialEndpoint::from_connection(&wrong)).unwrap()).unwrap();
+    assert!(cleanup_interrupted_metadata_at(base,&c).is_err());
+    assert!(meta.exists());
+    write_endpoint_metadata(&path,&c).unwrap();
+    cleanup_interrupted_metadata_at(base,&c).unwrap();
+    assert!(!meta.exists());assert!(!path.exists());
+    assert!(cleanup_interrupted_metadata_at(base,&c).is_err());
 }
 /// Explicitly identify an existing credential from a reviewed endpoint.
 /// No network access, key replacement, or project changes.
@@ -190,6 +251,7 @@ pub struct CredentialInventory{
     pub retained:usize,
     pub unverified:usize,
     pub identified_retained:Vec<ConnectionSettings>,
+    pub interrupted_metadata:Vec<ConnectionSettings>,
 }
 pub fn credential_inventory()->Result<CredentialInventory>{
     let base=crate::media::machine::base()?;
@@ -200,11 +262,20 @@ fn credential_inventory_at(base:&Path,registry:&crate::media::ServiceRegistry)->
     crate::media::machine::verify_path(&dir,true)?;
     let mut known=std::collections::BTreeSet::new();
     for entry in &registry.services{known.insert(machine_key_name(&entry.connection()?)?);}
-    let mut report=CredentialInventory{registered:0,retained:0,unverified:0,identified_retained:vec![]};
+    let mut report=CredentialInventory{registered:0,retained:0,unverified:0,identified_retained:vec![],interrupted_metadata:vec![]};
     for item in std::fs::read_dir(&dir)?{
         let item=item?;
         let name=item.file_name();
         let Some(name)=name.to_str()else{continue;};
+        if let Some(hash)=name.strip_prefix("credential-").and_then(|v|v.strip_suffix(".endpoint.json")){
+            if hash.len()==64&&hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
+                let path=dir.join(format!("credential-{hash}.dpapi"));
+                if matches!(std::fs::symlink_metadata(&path),Err(e) if e.kind()==std::io::ErrorKind::NotFound){
+                    if let Ok(c)=read_endpoint_sidecar(&path){report.interrupted_metadata.push(c);}
+                }
+            }
+            continue;
+        }
         let Some(hash)=name.strip_prefix("credential-").and_then(|v|v.strip_suffix(".dpapi"))else{continue;};
         if hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||crate::media::machine::verify_path(&item.path(),false).is_err(){
             report.unverified+=1;continue;
@@ -212,6 +283,7 @@ fn credential_inventory_at(base:&Path,registry:&crate::media::ServiceRegistry)->
         if known.contains(name){report.registered+=1;}else{report.retained+=1;if let Ok(c)=read_endpoint_metadata(&item.path()){report.identified_retained.push(c);}}
     }
     report.identified_retained.sort_by(|a,b|(&a.instance,&a.base_url,a.service.label()).cmp(&(&b.instance,&b.base_url,b.service.label())));
+    report.interrupted_metadata.sort_by(|a,b|(&a.instance,&a.base_url,a.service.label()).cmp(&(&b.instance,&b.base_url,b.service.label())));
     Ok(report)
 }
 #[test]
@@ -231,7 +303,7 @@ fn machine_credential_inventory_counts_retained_without_deleting_or_decrypting()
     std::fs::write(dir.join("credential-invalid.dpapi"),b"unverified").unwrap();
     let mut registry=ServiceRegistry::default();
     registry.upsert(RegisteredService::from_connection(&c),false).unwrap();
-    assert_eq!(credential_inventory_at(base,&registry).unwrap(),CredentialInventory{registered:1,retained:1,unverified:1,identified_retained:vec![]});
+    assert_eq!(credential_inventory_at(base,&registry).unwrap(),CredentialInventory{registered:1,retained:1,unverified:1,identified_retained:vec![],interrupted_metadata:vec![]});
     assert_eq!(std::fs::read(&retained).unwrap(),before);
     assert!(active.exists());
 }
