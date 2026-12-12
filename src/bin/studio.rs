@@ -247,7 +247,7 @@ fn check_inline_browse(project:Option<&(PathBuf,String)>,registered:Option<&(Pat
     }
     let (base,reviewed)=registered.ok_or_else(||anyhow::anyhow!("New provider must match a saved application service"))?;
     reviewed.connection()?;
-    if reviewed.profile!=ServiceProfile::from_connection(c)||!ServiceRegistry::load(base)?.services.contains(reviewed){
+    if reviewed.profile!=ServiceProfile::from_connection(c)||!ServiceRegistry::load_for_review(base)?.services.contains(reviewed){
         anyhow::bail!("Application service changed; reload and review before browsing");
     }
     if c.base_url.starts_with("http://")&&!reviewed.http_trust.as_ref().is_some_and(|t|t.matches(c)){
@@ -3112,6 +3112,7 @@ impl Studio{
 }
 impl Studio{
     fn run_media_action(&mut self,ctx:&egui::Context,c:disc_archive::media::ConnectionSettings,action:MediaAction){
+        if matches!(action,MediaAction::Store|MediaAction::Delete){self.settings_open=true;self.status="Change shared credentials only in Application settings.".into();return;}
         let trusted=self.media_http_trust.iter().any(|t|t.matches(&c));
         if self.dirty||self.worker.is_some()||!self.media_connections.contains(&c)||!media_action_allowed(&c,action,trusted,self.media_delete){return;}
         let (Some(path),Some(revision))=(self.project_path.clone(),self.project_revision.clone()) else{return;};

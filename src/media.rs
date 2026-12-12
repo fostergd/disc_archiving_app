@@ -239,20 +239,29 @@ impl ServiceRegistry{
     }
     #[cfg(windows)]
     pub fn load_machine()->Result<Self>{
-        let base=machine::base()?;
+        let base=machine::base()?;Self::load_protected(&base)
+    }
+    #[cfg(windows)]
+    fn load_protected(base:&Path)->Result<Self>{
+        machine::verify_path(&base.join("DiscArchiveStudio"),true)?;
         let path=base.join("DiscArchiveStudio").join("services.json");
         match std::fs::symlink_metadata(&path){
             Ok(_)=>machine::verify_path(&path,false)?,
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
             Err(e)=>return Err(e.into()),
         }
-        Self::load(&base)
+        Self::load(base)
     }
     #[cfg(windows)]
     pub fn save_machine(expected:&Self,next:&Self)->Result<()>{
         let base=machine::base()?;
         if Self::load_machine()?!=*expected{bail!("Machine service registry changed; reload before saving");}
         Self::save_impl(&base,expected,next,true)
+    }
+    pub fn load_for_review(base:&Path)->Result<Self>{
+        #[cfg(windows)]
+        if base==machine::program_data()?.as_path(){return Self::load_machine();}
+        Self::load(base)
     }
     // Local-only read; a missing registry is empty, not an instruction to create it.
     pub fn load(base:&Path)->Result<Self>{
@@ -273,14 +282,16 @@ impl ServiceRegistry{
         next.validate()?;
         let bytes=serde_json::to_vec_pretty(next)?;
         if bytes.len()>1024*1024{bail!("Service registry exceeds size limit");}
-        let dir=registry_dir(base,true)?.context("Service registry directory missing")?;
+        #[cfg(windows)]
+        if machine_protected{machine::require_administrator()?;machine::verify_path(&base.join("DiscArchiveStudio"),true)?;}
+        let dir=registry_dir(base,!machine_protected)?.context("Service registry directory missing")?;
         let lock=dir.join("services.lock");
         let file=std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).context("Service registry is locked; inspect before retrying")?;
         struct Lock(PathBuf,Option<File>);
         impl Drop for Lock{fn drop(&mut self){drop(self.1.take());let _=std::fs::remove_file(&self.0);}}
         let _guard=Lock(lock,Some(file));
         #[cfg(windows)]
-        if machine_protected&&Self::load_machine()?!=*expected{bail!("Machine service registry changed; reload before saving");}
+        if machine_protected&&Self::load_protected(base)?!=*expected{bail!("Machine service registry changed; reload before saving");}
         if Self::load(base)?!=*expected{bail!("Service registry changed; reload before saving");}
         let path=dir.join("services.json");
         let mut temp=tempfile::NamedTempFile::new_in(&dir)?;
@@ -329,14 +340,14 @@ pub fn mapping_update(saved:&ConnectionSettings,entry:&RegisteredService)->Resul
 pub fn adopt_project_mappings(project:&Path,revision:&str,registry_base:&Path,saved:&ConnectionSettings,reviewed:&RegisteredService)->Result<String>{
     let (mut p,actual)=crate::project::load_revision(project)?;
     if actual!=revision{bail!("Project changed; reopen before mapping repair");}
-    let registry=ServiceRegistry::load(registry_base)?;
+    let registry=ServiceRegistry::load_for_review(registry_base)?;
     if !registry.services.contains(reviewed){bail!("Global connection changed; reload and review mappings again");}
     let next=mapping_update(saved,reviewed)?;
     let slot=p.media_connections.iter_mut().find(|c|**c==*saved).context("Saved project connection changed")?;
     if *slot==next{bail!("Project mappings already match the reviewed global connection");}
     *slot=next;
     p.validate()?;
-    if !ServiceRegistry::load(registry_base)?.services.contains(reviewed){bail!("Global connection changed during mapping review");}
+    if !ServiceRegistry::load_for_review(registry_base)?.services.contains(reviewed){bail!("Global connection changed during mapping review");}
     crate::project::save_revision(project,revision,&p)
 }
 /// Endpoint replacement is deliberately not a mapping repair. API parent
@@ -365,7 +376,7 @@ pub fn adopt_unused_endpoint(project:&Path,revision:&str,registry_base:&Path,sav
         Ok(())
     }
     check_unused(&p)?;
-    if !ServiceRegistry::load(registry_base)?.services.contains(reviewed){bail!("Application connection changed; reload and review again");}
+    if !ServiceRegistry::load_for_review(registry_base)?.services.contains(reviewed){bail!("Application connection changed; reload and review again");}
     crate::media_inventory::without_instance_history(project,&saved.instance,||{
         let (mut p,actual)=crate::project::load_revision(project)?;
         if actual!=revision{bail!("Project changed; reopen before endpoint replacement");}
@@ -375,7 +386,7 @@ pub fn adopt_unused_endpoint(project:&Path,revision:&str,registry_base:&Path,sav
         p.media_http_trust.retain(|t|!t.instance.eq_ignore_ascii_case(&saved.instance));
         if let Some(t)=&reviewed.http_trust{p.media_http_trust.push(t.clone());}
         p.validate()?;
-        if !ServiceRegistry::load(registry_base)?.services.contains(reviewed){bail!("Application connection changed during review");}
+        if !ServiceRegistry::load_for_review(registry_base)?.services.contains(reviewed){bail!("Application connection changed during review");}
         crate::project::save_revision(project,revision,&p)
     })
 }

@@ -69,6 +69,18 @@ pub fn decrypt_machine_key(c:&ConnectionSettings,bytes:&[u8])->Result<ApiKey>{
     ApiKey::new(std::str::from_utf8(bytes).context("Invalid machine credential")?)
 }
 #[test]
+fn native_machine_credential_file_replacement(){
+    let root=tempfile::tempdir().unwrap();
+    crate::media::machine::provision_at(root.path()).unwrap();
+    let path=root.path().join("DiscArchiveStudio").join("fixture.dpapi");
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let first=ApiKey::new("fixture_first_key").unwrap();let second=ApiKey::new("fixture_second_key").unwrap();
+    store_key_at(&path,&c,&first).unwrap();assert_eq!(load_key_at(&path,&c).unwrap().0,first.0);
+    store_key_at(&path,&c,&second).unwrap();assert_eq!(load_key_at(&path,&c).unwrap().0,second.0);
+    let mut wrong=c.clone();wrong.base_url="https://localhost:8990".into();assert!(load_key_at(&path,&wrong).is_err());
+    let bytes=std::fs::read(&path).unwrap();assert!(!bytes.windows(second.0.len()).any(|v|v==second.0));
+}
+#[test]
 fn machine_dpapi_binds_ciphertext_to_endpoint(){
     let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
     let key=ApiKey::new("synthetic_fixture_key").unwrap();
@@ -85,8 +97,13 @@ fn machine_key_path(c:&ConnectionSettings)->Result<PathBuf>{
     Ok(crate::media::machine::base()?.join("DiscArchiveStudio").join(format!("credential-{:x}.dpapi",hash.finalize())))
 }
 pub fn store_key(c:&ConnectionSettings,key:&ApiKey)->Result<()>{
-    use std::io::Write;
+    crate::media::machine::require_administrator()?;
     let path=machine_key_path(c)?;
+    store_key_at(&path,c,key)
+}
+fn store_key_at(path:&Path,c:&ConnectionSettings,key:&ApiKey)->Result<()>{
+    use std::io::Write;
+    crate::media::machine::require_administrator()?;
     match std::fs::symlink_metadata(&path){
         Ok(_)=>crate::media::machine::verify_path(&path,false)?,
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
@@ -100,7 +117,9 @@ pub fn store_key(c:&ConnectionSettings,key:&ApiKey)->Result<()>{
     crate::media::machine::verify_path(&path,false)
 }
 pub fn load_key(c:&ConnectionSettings)->Result<ApiKey>{
-    let path=machine_key_path(c)?;
+    let path=machine_key_path(c)?;load_key_at(&path,c)
+}
+fn load_key_at(path:&Path,c:&ConnectionSettings)->Result<ApiKey>{
     crate::media::machine::verify_path(&path,false).context("No accessible machine API key; configure in Application settings")?;
     let mut bytes=Vec::new();File::open(path)?.take(65537).read_to_end(&mut bytes)?;
     decrypt_machine_key(c,&bytes)
@@ -109,6 +128,7 @@ pub fn load_key(c:&ConnectionSettings)->Result<ApiKey>{
 /// selection, copy and undo history. The dialog itself never persists a key.
 /// Return false on cancel without replacing an existing credential.
 pub fn prompt_and_store_key(c:&ConnectionSettings)->Result<bool>{
+    crate::media::machine::require_administrator()?;
     let _=endpoint(c,true)?;
     let mut prompt_target=target(c)?;prompt_target.pop();
     prompt_target.extend("/Prompt".encode_utf16());prompt_target.push(0);
@@ -134,6 +154,7 @@ pub fn prompt_and_store_key(c:&ConnectionSettings)->Result<bool>{
     store_key(c,&key)?;Ok(true)
 }
 pub fn delete_key(c:&ConnectionSettings)->Result<()>{
+    crate::media::machine::require_administrator()?;
     let path=machine_key_path(c)?;crate::media::machine::verify_path(&path,false)?;std::fs::remove_file(path)?;Ok(())
 }
 struct Internet(Handle);

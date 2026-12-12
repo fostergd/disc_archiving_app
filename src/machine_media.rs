@@ -10,6 +10,9 @@ extern "system"{fn SHGetKnownFolderPath(id:*const Guid,flags:u32,token:Ptr,out:*
 extern "system"{fn CoTaskMemFree(p:Ptr);}
 #[link(name="advapi32")]
 extern "system"{
+    fn AllocateAndInitializeSid(authority:*const [u8;6],count:u8,a:u32,b:u32,c:u32,d:u32,e:u32,f:u32,g:u32,h:u32,out:*mut Ptr)->i32;
+    fn CheckTokenMembership(token:Ptr,sid:Ptr,is_member:*mut i32)->i32;
+    fn FreeSid(sid:Ptr)->Ptr;
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s:*const u16,revision:u32,out:*mut Ptr,len:*mut u32)->i32;
     fn SetFileSecurityW(name:*const u16,flags:u32,sd:Ptr)->i32;
     fn GetNamedSecurityInfoW(name:*const u16,kind:u32,flags:u32,owner:*mut Ptr,group:*mut Ptr,dacl:*mut Ptr,sacl:*mut Ptr,sd:*mut Ptr)->u32;
@@ -80,26 +83,64 @@ fn descriptor(directory:bool)->Result<Local>{
 }
 // Create only a new protected directory, atomically with its descriptor.
 // Never take ownership of or repair a pre-existing untrusted directory.
+pub fn require_administrator()->Result<()>{
+    let mut sid=null_mut();
+    if unsafe{AllocateAndInitializeSid(&[0,0,0,0,0,5],2,32,544,0,0,0,0,0,0,&mut sid)}==0{bail!("Cannot inspect administrator authorization");}
+    let mut member=0;
+    let ok=unsafe{CheckTokenMembership(null_mut(),sid,&mut member)};
+    unsafe{FreeSid(sid);}
+    if ok==0||member==0{bail!("Run Application settings as administrator to change machine service configuration");}Ok(())
+}
 pub fn provision()->Result<PathBuf>{
-    let base=program_data()?;let path=base.join("DiscArchiveStudio");
+    require_administrator()?;
+    let base=program_data()?;provision_at(&base)?;Ok(base)
+}
+pub(crate) fn provision_at(base:&Path)->Result<()>{
+    require_administrator()?;
+    let path=base.join("DiscArchiveStudio");
     match std::fs::symlink_metadata(&path){
-        Ok(_)=>{verify_path(&path,true)?;return Ok(base);}
+        Ok(_)=>{verify_path(&path,true)?;return Ok(());}
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
         Err(e)=>return Err(e.into()),
     }
     let sd=descriptor(true)?;
     let attrs=SecurityAttributes{len:std::mem::size_of::<SecurityAttributes>() as u32,descriptor:sd.0,inherit:0};
     if unsafe{CreateDirectoryW(wide_path(&path).as_ptr(),&attrs)}==0{bail!("Cannot provision protected machine media storage; run Application settings as administrator");}
-    verify_path(&path,true)?;Ok(base)
+    verify_path(&path,true)
 }
 // Called only for new temporary files inside the verified protected directory.
 pub(crate) fn protect_new_file(path:&Path)->Result<()>{
+    require_administrator()?;
     let sd=descriptor(false)?;
     if unsafe{SetFileSecurityW(wide_path(path).as_ptr(),0x80000005,sd.0)}==0{bail!("Cannot protect machine media file; administrator access required");}
     verify_path(path,false)
 }
 pub fn base()->Result<PathBuf>{
     let base=program_data()?;verify_path(&base.join("DiscArchiveStudio"),true)?;Ok(base)
+}
+#[test]
+fn native_protected_registry_replacement_and_conflict(){
+    // CI must exercise the real native path, not merely parse a sample SDDL.
+    require_administrator().expect("native machine storage fixture requires elevated Windows test runner");
+    let root=tempfile::tempdir().unwrap();
+    provision_at(root.path()).unwrap();
+    provision_at(root.path()).unwrap();
+    let dir=root.path().join("DiscArchiveStudio");
+    verify_path(&dir,true).unwrap();
+    let empty=ServiceRegistry::default();
+    let mut first=empty.clone();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    first.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    ServiceRegistry::save_impl(root.path(),&empty,&first,true).unwrap();
+    verify_path(&dir.join("services.json"),false).unwrap();
+    assert_eq!(ServiceRegistry::load_protected(root.path()).unwrap(),first);
+    assert!(ServiceRegistry::save_impl(root.path(),&empty,&empty,true).is_err());
+    ServiceRegistry::save_impl(root.path(),&first,&empty,true).unwrap();
+    assert_eq!(ServiceRegistry::load_protected(root.path()).unwrap(),empty);
+    verify_path(&dir.join("services.json"),false).unwrap();
+    let unsafe_root=tempfile::tempdir().unwrap();
+    std::fs::create_dir(unsafe_root.path().join("DiscArchiveStudio")).unwrap();
+    assert!(provision_at(unsafe_root.path()).is_err());
 }
 #[test]
 fn machine_acl_rejects_writable_users_and_unprotected_owner(){
