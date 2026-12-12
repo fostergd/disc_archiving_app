@@ -262,15 +262,49 @@ fn protected_endpoint_metadata_identifies_retained_key_without_project(){
     assert!(credential_inventory_at(base,&empty).unwrap().identified_retained.is_empty());
     identify_retained_key_at(base,&c).unwrap();
     let reviewed=read_endpoint_metadata(&path).unwrap();
-    delete_retained_key_at(base,&reviewed).unwrap();
+    let review=credential_review_at(&path).unwrap();
+    delete_retained_key_at(base,&reviewed,&review).unwrap();
+    assert!(!meta.exists());
     assert!(credential_inventory_at(base,&empty).unwrap().identified_retained.is_empty());
+}
+#[derive(Clone,PartialEq,Eq)]
+pub struct CredentialReview{ name:String, digest:[u8;32] }
+fn credential_review_at(path:&Path)->Result<CredentialReview>{
+    crate::media::machine::require_administrator()?;
+    crate::media::machine::verify_path(path,false)?;
+    let name=path.file_name().and_then(|v|v.to_str()).context("Invalid credential filename")?.to_owned();
+    let mut bytes=Vec::new();File::open(path)?.take(65537).read_to_end(&mut bytes)?;
+    if bytes.is_empty()||bytes.len()>65536{bail!("Invalid credential size");}
+    Ok(CredentialReview{name,digest:Sha256::digest(&bytes).into()})
+}
+pub fn review_credential(c:&ConnectionSettings)->Result<CredentialReview>{
+    credential_review_at(&machine_key_path(c)?)
+}
+fn require_review(path:&Path,review:&CredentialReview)->Result<()>{
+    if credential_review_at(path)?!=*review{bail!("Credential changed since review; review again before removal");}
+    Ok(())
+}
+// Validate metadata before deleting either file. A mismatched or unsafe
+// sidecar is left untouched and fails closed; a missing sidecar is normal.
+fn revoke_reviewed_at(path:&Path,c:&ConnectionSettings,review:&CredentialReview)->Result<()>{
+    require_review(path,review)?;
+    let _key=load_key_at(path,c)?;
+    let meta=endpoint_metadata_path(path);
+    let has_meta=match std::fs::symlink_metadata(&meta){
+        Ok(_)=>{let _=read_endpoint_metadata(path)?;true},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
+        Err(e)=>return Err(e.into()),
+    };
+    delete_key_at(path)?;
+    if has_meta{std::fs::remove_file(&meta).context("Credential removed; protected endpoint metadata cleanup failed")?;}
+    Ok(())
 }
 /// Explicitly revoke a retained key using the endpoint identity from a
 /// saved project. Never infer that an unregistered key is unused.
-pub fn delete_retained_key(c:&ConnectionSettings)->Result<()>{
-    delete_retained_key_at(&crate::media::machine::base()?,c)
+pub fn delete_retained_key(c:&ConnectionSettings,review:&CredentialReview)->Result<()>{
+    delete_retained_key_at(&crate::media::machine::base()?,c,review)
 }
-fn delete_retained_key_at(base:&Path,c:&ConnectionSettings)->Result<()>{
+fn delete_retained_key_at(base:&Path,c:&ConnectionSettings,review:&CredentialReview)->Result<()>{
     let name=machine_key_name(c)?;
     crate::media::with_machine_registry_lock_at(base,|registry|{
         for entry in &registry.services{
@@ -279,9 +313,7 @@ fn delete_retained_key_at(base:&Path,c:&ConnectionSettings)->Result<()>{
             }
         }
         let path=base.join("DiscArchiveStudio").join(&name);
-        // Confirm the ciphertext matches the reviewed endpoint before removal.
-        let _key=load_key_at(&path,c)?;
-        delete_key_at(&path)
+        revoke_reviewed_at(&path,c,review)
     })
 }
 #[test]
@@ -297,18 +329,37 @@ fn retained_credential_removal_is_explicit_and_rejects_registered_identity(){
     let mut registry=ServiceRegistry::default();
     registry.upsert(RegisteredService::from_connection(&c),false).unwrap();
     ServiceRegistry::save_impl(base,&ServiceRegistry::default(),&registry,true).unwrap();
+    let review=credential_review_at(&path).unwrap();
     let mut alias=c.clone();alias.instance="FIXTURE".into();alias.base_url.push('/');
-    assert!(delete_retained_key_at(base,&alias).is_err());
+    assert!(delete_retained_key_at(base,&alias,&review).is_err());
     assert_eq!(load_key_at(&path,&c).unwrap().0,key.0);
     ServiceRegistry::save_impl(base,&registry,&ServiceRegistry::default(),true).unwrap();
-    crate::media::machine::with_standard_token(||assert!(delete_retained_key_at(base,&c).is_err()));
+    crate::media::machine::with_standard_token(||assert!(delete_retained_key_at(base,&c,&review).is_err()));
     assert_eq!(load_key_at(&path,&c).unwrap().0,key.0);
     crate::media::with_machine_registry_lock_at(base,|_|{
-        assert!(delete_retained_key_at(base,&c).is_err());Ok(())
+        assert!(delete_retained_key_at(base,&c,&review).is_err());Ok(())
     }).unwrap();
-    delete_retained_key_at(base,&c).unwrap();
+    delete_retained_key_at(base,&c,&review).unwrap();
     assert!(!path.exists());
-    assert!(delete_retained_key_at(base,&c).is_err());
+    assert!(delete_retained_key_at(base,&c,&review).is_err());
+}
+#[test]
+fn stale_credential_review_preserves_replacement_and_metadata(){
+    let root=tempfile::tempdir().unwrap();
+    let base=root.path();crate::media::machine::provision_at(base).unwrap();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let path=base.join("DiscArchiveStudio").join(machine_key_name(&c).unwrap());
+    let first=ApiKey::new("fixture_first").unwrap();let next=ApiKey::new("fixture_next").unwrap();
+    write_endpoint_metadata(&path,&c).unwrap();store_key_at(&path,&c,&first).unwrap();
+    let review=credential_review_at(&path).unwrap();
+    store_key_at(&path,&c,&next).unwrap();
+    let bytes=std::fs::read(&path).unwrap();
+    assert!(delete_retained_key_at(base,&c,&review).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    assert!(endpoint_metadata_path(&path).exists());
+    let fresh=credential_review_at(&path).unwrap();
+    delete_retained_key_at(base,&c,&fresh).unwrap();
+    assert!(!path.exists());assert!(!endpoint_metadata_path(&path).exists());
 }
 pub fn store_key(entry:&crate::media::RegisteredService,key:&ApiKey)->Result<()>{
     let c=entry.connection()?;
@@ -373,10 +424,10 @@ pub fn prompt_and_store_key(entry:&crate::media::RegisteredService)->Result<bool
     if key.0.is_empty(){bail!("Invalid API key format");}
     store_key(entry,&key)?;Ok(true)
 }
-pub fn delete_key(entry:&crate::media::RegisteredService)->Result<()>{
+pub fn delete_key(entry:&crate::media::RegisteredService,review:&CredentialReview)->Result<()>{
     let c=entry.connection()?;
     crate::media::with_machine_service_mutation(entry,||{
-        let path=machine_key_path(&c)?;delete_key_at(&path)
+        let path=machine_key_path(&c)?;revoke_reviewed_at(&path,&c,review)
     })
 }
 fn delete_key_at(path:&Path)->Result<()>{

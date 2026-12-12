@@ -365,7 +365,7 @@ struct Studio {
     pending_mapping:Option<(String,disc_archive::media::ConnectionSettings,disc_archive::media::RegisteredService)>,
     scope_comparison:Option<(PathBuf,String,disc_archive::media::ConnectionSettings,disc_archive::media::Scope,disc_archive::media_api::ScopeComparison)>,
     physical_summary:Option<(String,disc_archive::refresh::PhysicalSourceSummary)>,
-    global_registry:Option<disc_archive::media::ServiceRegistry>, global_draft:Option<disc_archive::media::ConnectionSettings>, global_edit_id:Option<String>, global_http:bool, global_selected:std::collections::BTreeSet<String>, global_whole:std::collections::BTreeSet<String>, global_selection_dirty:bool, global_provider_expanded:bool, global_registry_attempted:bool, library_inline_id:Option<String>, global_remove_confirm:bool, global_key_remove_confirm:bool,
+    global_registry:Option<disc_archive::media::ServiceRegistry>, global_draft:Option<disc_archive::media::ConnectionSettings>, global_edit_id:Option<String>, global_http:bool, global_selected:std::collections::BTreeSet<String>, global_whole:std::collections::BTreeSet<String>, global_selection_dirty:bool, global_provider_expanded:bool, global_registry_attempted:bool, library_inline_id:Option<String>, global_remove_confirm:bool, 
     burn_requests:Vec<disc_archive::batch::Request>, burn_previews:Vec<disc_archive::optical::BurnPreview>, burn_confirm:bool, burn_progress:Option<Receiver<(String,disc_archive::optical::BurnStage)>>, burn_stages:std::collections::BTreeMap<String,disc_archive::optical::BurnStage>, burn_outcomes:Vec<disc_archive::batch::Outcome>,
     drives:Option<disc_archive::optical::Discovery>,
     storage:disc_archive::storage::Settings, planning_recorder:Option<String>, storage_report:Option<String>,
@@ -390,7 +390,7 @@ struct Studio {
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
-    fn default()->Self{Self{settings_open:false,wizard:None,wizard_step:0,wizard_saving:false,picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,global_key_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
+    fn default()->Self{Self{settings_open:false,wizard:None,wizard_step:0,wizard_saving:false,picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
         worker:None,activity:None,activity_started:None,media_cancel:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),inventory_filter:InventoryFilter::default(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,image_receipt_recovered:false,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
@@ -3916,7 +3916,7 @@ impl Studio{
         // Require explicit new identity, authorization and credential entry.
         // Do not alter the existing registry or project connection.
         draft.instance.clear();
-        self.global_draft=Some(draft);self.global_edit_id=None;self.global_http=false;self.global_remove_confirm=false;self.global_key_remove_confirm=false;
+        self.global_draft=Some(draft);self.global_edit_id=None;self.global_http=false;self.global_remove_confirm=false;
         self.settings_open=true;self.status="Enter a distinct provider ID, save the connection, enter its own API key and authorize HTTP only if needed. The historical provider is retained.".into();self.status_error=false;
         Ok(())
     }
@@ -3933,7 +3933,7 @@ impl Studio{
             let mut draft=saved;draft.scope=Scope::All;
             self.global_draft=Some(draft);self.global_edit_id=None;self.global_http=false;
         }
-        self.global_remove_confirm=false;self.global_key_remove_confirm=false;self.settings_open=true;
+        self.global_remove_confirm=false;self.settings_open=true;
     }
     fn mapping_repair_ui(&mut self,ui:&mut egui::Ui){
         let Some((revision,saved,entry))=self.pending_mapping.clone() else{return;};
@@ -4513,14 +4513,14 @@ impl Studio{
                 ui.strong(format!("{} | {}",entry.profile.service.label(),entry.profile.instance));
                 if ui.button("Configure").clicked(){
                     match entry.connection(){
-                        Ok(c)=>{self.global_edit_id=Some(c.instance.clone());self.global_remove_confirm=false;self.global_key_remove_confirm=false;self.global_http=entry.http_trust.is_some();self.global_draft=Some(c);}
+                        Ok(c)=>{self.global_edit_id=Some(c.instance.clone());self.global_remove_confirm=false;self.global_http=entry.http_trust.is_some();self.global_draft=Some(c);}
                         Err(e)=>{self.status=e.to_string();self.status_error=true;}
                     }
                 }
             });
         }
         if ui.button("Add connection").clicked(){
-            self.global_edit_id=None;self.global_remove_confirm=false;self.global_key_remove_confirm=false;self.global_http=false;
+            self.global_edit_id=None;self.global_remove_confirm=false;self.global_http=false;
             self.global_draft=Some(ConnectionSettings{instance:String::new(),service:Service::Sonarr,base_url:String::new(),mappings:vec![],scope:Scope::All});
         }
         if !self.media_connections.is_empty(){
@@ -4528,7 +4528,7 @@ impl Studio{
                 for c in &self.media_connections{
                     if ui.button(format!("Use {} | {}",c.service.label(),c.instance)).clicked(){
                         let mut draft=c.clone();draft.scope=Scope::All;
-                        self.global_draft=Some(draft);self.global_edit_id=None;self.global_remove_confirm=false;self.global_key_remove_confirm=false;self.global_http=false;
+                        self.global_draft=Some(draft);self.global_edit_id=None;self.global_remove_confirm=false;self.global_http=false;
                     }
                 }
                 ui.weak("Copies connection details only. Existing project scope, observation, keys and authorization are not rewritten.");
@@ -4555,13 +4555,9 @@ impl Studio{
                     if registry.services.iter().any(|e|e.profile.service==c.service&&e.profile.instance.eq_ignore_ascii_case(&c.instance)&&e.profile.base_url.trim_end_matches('/')==c.base_url.trim_end_matches('/')){continue;}
                     ui.push_id(("retained_key",&c.instance,&c.base_url,c.service.label()),|ui|{
                         ui.label(format!("{} | {} | {}",c.service.label(),c.instance,c.base_url));
-                        let id=ui.id().with("confirmed");
-                        let mut confirmed=ui.ctx().data(|d|d.get_temp::<bool>(id).unwrap_or(false));
-                        ui.checkbox(&mut confirmed,"Confirm revocation for this exact retained endpoint");
-                        if ui.add_enabled(confirmed&&registry_edit_allowed,egui::Button::new("Remove retained key")).clicked(){
-                            retained_remove=Some(c.clone());confirmed=false;
+                        if ui.add_enabled(registry_edit_allowed,egui::Button::new("Review / remove retained key")).clicked(){
+                            retained_remove=Some(c.clone());
                         }
-                        ui.ctx().data_mut(|d|d.insert_temp(id,confirmed));
                     });
                 }
             });
@@ -4575,7 +4571,7 @@ impl Studio{
             });
             ui.add_enabled_ui(self.global_edit_id.is_none(),|ui|{editable_field(ui,&mut c.instance,"Unique connection name");});
             editable_field(ui,&mut c.base_url,"Server URL (http/https)");
-            if before!=(c.instance.clone(),c.service,c.base_url.clone()){self.global_http=false;self.global_key_remove_confirm=false;}
+            if before!=(c.instance.clone(),c.service,c.base_url.clone()){self.global_http=false;}
             ui.strong("Path mappings");
             let mut remove=None;
             for (i,m) in c.mappings.iter_mut().enumerate(){
@@ -4599,16 +4595,14 @@ impl Studio{
                 ui.weak("For an existing retained key, enter its original service, name and URL. Identification records endpoint metadata only; it does not register or change a key.");
                 if ui.add_enabled(registry_edit_allowed,egui::Button::new("Identify existing retained key")).clicked(){identify_key=Some(c.clone());}
                 ui.weak("Revoking this exact retained key affects all Windows users and may prevent older projects from refreshing.");
-                ui.checkbox(&mut self.global_key_remove_confirm,"Confirm revocation of this retained endpoint");
-                if ui.add_enabled(registry_edit_allowed&&self.global_key_remove_confirm,egui::Button::new("Remove retained key by identity")).clicked(){retained_remove=Some(c.clone());self.global_key_remove_confirm=false;}
+                if ui.add_enabled(registry_edit_allowed,egui::Button::new("Review / remove retained key by identity")).clicked(){retained_remove=Some(c.clone());}
             }
             ui.weak("Stored encrypted on this machine for the exact connection. Save the connection before entering or replacing its key.");
             if ui.add_enabled(exact_saved&&registry_edit_allowed,egui::Button::new("Enter / replace API key")).clicked(){key=Some(entry.clone());}
             if ui.add_enabled(exact_saved,egui::Button::new("Check stored key")).clicked(){key_status=Some(c.clone());}
             ui.collapsing("Remove stored API key",|ui|{
                 ui.weak("Removes the machine credential for this exact endpoint. Existing project snapshots and archive history remain; future service requests require a new key.");
-                ui.checkbox(&mut self.global_key_remove_confirm,"Confirm removal of this endpoint's shared API key");
-                if ui.add_enabled(exact_saved&&registry_edit_allowed&&self.global_key_remove_confirm,egui::Button::new("Remove API key")).clicked(){remove_key=Some(entry.clone());self.global_key_remove_confirm=false;}
+                if ui.add_enabled(exact_saved&&registry_edit_allowed,egui::Button::new("Review / remove API key")).clicked(){remove_key=Some(entry.clone());}
             });
             ui.collapsing("Remove global connection",|ui|{
                 ui.weak("Removes only this application-wide entry. Existing project snapshots, observations and stored credentials remain.");
@@ -4632,7 +4626,7 @@ impl Studio{
                 Err(e)=>{self.status=format!("Service removal failed: {e}");self.status_error=true;}
             }
         }
-        if cancel{self.global_draft=None;self.global_edit_id=None;self.global_http=false;self.global_remove_confirm=false;self.global_key_remove_confirm=false;}
+        if cancel{self.global_draft=None;self.global_edit_id=None;self.global_http=false;self.global_remove_confirm=false;}
         if let Some(c)=identify_key{
             if !self.registry_reload_allowed(){self.status="Finish pending work before identifying credentials.".into();self.status_error=true;return;}
             self.spawn_named(ui.ctx(),"Identifying retained credential",move||{
@@ -4642,14 +4636,19 @@ impl Studio{
         }else if let Some(c)=retained_remove{
             if !self.registry_reload_allowed(){self.status="Finish pending work before removing credentials.".into();self.status_error=true;return;}
             self.spawn_named(ui.ctx(),"Removing retained credential",move||{
-                #[cfg(windows)]{disc_archive::media_api::delete_retained_key(&c)?;Ok(Work::Exported("Retained API key removed; project snapshots unchanged".into()))}
+                #[cfg(windows)]{let review=disc_archive::media_api::review_credential(&c)?;
+                    if !rfd::MessageDialog::new().set_title("Confirm retained credential removal").set_description(format!("Remove the currently reviewed key for {} | {} | {}? This affects every Windows user and may prevent older projects from refreshing.",c.service.label(),c.instance,c.base_url)).set_buttons(rfd::MessageButtons::YesNo).show().eq(&rfd::MessageDialogResult::Yes){return Ok(Work::Exported("Credential removal cancelled".into()));}
+                    disc_archive::media_api::delete_retained_key(&c,&review)?;Ok(Work::Exported("Retained API key removed; project snapshots unchanged".into()))}
                 #[cfg(not(windows))]{let _=c;anyhow::bail!("Windows machine credential storage is required")}
             });
         }else if let Some(entry)=remove_key{
             if !self.registry_reload_allowed(){self.status="Finish pending work before removing credentials.".into();self.status_error=true;return;}
             self.spawn_named(ui.ctx(),"Removing service credential",move||{
                 #[cfg(windows)]{
-                    disc_archive::media_api::delete_key(&entry)?;
+                    let c=entry.connection()?;
+                    let review=disc_archive::media_api::review_credential(&c)?;
+                    if rfd::MessageDialog::new().set_title("Confirm registered credential removal").set_description(format!("Remove the currently reviewed shared key for {} | {} | {}? This affects every Windows user.",c.service.label(),c.instance,c.base_url)).set_buttons(rfd::MessageButtons::YesNo).show()!=rfd::MessageDialogResult::Yes{return Ok(Work::Exported("Credential removal cancelled".into()));}
+                    disc_archive::media_api::delete_key(&entry,&review)?;
                     Ok(Work::Exported("Shared API key removed; project snapshots unchanged".into()))
                 }
                 #[cfg(not(windows))]{let _=entry;anyhow::bail!("Windows machine credential storage is required")}

@@ -358,7 +358,7 @@ fn enumerate_files(c:&ConnectionSettings,t:&mut impl GetTransport,retry_seconds:
 #[path="media_windows.rs"]
 mod native;
 #[cfg(windows)]
-pub use native::{store_key,load_key,delete_key,delete_retained_key,identify_retained_key,credential_inventory,CredentialInventory,prompt_and_store_key,WindowsGet,encrypt_machine_key,decrypt_machine_key};
+pub use native::{store_key,load_key,delete_key,delete_retained_key,review_credential,CredentialReview,identify_retained_key,credential_inventory,CredentialInventory,prompt_and_store_key,WindowsGet,encrypt_machine_key,decrypt_machine_key};
 
 #[cfg(test)]
 mod tests{
