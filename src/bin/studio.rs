@@ -660,9 +660,9 @@ impl Studio{
     }
     fn media_proposal_row(proposal:&disc_archive::media_append::Proposal,index:usize)->Option<String>{
         let n=proposal.additions.len();let discs=proposal.new_discs.len();
-        if index<n{let a=&proposal.additions[index];Some(format!("Addition: {} | {} bytes",a.entry.archive,a.entry.bytes))}
-        else if index-n<discs{let d=&proposal.new_discs[index-n];Some(format!("New disc: {} | {} files",d.label,d.files.len()))}
-        else{proposal.unassigned.get(index-n-discs).map(|e|format!("Unassigned: {} | {} bytes",e.archive,e.bytes))}
+        if index<n{let a=&proposal.additions[index];Some(format!("Addition: {} | {}",a.entry.archive,gb(a.entry.bytes)))}
+        else if index-n<discs{let d=&proposal.new_discs[index-n];Some(format!("New disc {}: {} | {} files | {} / {}",d.number,d.label,d.files.len(),gb(d.estimated_used),gb(d.capacity)))}
+        else{proposal.unassigned.get(index-n-discs).map(|e|format!("Unassigned: {} | {}",e.archive,gb(e.bytes)))}
     }
     fn media_proposal_review_ui(&mut self,ui:&mut egui::Ui)->bool{
             let mut apply_request=false;let mut discard_proposal=false;
@@ -673,6 +673,8 @@ impl Studio{
                     ui.heading("Review proposed disc assignments");
                     ui.strong(format!("{} additions | {} new discs | {} unassigned",proposal.additions.len(),proposal.new_discs.len(),proposal.unassigned.len()));
                     ui.weak("Review the proposed assignments. Nothing is added to the archive until you explicitly apply.");
+                    if !proposal.unassigned.is_empty(){ui.colored_label(ui.visuals().warn_fg_color,"Unassigned files are not on any proposed disc. Review them before approving this plan.");}
+                    ui.weak("Disc sizes include estimated filesystem overhead. Additions list media candidates; disc file counts also include local files for initial archives.");
                     if let Some(reason)=blocker{ui.colored_label(ui.visuals().warn_fg_color,format!("Apply unavailable: {reason}"));}
                     egui::ScrollArea::vertical().id_salt("media_proposal_details").max_height(300.).show_rows(ui,24.,Self::media_proposal_row_count(proposal),|ui,range|{
                         for index in range{
@@ -5808,6 +5810,16 @@ mod redesigned_workspace_smoke_tests{
         assert_eq!(s.media_proposal_workspace(),Some(0));assert_eq!(s.next_workspace(),(0,"Review prepared initial archive"));
         assert_eq!(Studio::media_proposal_row_count(s.media_proposal.as_ref().unwrap()),0);
         assert!(Studio::media_proposal_row(s.media_proposal.as_ref().unwrap(),0).is_none());
+        let mut display=proposal();
+        let entry=disc_archive::Entry{source:"synthetic.bin".into(),archive:"synthetic.bin".into(),bytes:1500,sha256:None};
+        display.additions.push(disc_archive::refresh::Addition{entry:entry.clone(),modified:std::time::UNIX_EPOCH});
+        display.new_discs.push(disc_archive::Disc{number:3,label:"Fixture".into(),capacity:700_000_000,estimated_used:2_000_000,locked:false,files:vec![entry.clone()]});
+        display.unassigned.push(entry);
+        assert_eq!(Studio::media_proposal_row_count(&display),3);
+        assert_eq!(Studio::media_proposal_row(&display,0).as_deref(),Some("Addition: synthetic.bin | 1.50 KB"));
+        assert_eq!(Studio::media_proposal_row(&display,1).as_deref(),Some("New disc 3: Fixture | 1 files | 2.00 MB / 700.00 MB"));
+        assert_eq!(Studio::media_proposal_row(&display,2).as_deref(),Some("Unassigned: synthetic.bin | 1.50 KB"));
+        assert!(Studio::media_proposal_row(&display,3).is_none());
         s.media_proposal.as_mut().unwrap().initial=false;
         assert_eq!(s.media_proposal_workspace(),Some(13));assert_eq!(s.next_workspace(),(13,"Review prepared media proposal"));
         s.media_proposal.as_mut().unwrap().initial=true;
