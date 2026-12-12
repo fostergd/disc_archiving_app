@@ -363,9 +363,19 @@ impl LegacyMigrationReview{
         use std::os::windows::fs::OpenOptionsExt;
         if machine::is_protected_registry_base(source)?{bail!("Invalid legacy source");}
         let dir=registry_dir(source,false)?.context("Legacy registry directory missing")?;
-        let _source_guard=std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("services.json"))
+        // Pin both directory components without delete sharing. Reject
+        // reparse points on the opened handles, not just the earlier paths.
+        let _base_guard=legacy_directory_guard(source)?;
+        let _dir_guard=legacy_directory_guard(&dir)?;
+        let mut source_guard=std::fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00200000).open(dir.join("services.json"))
             .context("Legacy registry changed or is busy; review again")?;
-        let legacy=ServiceRegistry::load_legacy_profiles_at(source)?;
+        let meta=source_guard.metadata()?;
+        if !meta.is_file()||redirected(&meta)||meta.len()>1024*1024{bail!("Invalid legacy registry file");}
+        // Parse the exact pinned handle rather than reopening a pathname.
+        let mut bytes=Vec::new();(&mut source_guard).take(1024*1024+1).read_to_end(&mut bytes)?;
+        if bytes.len()>1024*1024{bail!("Legacy registry exceeds size limit");}
+        let legacy:ServiceRegistry=serde_json::from_slice(&bytes)?;
+        legacy.validate()?;
         let prior=ServiceRegistry::load_protected(destination)?;
         let next=self.confirm(&prior,&legacy)?;
         if next!=prior{ServiceRegistry::save_impl(destination,&prior,&next,true)?;}
@@ -377,6 +387,16 @@ impl LegacyMigrationReview{
         }
         Ok(self.next)
     }
+}
+#[cfg(windows)]
+fn legacy_directory_guard(path:&Path)->Result<File>{
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    // allow other readers/writers but deny directory deletion/rename.
+    let file=std::fs::OpenOptions::new().read(true).share_mode(3).custom_flags(0x02200000).open(path)?;
+    let meta=file.metadata()?;
+    if !meta.is_dir()||redirected(&meta){bail!("Invalid legacy registry directory");}
+    Ok(file)
 }
 struct RegistryMutationLock(Option<PathBuf>,Option<File>);
 impl RegistryMutationLock{
@@ -428,6 +448,21 @@ fn legacy_migration_review_rejects_changed_source_or_destination(){
     assert!(review.confirm(&prior,&changed).is_err());
     assert!(prior.review_legacy_profiles(&legacy).unwrap().confirm(&legacy,&legacy).is_err());
     assert_eq!(prior.review_legacy_profiles(&legacy).unwrap().confirm(&prior,&legacy).unwrap(),legacy);
+}
+#[cfg(all(test,windows))]
+#[test]
+fn legacy_directory_guard_denies_directory_substitution(){
+    let root=tempfile::tempdir().unwrap();
+    let base=root.path().join("legacy");std::fs::create_dir(&base).unwrap();
+    let dir=base.join("DiscArchiveStudio");std::fs::create_dir(&dir).unwrap();
+    let base_guard=legacy_directory_guard(&base).unwrap();
+    let dir_guard=legacy_directory_guard(&dir).unwrap();
+    assert!(std::fs::rename(&dir,base.join("replacement")).is_err());
+    assert!(std::fs::rename(&base,root.path().join("moved")).is_err());
+    assert!(legacy_directory_guard(&dir.join("missing")).is_err());
+    drop(dir_guard);drop(base_guard);
+    std::fs::rename(&dir,base.join("replacement")).unwrap();
+    std::fs::rename(&base,root.path().join("moved")).unwrap();
 }
 #[cfg(all(test,windows))]
 #[test]
