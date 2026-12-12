@@ -382,6 +382,57 @@ fn machine_mutation_lock_recovers_on_handle_close_without_wrapper_cleanup(){
     std::fs::remove_file(&lock).unwrap();
     drop(RegistryMutationLock::acquire(&dir,true).unwrap());
 }
+#[cfg(all(test,windows))]
+#[test]
+fn machine_mutation_lock_recovers_after_forced_child_process_termination(){
+    use std::{process::{Command,Stdio,Child},time::{Duration,Instant}};
+    // Re-execute only this test in a disposable child. The child never
+    // touches ProgramData and holds the real native lock until terminated.
+    const CHILD_DIR:&str="DISC_ARCHIVE_TEST_LOCK_CHILD_DIR";
+    if let Some(dir)=std::env::var_os(CHILD_DIR){
+        let dir=PathBuf::from(dir);
+        let _guard=RegistryMutationLock::acquire(&dir,true).unwrap();
+        std::fs::write(dir.join("child-ready"),b"ready").unwrap();
+        // Bound the lifetime even if the parent itself is interrupted.
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard{
+        fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}
+    }
+    let root=tempfile::tempdir().unwrap();
+    machine::provision_at(root.path()).unwrap();
+    let dir=root.path().join("DiscArchiveStudio");
+    let empty=ServiceRegistry::default();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let entry=RegisteredService::from_connection(&c);
+    let mut registry=empty.clone();registry.upsert(entry.clone(),false).unwrap();
+    ServiceRegistry::save_impl(root.path(),&empty,&registry,true).unwrap();
+    let mut child=ChildGuard(Command::new(std::env::current_exe().unwrap())
+        .args(["--exact","media::machine_mutation_lock_recovers_after_forced_child_process_termination","--nocapture"])
+        .env(CHILD_DIR,&dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let deadline=Instant::now()+Duration::from_secs(20);
+    while !dir.join("child-ready").is_file(){
+        assert!(child.0.try_wait().unwrap().is_none(),"lock child exited before readiness");
+        assert!(Instant::now()<deadline,"lock child readiness timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(child.0.try_wait().unwrap().is_none());
+    assert!(RegistryMutationLock::acquire(&dir,true).is_err());
+    assert!(ServiceRegistry::save_impl(root.path(),&registry,&empty,true).is_err());
+    let mut called=false;
+    assert!(with_machine_service_mutation_at(root.path(),&entry,||{called=true;Ok(())}).is_err());
+    assert!(!called);
+    assert_eq!(ServiceRegistry::load_protected(root.path()).unwrap(),registry);
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
+    assert!(!dir.join("services.lock").exists(),"terminated child left a persistent lock");
+    with_machine_service_mutation_at(root.path(),&entry,||Ok(())).unwrap();
+    ServiceRegistry::save_impl(root.path(),&registry,&empty,true).unwrap();
+    assert_eq!(ServiceRegistry::load_protected(root.path()).unwrap(),empty);
+    assert!(!dir.join("services.lock").exists());
+}
 #[cfg(windows)]
 #[path="machine_media.rs"]
 pub mod machine;
