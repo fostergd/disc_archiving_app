@@ -88,8 +88,16 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Distinct account regression failed' }
           } finally {
             Remove-Item Env:DAS_CI_TEST_ACCOUNT,Env:DAS_CI_TEST_PASSWORD,Env:DAS_CI_TEST_ROOT -ErrorAction SilentlyContinue
-            if ($created) { Remove-LocalUser -Name $name }
-            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+            try {
+              if ($created) {
+                Remove-LocalUser -Name $name
+                if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { throw 'Disposable account cleanup failed' }
+              }
+            } finally {
+              if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+              if (Test-Path -LiteralPath $root) { throw 'Disposable fixture cleanup failed' }
+            }
+            Write-Output 'DISTINCT_ACCOUNT_FIXTURE_CLEANUP_PASS'
           }
       - name: Build locked release and capture Cargo build-script outputs
         shell: powershell

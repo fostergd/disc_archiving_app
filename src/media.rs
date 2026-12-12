@@ -242,7 +242,7 @@ impl ServiceRegistry{
         let base=machine::base()?;Self::load_protected(&base)
     }
     #[cfg(windows)]
-    fn load_protected(base:&Path)->Result<Self>{
+    pub(crate) fn load_protected(base:&Path)->Result<Self>{
         machine::verify_path(&base.join("DiscArchiveStudio"),true)?;
         let path=base.join("DiscArchiveStudio").join("services.json");
         match std::fs::symlink_metadata(&path){
