@@ -5538,6 +5538,70 @@ fn wizard_registry_sync_preserves_parent_and_draft_selection_boundaries(){
 }
 #[cfg(test)]
 #[test]
+fn wizard_nested_provider_scopes_roundtrip_without_implicit_new_services(){
+    use disc_archive::media::{ConnectionSettings,HierarchyRules,RegisteredService,ServiceRegistry,Service,Scope,HttpTrust};
+    let root=tempfile::tempdir().unwrap();
+    let path=root.path().join("nested.json.das");
+    let mut parent=Studio::default();
+    let a=ConnectionSettings{instance:"tv".into(),service:Service::Sonarr,base_url:"http://example.invalid".into(),mappings:vec![],scope:Scope::All};
+    let b=ConnectionSettings{instance:"music".into(),service:Service::Lidarr,base_url:"https://example.invalid".into(),mappings:vec![],scope:Scope::All};
+    let mut registry=ServiceRegistry::default();
+    registry.upsert(RegisteredService::from_connection(&a),false).unwrap();
+    registry.upsert(RegisteredService::from_connection(&b),false).unwrap();
+    parent.global_registry=Some(registry.clone());parent.global_registry_attempted=true;
+    assert!(parent.begin_project_wizard());
+    let draft=parent.wizard.as_mut().unwrap();
+    draft.project_name="Nested selection".into();
+    draft.media_connections=vec![a.clone(),b.clone()];
+    draft.media_http_trust=vec![HttpTrust::for_connection(&a)];
+    draft.reset_provider_membership();
+    draft.activate_inline_tree(a.clone());
+    let rules=draft.media_hierarchy.as_mut().unwrap();
+    rules.set_root("/tv",false,&[]);
+    rules.set_parent(7,Some("/tv/show"),true);
+    rules.set_path(7,"/tv/show/season2",false);
+    rules.set_path(7,"/tv/show/season2/special",true);
+    draft.stash_inline_tree();
+    draft.activate_inline_tree(b.clone());
+    let mut music=HierarchyRules::new(false);
+    music.set_parent(7,Some("/music/artist"),true);
+    music.set_path(7,"/music/artist/bonus",false);
+    draft.media_hierarchy=Some(music);
+    draft.stash_inline_tree();
+    assert!(draft.wizard_project().is_err(),"unapplied selections must block creation");
+    assert_eq!(draft.apply_provider_scope_drafts().unwrap(),2);
+    let p=draft.wizard_project().unwrap();
+    disc_archive::project::create_managed_from_selection(&path,&p).unwrap();
+    let (saved,revision)=disc_archive::project::load_revision(&path).unwrap();
+    assert_eq!(saved.media_connections,p.media_connections);
+    assert_eq!(saved.media_http_trust,p.media_http_trust);
+    let Scope::Hierarchy(tv)=&saved.media_connections[0].scope else{panic!("TV hierarchy lost")};
+    let Scope::Hierarchy(music)=&saved.media_connections[1].scope else{panic!("Music hierarchy lost")};
+    assert!(!tv.path_selected(99,"/tv/unloaded/file.mkv"));
+    assert!(tv.path_selected(7,"/tv/show/unloaded/file.mkv"));
+    assert!(!tv.path_selected(7,"/tv/show/season2/unloaded.mkv"));
+    assert!(tv.path_selected(7,"/tv/show/season2/special/unloaded.mkv"));
+    assert!(music.path_selected(7,"/music/artist/unloaded.flac"));
+    assert!(!music.path_selected(7,"/music/artist/bonus/unloaded.flac"));
+    assert!(!music.path_selected(99,"/music/other/unloaded.flac"));
+    let extra=ConnectionSettings{instance:"movies".into(),service:Service::Radarr,base_url:"https://example.invalid".into(),mappings:vec![],scope:Scope::All};
+    registry.upsert(RegisteredService::from_connection(&extra),false).unwrap();
+    let mut reopened=Studio::default();
+    reopened.global_registry=Some(registry);
+    reopened.global_registry_attempted=true;
+    reopened.media_connections=saved.media_connections.clone();
+    reopened.media_http_trust=saved.media_http_trust.clone();
+    reopened.reset_provider_membership();
+    assert!(!reopened.global_selected.contains("movies"));
+    assert!(!reopened.global_selection_dirty);
+    assert_eq!(reopened.media_connections,saved.media_connections);
+    let (again,actual)=disc_archive::project::load_revision(&path).unwrap();
+    assert_eq!(actual,revision);
+    assert_eq!(again.media_connections,saved.media_connections);
+    assert!(parent.media_connections.is_empty());
+}
+#[cfg(test)]
+#[test]
 fn wizard_save_failure_retains_draft_and_existing_project(){
     let mut s=Studio::default();s.project_name="Existing".into();assert!(s.begin_project_wizard());
     s.wizard.as_mut().unwrap().project_name="Retry me".into();s.wizard_saving=true;
