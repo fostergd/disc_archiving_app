@@ -81,6 +81,29 @@ fn native_machine_credential_file_replacement(){
     let bytes=std::fs::read(&path).unwrap();assert!(!bytes.windows(second.0.len()).any(|v|v==second.0));
 }
 #[test]
+fn native_standard_token_credential_access_and_removal(){
+    let root=tempfile::tempdir().unwrap();
+    crate::media::machine::provision_at(root.path()).unwrap();
+    let path=root.path().join("DiscArchiveStudio").join("fixture.dpapi");
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let key=ApiKey::new("fixture_shared_key").unwrap();
+    let replacement=ApiKey::new("fixture_replacement_key").unwrap();
+    store_key_at(&path,&c,&key).unwrap();
+    let before=std::fs::read(&path).unwrap();
+    crate::media::machine::with_standard_token(||{
+        assert_eq!(load_key_at(&path,&c).unwrap().0,key.0);
+        assert!(store_key_at(&path,&c,&replacement).is_err());
+        assert!(delete_key_at(&path).is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+    });
+    assert_eq!(std::fs::read(&path).unwrap(),before);
+    delete_key_at(&path).unwrap();
+    assert!(!path.exists());
+    assert!(load_key_at(&path,&c).is_err());
+    assert!(delete_key_at(&path).is_err());
+}
+#[test]
 fn machine_dpapi_binds_ciphertext_to_endpoint(){
     let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
     let key=ApiKey::new("synthetic_fixture_key").unwrap();
@@ -155,7 +178,12 @@ pub fn prompt_and_store_key(c:&ConnectionSettings)->Result<bool>{
 }
 pub fn delete_key(c:&ConnectionSettings)->Result<()>{
     crate::media::machine::require_administrator()?;
-    let path=machine_key_path(c)?;crate::media::machine::verify_path(&path,false)?;std::fs::remove_file(path)?;Ok(())
+    let path=machine_key_path(c)?;delete_key_at(&path)
+}
+fn delete_key_at(path:&Path)->Result<()>{
+    crate::media::machine::require_administrator()?;
+    crate::media::machine::verify_path(path,false)?;
+    std::fs::remove_file(path)?;Ok(())
 }
 struct Internet(Handle);
 impl Internet{

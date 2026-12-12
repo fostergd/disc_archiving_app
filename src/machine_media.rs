@@ -142,8 +142,8 @@ fn native_protected_registry_replacement_and_conflict(){
     std::fs::create_dir(unsafe_root.path().join("DiscArchiveStudio")).unwrap();
     assert!(provision_at(unsafe_root.path()).is_err());
 }
-#[test]
-fn native_standard_token_can_read_but_cannot_modify_registry(){
+#[cfg(test)]
+pub(crate) fn with_standard_token<T>(f:impl FnOnce()->T)->T{
     // A filtered token is a real Windows access check, not a second account.
     // Disable the Administrators SID and privileges before impersonating it.
     #[repr(C)]
@@ -164,13 +164,6 @@ fn native_standard_token_can_read_but_cannot_modify_registry(){
     impl Drop for Sid{fn drop(&mut self){if !self.0.is_null(){unsafe{FreeSid(self.0);}}}}
     struct Impersonation;
     impl Drop for Impersonation{fn drop(&mut self){if unsafe{RevertToSelf()}==0{std::process::abort();}}}
-    require_administrator().unwrap();
-    let root=tempfile::tempdir().unwrap();
-    provision_at(root.path()).unwrap();
-    let empty=ServiceRegistry::default();
-    ServiceRegistry::save_impl(root.path(),&empty,&empty,true).unwrap();
-    let dir=root.path().join("DiscArchiveStudio");
-    let path=dir.join("services.json");
     let mut original=Token(null_mut());
     assert_ne!(unsafe{OpenProcessToken(GetCurrentProcess(),0x000b,&mut original.0)},0);
     let mut admin=Sid(null_mut());
@@ -180,12 +173,25 @@ fn native_standard_token_can_read_but_cannot_modify_registry(){
     assert_ne!(unsafe{CreateRestrictedToken(original.0,1,1,&disabled,0,null_mut(),0,null_mut(),&mut filtered.0)},0);
     assert_ne!(unsafe{ImpersonateLoggedOnUser(filtered.0)},0);
     let guard=Impersonation;
-    let admin_denied=require_administrator().is_err();
-    let read_ok=ServiceRegistry::load_protected(root.path()).is_ok();
-    let write_denied=std::fs::OpenOptions::new().write(true).open(&path).is_err();
-    let create_denied=std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join("denied.tmp")).is_err();
-    let save_denied=ServiceRegistry::save_impl(root.path(),&empty,&empty,true).is_err();
-    drop(guard);
+    let result=f();drop(guard);result
+}
+#[test]
+fn native_standard_token_can_read_but_cannot_modify_registry(){
+    require_administrator().unwrap();
+    let root=tempfile::tempdir().unwrap();
+    provision_at(root.path()).unwrap();
+    let empty=ServiceRegistry::default();
+    ServiceRegistry::save_impl(root.path(),&empty,&empty,true).unwrap();
+    let dir=root.path().join("DiscArchiveStudio");
+    let path=dir.join("services.json");
+    let (admin_denied,read_ok,write_denied,create_denied,save_denied)=with_standard_token(||{
+        let admin_denied=require_administrator().is_err();
+        let read_ok=ServiceRegistry::load_protected(root.path()).is_ok();
+        let write_denied=std::fs::OpenOptions::new().write(true).open(&path).is_err();
+        let create_denied=std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join("denied.tmp")).is_err();
+        let save_denied=ServiceRegistry::save_impl(root.path(),&empty,&empty,true).is_err();
+        (admin_denied,read_ok,write_denied,create_denied,save_denied)
+    });
     assert!(admin_denied,"filtered token was accepted as administrator");
     assert!(read_ok,"filtered token could not read the protected registry");
     assert!(write_denied&&create_denied&&save_denied,"filtered token could modify shared configuration");
