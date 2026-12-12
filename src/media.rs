@@ -338,6 +338,39 @@ impl LegacyMigrationReview{
     pub fn added(&self)->impl Iterator<Item=&RegisteredService>{
         self.next.services.iter().filter(|e|!self.prior.services.iter().any(|p|p.profile.instance.eq_ignore_ascii_case(&e.profile.instance)))
     }
+    /// Render every reviewed mapping without truncation. Debug formatting
+    /// escapes control characters so a path cannot impersonate another row.
+    pub fn review_lines(&self)->Vec<String>{
+        self.added().map(|e|{
+            let mut row=format!("{} | {:?} | {:?}",e.profile.service.label(),e.profile.instance,e.profile.base_url);
+            if e.profile.mappings.is_empty(){row.push_str("\n  No path mappings");}
+            for mapping in &e.profile.mappings{
+                row.push_str(&format!("\n  {:?} -> {:?}",mapping.remote_root,mapping.local_root));
+            }
+            row
+        }).collect()
+    }
+    #[cfg(windows)]
+    pub fn commit_machine(self)->Result<ServiceRegistry>{
+        let source=machine::legacy_user_data()?;
+        let destination=machine::base()?;
+        self.commit_at(&source,&destination)
+    }
+    #[cfg(windows)]
+    fn commit_at(self,source:&Path,destination:&Path)->Result<ServiceRegistry>{
+        // Prevent source file writes/replacement until destination save
+        // finishes. The source is never written or elevated into trust.
+        use std::os::windows::fs::OpenOptionsExt;
+        if machine::is_protected_registry_base(source)?{bail!("Invalid legacy source");}
+        let dir=registry_dir(source,false)?.context("Legacy registry directory missing")?;
+        let _source_guard=std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("services.json"))
+            .context("Legacy registry changed or is busy; review again")?;
+        let legacy=ServiceRegistry::load_legacy_profiles_at(source)?;
+        let prior=ServiceRegistry::load_protected(destination)?;
+        let next=self.confirm(&prior,&legacy)?;
+        if next!=prior{ServiceRegistry::save_impl(destination,&prior,&next,true)?;}
+        Ok(next)
+    }
     pub fn confirm(self,current:&ServiceRegistry,legacy:&ServiceRegistry)->Result<ServiceRegistry>{
         if current!=&self.prior||legacy!=&self.legacy{
             bail!("Legacy migration source or destination changed; review again");
@@ -395,6 +428,31 @@ fn legacy_migration_review_rejects_changed_source_or_destination(){
     assert!(review.confirm(&prior,&changed).is_err());
     assert!(prior.review_legacy_profiles(&legacy).unwrap().confirm(&legacy,&legacy).is_err());
     assert_eq!(prior.review_legacy_profiles(&legacy).unwrap().confirm(&prior,&legacy).unwrap(),legacy);
+}
+#[cfg(all(test,windows))]
+#[test]
+fn reviewed_legacy_migration_preserves_exact_mapping_and_rejects_stale_source(){
+    let root=tempfile::tempdir().unwrap();
+    let source=root.path().join("source");std::fs::create_dir(&source).unwrap();
+    let destination=root.path().join("destination");std::fs::create_dir(&destination).unwrap();
+    machine::provision_at(&destination).unwrap();
+    let empty=ServiceRegistry::default();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![Mapping{remote_root:"/tv".into(),local_root:PathBuf::from(r"C:\fixture\tv")}],scope:Scope::All};
+    let mut legacy=empty.clone();legacy.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    ServiceRegistry::save(&source,&empty,&legacy).unwrap();
+    let path=source.join("DiscArchiveStudio").join("services.json");
+    let review=empty.review_legacy_profiles(&legacy).unwrap();
+    let lines=review.review_lines().join("\n");
+    assert!(lines.contains("/tv")&&lines.contains("fixture")&&lines.contains("->"));
+    let mut changed=legacy.clone();changed.services[0].profile.mappings[0].remote_root="/changed".into();
+    ServiceRegistry::save(&source,&legacy,&changed).unwrap();
+    assert!(review.commit_at(&source,&destination).is_err());
+    assert_eq!(ServiceRegistry::load_protected(&destination).unwrap(),empty);
+    let before=std::fs::read(&path).unwrap();
+    let next=empty.review_legacy_profiles(&changed).unwrap().commit_at(&source,&destination).unwrap();
+    assert_eq!(next,changed);
+    assert_eq!(ServiceRegistry::load_protected(&destination).unwrap(),next);
+    assert_eq!(std::fs::read(&path).unwrap(),before);
 }
 #[cfg(all(test,windows))]
 #[test]

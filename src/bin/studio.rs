@@ -4523,16 +4523,15 @@ impl Studio{
                 #[cfg(windows)]{
                     let legacy=disc_archive::media::ServiceRegistry::load_legacy_user_profiles()?;
                     let review=registry.review_legacy_profiles(&legacy)?;
-                    let rows:Vec<String>=review.added().map(|e|format!("{} | {} | {} | {} mapping(s)",e.profile.service.label(),e.profile.instance,e.profile.base_url,e.profile.mappings.len())).collect();
+                    let rows=review.review_lines();
                     if rows.is_empty(){return Ok(());}
                     let description=format!("Import {} legacy profile(s)?\\n\\n{}\\n\\nOnly profiles and mappings are copied. Credentials and HTTP authorization are not transferred.",rows.len(),rows.join("\\n"));
                     if rfd::MessageDialog::new().set_title("Review legacy profile migration").set_description(&description).set_buttons(rfd::MessageButtons::YesNo).show()!=rfd::MessageDialogResult::Yes{
                         anyhow::bail!("Legacy migration cancelled; no changes saved");
                     }
-                    let current=disc_archive::media::ServiceRegistry::load_machine()?;
-                    let source=disc_archive::media::ServiceRegistry::load_legacy_user_profiles()?;
-                    let next=review.confirm(&current,&source)?;
-                    self.persist_global_registry(&current,next)
+                    if !self.registry_reload_allowed(){anyhow::bail!("Finish pending work before importing profiles");}
+                    self.global_registry=Some(review.commit_machine()?);
+                    Ok(())
                 }
                 #[cfg(not(windows))]{anyhow::bail!("Legacy Windows user profile migration requires Windows")}
             })();
