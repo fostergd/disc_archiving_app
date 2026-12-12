@@ -250,7 +250,7 @@ impl ServiceRegistry{
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
             Err(e)=>return Err(e.into()),
         }
-        Self::load(base)
+        Self::load_impl(base)
     }
     #[cfg(windows)]
     pub fn save_machine(expected:&Self,next:&Self)->Result<()>{
@@ -259,12 +259,16 @@ impl ServiceRegistry{
         Self::save_impl(&base,expected,next,true)
     }
     pub fn load_for_review(base:&Path)->Result<Self>{
-        #[cfg(windows)]
-        if base==machine::program_data()?.as_path(){return Self::load_machine();}
         Self::load(base)
     }
-    // Local-only read; a missing registry is empty, not an instruction to create it.
+    // Local-only read; a missing legacy registry is empty. Machine aliases
+    // must use the protected loader, even when their spelling differs.
     pub fn load(base:&Path)->Result<Self>{
+        #[cfg(windows)]
+        if machine::is_protected_registry_base(base)?{return Self::load_protected(base);}
+        Self::load_impl(base)
+    }
+    fn load_impl(base:&Path)->Result<Self>{
         let Some(dir)=registry_dir(base,false)? else{return Ok(Self::default());};
         let path=dir.join("services.json");
         match std::fs::symlink_metadata(&path){
@@ -283,12 +287,17 @@ impl ServiceRegistry{
         let bytes=serde_json::to_vec_pretty(next)?;
         if bytes.len()>1024*1024{bail!("Service registry exceeds size limit");}
         #[cfg(windows)]
-        if machine_protected{machine::require_administrator()?;machine::verify_path(&base.join("DiscArchiveStudio"),true)?;}
+        {
+            if !machine_protected&&machine::is_protected_registry_base(base)?{
+                bail!("Machine service registry requires the protected save operation");
+            }
+            if machine_protected{machine::require_administrator()?;machine::verify_path(&base.join("DiscArchiveStudio"),true)?;}
+        }
         let dir=registry_dir(base,!machine_protected)?.context("Service registry directory missing")?;
         let _guard=RegistryMutationLock::acquire(&dir,machine_protected)?;
         #[cfg(windows)]
         if machine_protected&&Self::load_protected(base)?!=*expected{bail!("Machine service registry changed; reload before saving");}
-        if Self::load(base)?!=*expected{bail!("Service registry changed; reload before saving");}
+        if Self::load_impl(base)?!=*expected{bail!("Service registry changed; reload before saving");}
         let path=dir.join("services.json");
         let mut temp=tempfile::NamedTempFile::new_in(&dir)?;
         #[cfg(windows)]
@@ -340,6 +349,30 @@ pub(crate) fn with_machine_registry_lock_at<T>(base:&Path,action:impl FnOnce(&Se
 #[cfg(windows)]
 pub(crate) fn with_machine_service_mutation<T>(entry:&RegisteredService,action:impl FnOnce()->Result<T>)->Result<T>{
     with_machine_service_mutation_at(&machine::base()?,entry,action)
+}
+#[cfg(all(test,windows))]
+#[test]
+fn generic_registry_save_cannot_bypass_protected_storage(){
+    let root=tempfile::tempdir().unwrap();
+    let base=root.path();
+    machine::provision_at(base).unwrap();
+    let empty=ServiceRegistry::default();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let mut registry=empty.clone();
+    registry.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    ServiceRegistry::save_impl(base,&empty,&registry,true).unwrap();
+    let path=base.join("DiscArchiveStudio").join("services.json");
+    let bytes=std::fs::read(&path).unwrap();
+    assert!(ServiceRegistry::save(base,&registry,&empty).is_err());
+    assert!(ServiceRegistry::save(&base.join("."),&registry,&empty).is_err());
+    assert_eq!(ServiceRegistry::load_for_review(base).unwrap(),registry);
+    assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    machine::verify_path(&path,false).unwrap();
+    // Test only the classifier against actual ProgramData, never mutate it.
+    let known=machine::program_data().unwrap();
+    assert!(machine::is_protected_registry_base(&known).unwrap());
+    assert!(machine::is_protected_registry_base(&known.join(".")).unwrap());
+    ServiceRegistry::save_impl(base,&registry,&empty,true).unwrap();
 }
 #[cfg(all(test,windows))]
 #[test]
