@@ -3126,8 +3126,8 @@ impl Studio{
                 #[cfg(windows)]{
                     use disc_archive::media_api as api;
                     let result=match action{
-                        MediaAction::Store=>MediaActionResult::Message(if api::prompt_and_store_key(&c)?{"API key stored for this machine and connection"}else{"Credential entry cancelled; previous key unchanged"}),
-                        MediaAction::Delete=>{api::delete_key(&c)?;MediaActionResult::Message("Machine API key removed")},
+                        MediaAction::Store=>anyhow::bail!("Change shared credentials only in Application settings"),
+                        MediaAction::Delete=>anyhow::bail!("Change shared credentials only in Application settings"),
                         MediaAction::Test=>{
                             let key=api::load_key(&c)?;let mut get=api::WindowsGet::new(&c,key,allow_http)?;
                             MediaActionResult::Version(api::detect(&c,&mut get)?)
@@ -4598,9 +4598,7 @@ impl Studio{
             if !self.registry_reload_allowed(){self.status="Finish pending work before removing credentials.".into();self.status_error=true;return;}
             self.spawn_named(ui.ctx(),"Removing service credential",move||{
                 #[cfg(windows)]{
-                    let c=entry.connection()?;
-                    if !disc_archive::media::ServiceRegistry::load_machine()?.services.contains(&entry){anyhow::bail!("Application connection changed; reload before removing its key");}
-                    disc_archive::media_api::delete_key(&c)?;
+                    disc_archive::media_api::delete_key(&entry)?;
                     Ok(Work::Exported("Shared API key removed; project snapshots unchanged".into()))
                 }
                 #[cfg(not(windows))]{let _=entry;anyhow::bail!("Windows machine credential storage is required")}
@@ -4613,7 +4611,7 @@ impl Studio{
         }else if let Some(entry)=key{
             if !self.registry_reload_allowed(){self.status="Finish pending work before changing credentials.".into();self.status_error=true;return;}
             self.spawn_named(ui.ctx(),"Saving service credential",move||{
-                #[cfg(windows)]{let c=entry.connection()?;if !disc_archive::media::ServiceRegistry::load_machine()?.services.contains(&entry){anyhow::bail!("Application connection changed; reload before entering its key");}Ok(Work::Exported(if disc_archive::media_api::prompt_and_store_key(&c)?{"API key stored for this machine and endpoint".into()}else{"Credential entry cancelled".into()}))}
+                #[cfg(windows)]{Ok(Work::Exported(if disc_archive::media_api::prompt_and_store_key(&entry)?{"API key stored for this machine and endpoint".into()}else{"Credential entry cancelled".into()}))}
                 #[cfg(not(windows))]{let _=entry;anyhow::bail!("Windows machine credential storage is required")}
             });
         }else if let Some((c,trust))=test{

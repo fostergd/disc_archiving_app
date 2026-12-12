@@ -285,11 +285,7 @@ impl ServiceRegistry{
         #[cfg(windows)]
         if machine_protected{machine::require_administrator()?;machine::verify_path(&base.join("DiscArchiveStudio"),true)?;}
         let dir=registry_dir(base,!machine_protected)?.context("Service registry directory missing")?;
-        let lock=dir.join("services.lock");
-        let file=std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).context("Service registry is locked; inspect before retrying")?;
-        struct Lock(PathBuf,Option<File>);
-        impl Drop for Lock{fn drop(&mut self){drop(self.1.take());let _=std::fs::remove_file(&self.0);}}
-        let _guard=Lock(lock,Some(file));
+        let _guard=RegistryMutationLock::acquire(&dir)?;
         #[cfg(windows)]
         if machine_protected&&Self::load_protected(base)?!=*expected{bail!("Machine service registry changed; reload before saving");}
         if Self::load(base)?!=*expected{bail!("Service registry changed; reload before saving");}
@@ -305,6 +301,53 @@ impl ServiceRegistry{
         if machine_protected{machine::verify_path(&path,false)?;}
         Ok(())
     }
+}
+struct RegistryMutationLock(PathBuf,Option<File>);
+impl RegistryMutationLock{
+    fn acquire(dir:&Path)->Result<Self>{
+        let lock=dir.join("services.lock");
+        let file=std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).context("Service configuration is locked; inspect before retrying")?;
+        Ok(Self(lock,Some(file)))
+    }
+}
+impl Drop for RegistryMutationLock{
+    fn drop(&mut self){drop(self.1.take());let _=std::fs::remove_file(&self.0);}
+}
+#[cfg(windows)]
+pub(crate) fn with_machine_service_mutation_at<T>(base:&Path,entry:&RegisteredService,action:impl FnOnce()->Result<T>)->Result<T>{
+    machine::require_administrator()?;
+    let dir=base.join("DiscArchiveStudio");
+    machine::verify_path(&dir,true)?;
+    let _guard=RegistryMutationLock::acquire(&dir)?;
+    if !ServiceRegistry::load_protected(base)?.services.contains(entry){bail!("Application connection changed; reload before changing its credential");}
+    action()
+}
+#[cfg(windows)]
+pub(crate) fn with_machine_service_mutation<T>(entry:&RegisteredService,action:impl FnOnce()->Result<T>)->Result<T>{
+    with_machine_service_mutation_at(&machine::base()?,entry,action)
+}
+#[cfg(all(test,windows))]
+#[test]
+fn machine_registry_and_credential_mutations_share_lock_and_reject_stale_entries(){
+    let root=tempfile::tempdir().unwrap();
+    let base=root.path();
+    machine::provision_at(base).unwrap();
+    let empty=ServiceRegistry::default();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let entry=RegisteredService::from_connection(&c);
+    let mut registry=empty.clone();registry.upsert(entry.clone(),false).unwrap();
+    ServiceRegistry::save_impl(base,&empty,&registry,true).unwrap();
+    with_machine_service_mutation_at(base,&entry,||{
+        assert!(ServiceRegistry::save_impl(base,&registry,&empty,true).is_err());
+        assert!(with_machine_service_mutation_at(base,&entry,||Ok(())).is_err());
+        Ok(())
+    }).unwrap();
+    assert_eq!(ServiceRegistry::load_protected(base).unwrap(),registry);
+    ServiceRegistry::save_impl(base,&registry,&empty,true).unwrap();
+    let mut called=false;
+    assert!(with_machine_service_mutation_at(base,&entry,||{called=true;Ok(())}).is_err());
+    assert!(!called);
+    assert!(!base.join("DiscArchiveStudio").join("services.lock").exists());
 }
 #[cfg(windows)]
 #[path="machine_media.rs"]

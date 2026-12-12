@@ -119,10 +119,12 @@ fn machine_key_path(c:&ConnectionSettings)->Result<PathBuf>{
     let mut hash=Sha256::new();for unit in identity{hash.update(unit.to_le_bytes());}
     Ok(crate::media::machine::base()?.join("DiscArchiveStudio").join(format!("credential-{:x}.dpapi",hash.finalize())))
 }
-pub fn store_key(c:&ConnectionSettings,key:&ApiKey)->Result<()>{
-    crate::media::machine::require_administrator()?;
-    let path=machine_key_path(c)?;
-    store_key_at(&path,c,key)
+pub fn store_key(entry:&crate::media::RegisteredService,key:&ApiKey)->Result<()>{
+    let c=entry.connection()?;
+    crate::media::with_machine_service_mutation(entry,||{
+        let path=machine_key_path(&c)?;
+        store_key_at(&path,&c,key)
+    })
 }
 fn store_key_at(path:&Path,c:&ConnectionSettings,key:&ApiKey)->Result<()>{
     use std::io::Write;
@@ -150,8 +152,9 @@ fn load_key_at(path:&Path,c:&ConnectionSettings)->Result<ApiKey>{
 /// The OS password field is deliberately outside egui's text editing,
 /// selection, copy and undo history. The dialog itself never persists a key.
 /// Return false on cancel without replacing an existing credential.
-pub fn prompt_and_store_key(c:&ConnectionSettings)->Result<bool>{
+pub fn prompt_and_store_key(entry:&crate::media::RegisteredService)->Result<bool>{
     crate::media::machine::require_administrator()?;
+    let c=&entry.connection()?;
     let _=endpoint(c,true)?;
     let mut prompt_target=target(c)?;prompt_target.pop();
     prompt_target.extend("/Prompt".encode_utf16());prompt_target.push(0);
@@ -174,11 +177,13 @@ pub fn prompt_and_store_key(c:&ConnectionSettings)->Result<bool>{
         key.0.push(b as u8);
     }
     if key.0.is_empty(){bail!("Invalid API key format");}
-    store_key(c,&key)?;Ok(true)
+    store_key(entry,&key)?;Ok(true)
 }
-pub fn delete_key(c:&ConnectionSettings)->Result<()>{
-    crate::media::machine::require_administrator()?;
-    let path=machine_key_path(c)?;delete_key_at(&path)
+pub fn delete_key(entry:&crate::media::RegisteredService)->Result<()>{
+    let c=entry.connection()?;
+    crate::media::with_machine_service_mutation(entry,||{
+        let path=machine_key_path(&c)?;delete_key_at(&path)
+    })
 }
 fn delete_key_at(path:&Path)->Result<()>{
     crate::media::machine::require_administrator()?;
