@@ -225,6 +225,18 @@ impl ServiceRegistry{
     /// Prepare explicit migration of non-secret profiles. Exact duplicates are
     /// harmless; conflicting IDs fail the entire operation. Legacy HTTP trust
     /// is never promoted into a machine-wide authorization.
+    #[cfg(windows)]
+    pub fn load_legacy_user_profiles()->Result<Self>{
+        let base=machine::legacy_user_data()?;
+        Self::load_legacy_profiles_at(&base)
+    }
+    #[cfg(windows)]
+    pub(crate) fn load_legacy_profiles_at(base:&Path)->Result<Self>{
+        if machine::is_protected_registry_base(base)?{
+            bail!("Machine storage cannot be imported as a legacy user registry");
+        }
+        Self::load_impl(base)
+    }
     pub fn merge_legacy_profiles(&self,legacy:&Self)->Result<Self>{
         self.validate()?;legacy.validate()?;
         let mut next=self.clone();
@@ -349,6 +361,30 @@ pub(crate) fn with_machine_registry_lock_at<T>(base:&Path,action:impl FnOnce(&Se
 #[cfg(windows)]
 pub(crate) fn with_machine_service_mutation<T>(entry:&RegisteredService,action:impl FnOnce()->Result<T>)->Result<T>{
     with_machine_service_mutation_at(&machine::base()?,entry,action)
+}
+#[cfg(all(test,windows))]
+#[test]
+fn legacy_profile_import_rejects_machine_source_and_preserves_source_bytes(){
+    let root=tempfile::tempdir().unwrap();
+    let legacy=root.path().join("legacy");std::fs::create_dir(&legacy).unwrap();
+    let protected=root.path().join("protected");std::fs::create_dir(&protected).unwrap();
+    machine::provision_at(&protected).unwrap();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"http://localhost:8989".into(),mappings:vec![],scope:Scope::All};
+    let mut entry=RegisteredService::from_connection(&c);
+    entry.http_trust=Some(HttpTrust::for_connection(&c));
+    let mut old=ServiceRegistry::default();old.upsert(entry,false).unwrap();
+    ServiceRegistry::save(&legacy,&ServiceRegistry::default(),&old).unwrap();
+    let path=legacy.join("DiscArchiveStudio").join("services.json");
+    let bytes=std::fs::read(&path).unwrap();
+    let imported=ServiceRegistry::load_legacy_profiles_at(&legacy).unwrap();
+    let next=ServiceRegistry::default().merge_legacy_profiles(&imported).unwrap();
+    assert_eq!(next.services.len(),1);
+    assert!(next.services[0].http_trust.is_none());
+    assert_eq!(next.services[0].profile,old.services[0].profile);
+    assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    assert!(ServiceRegistry::load_legacy_profiles_at(&protected).is_err());
+    assert!(ServiceRegistry::load_legacy_profiles_at(&machine::program_data().unwrap()).is_err());
+    assert!(machine::legacy_user_data().unwrap().is_absolute());
 }
 #[cfg(all(test,windows))]
 #[test]

@@ -4519,7 +4519,14 @@ impl Studio{
         let registry_edit_allowed=self.registry_reload_allowed();
         if !registry_edit_allowed{ui.weak("Finish pending work and apply or discard provider drafts in Library / sources before saving or removing configured services. You can continue editing connection details here.");}
         if ui.add_enabled(registry_edit_allowed,egui::Button::new("Import legacy user service profiles")).on_hover_text("Explicitly copy profiles and mappings only; conflicts reject the whole import. Re-enter keys and review HTTP authorization separately.").clicked(){
-            let result=(||->anyhow::Result<()>{let base=PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(||anyhow::anyhow!("Legacy profile directory unavailable"))?);let legacy=disc_archive::media::ServiceRegistry::load(&base)?;let next=registry.merge_legacy_profiles(&legacy)?;self.persist_global_registry(&registry,next)})();
+            let result=(||->anyhow::Result<()>{
+                #[cfg(windows)]{
+                    let legacy=disc_archive::media::ServiceRegistry::load_legacy_user_profiles()?;
+                    let next=registry.merge_legacy_profiles(&legacy)?;
+                    self.persist_global_registry(&registry,next)
+                }
+                #[cfg(not(windows))]{anyhow::bail!("Legacy Windows user profile migration requires Windows")}
+            })();
             match result{Ok(())=>{self.status="Legacy profiles imported; keys and HTTP trust were not migrated.".into();self.status_error=false;},Err(e)=>{self.status=e.to_string();self.status_error=true;}}
         }
         for entry in &registry.services{

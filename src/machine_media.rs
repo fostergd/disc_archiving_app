@@ -34,13 +34,20 @@ fn utf16(p:*const u16)->Result<Vec<u16>>{
     bail!("Windows security response too long")
 }
 pub fn program_data()->Result<PathBuf>{
-    let id=Guid{a:0x62ab5d82,b:0xfdc1,c:0x4dc3,d:[0xa9,0xdd,0x07,0x0d,0x1d,0x49,0x5d,0x97]};
+    known_folder(Guid{a:0x62ab5d82,b:0xfdc1,c:0x4dc3,d:[0xa9,0xdd,0x07,0x0d,0x1d,0x49,0x5d,0x97]})
+}
+pub(crate) fn legacy_user_data()->Result<PathBuf>{
+    // FOLDERID_LocalAppData, resolved by Windows, not an inherited
+    // LOCALAPPDATA environment variable that can select another registry.
+    known_folder(Guid{a:0xf1b32785,b:0x6fba,c:0x4fcf,d:[0x9d,0x55,0x7b,0x8e,0x7f,0x15,0x70,0x91]})
+}
+fn known_folder(id:Guid)->Result<PathBuf>{
     let mut p=null_mut();
     let hr=unsafe{SHGetKnownFolderPath(&id,0,null_mut(),&mut p)};
     struct Known(*mut u16);impl Drop for Known{fn drop(&mut self){unsafe{CoTaskMemFree(self.0.cast());}}}
-    let guard=Known(p);if hr<0{bail!("Windows ProgramData known folder unavailable");}
+    let guard=Known(p);if hr<0{bail!("Windows known folder unavailable");}
     let path=PathBuf::from(std::ffi::OsString::from_wide(&utf16(guard.0)?));
-    if !path.is_absolute(){bail!("ProgramData is not absolute");}Ok(path)
+    if !path.is_absolute(){bail!("Windows known folder is not absolute");}Ok(path)
 }
 // Recognize canonical aliases of the actual known folder, including case,
 // junctions and alternate spellings. Also recognize protected fixture roots.
