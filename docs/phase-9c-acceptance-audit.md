@@ -366,3 +366,7 @@ Exact CI 49141675243/job 151167821749 at 537e0147817c76e29093af44a3687b247370fca
 ### Wizard keyboard cancellation input — 2026-12-13
 
 Exact CI 49144987355/job 151178455665 at 82a0cb7e0362357e0608e6d42aca47232d6a709a: actual 581924-character logs, 205 core +83 GUI +1 dedicated account =289 unique PASS, root reset regression, account cleanup, 350 notices and PUBLICATION_BLOCKED. Add idle wizard Escape cancellation with guards for settings, worker, keyboard focus and popups; regression injects actual egui key input into rendered wizard and checks parent isolation. This is headless input coverage, not native Windows interaction acceptance. New CI pending; full historical traceability remains open.
+
+### Wizard active-worker keyboard guard — 2026-12-13
+
+Exact CI 49147124709/job 151185319298 at ed1ceecb9b7b3e487785cf63f8ea70d2da7babcf: actual 582109-character logs, 205 core +84 GUI +1 dedicated account =290 unique PASS; idle Escape regression, account cleanup, 350 notices and PUBLICATION_BLOCKED. Added rendered egui input regression for Escape during channel-backed worker, release after completion and fresh idle cancellation, checking parent isolation. This addresses the scheduled worker's identified coverage gap, not native desktop acceptance. New CI pending; full historical requirements reconciliation remains open.

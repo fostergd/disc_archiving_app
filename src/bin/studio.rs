@@ -5154,6 +5154,33 @@ fn wizard_escape_input_cancels_idle_draft_without_touching_parent(){
 }
 #[cfg(test)]
 #[test]
+fn wizard_escape_does_not_cancel_while_worker_active(){
+    let ctx=egui::Context::default();
+    let mut studio=Studio::default();
+    studio.global_registry=Some(disc_archive::media::ServiceRegistry::default());
+    studio.global_registry_attempted=true;
+    studio.project_name="Existing workspace".into();
+    assert!(studio.begin_project_wizard());
+    studio.wizard_step=1;
+    let (tx,rx)=std::sync::mpsc::channel();
+    studio.wizard.as_mut().unwrap().worker=Some(rx);
+    let frame=|events|egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,800.))),events,..Default::default()};
+    let escape=|pressed|egui::Event::Key{key:egui::Key::Escape,physical_key:Some(egui::Key::Escape),pressed,repeat:false,modifiers:egui::Modifiers::NONE};
+    let _=ctx.run(frame(vec![]),|ctx|studio.project_wizard_ui(ctx));
+    let _=ctx.run(frame(vec![escape(true)]),|ctx|studio.project_wizard_ui(ctx));
+    assert!(studio.wizard.as_ref().unwrap().worker.is_some());
+    assert!(!studio.wizard_cancel_pending);
+    tx.send(Work::Error("fixture worker completed".into())).unwrap();
+    let _=ctx.run(frame(vec![escape(false)]),|ctx|studio.project_wizard_ui(ctx));
+    assert!(studio.wizard.as_ref().unwrap().worker.is_none());
+    assert!(!studio.wizard_cancel_pending);
+    let _=ctx.run(frame(vec![escape(true)]),|ctx|studio.project_wizard_ui(ctx));
+    assert!(studio.wizard.is_none());
+    assert_eq!(studio.project_name,"Existing workspace");
+    assert!(studio.worker.is_none()&&!studio.dirty&&!studio.wizard_cancel_pending);
+}
+#[cfg(test)]
+#[test]
 fn wizard_scroll_resets_on_each_entry_but_not_idle_frames(){
     let mut rendered=None;
     assert!(wizard_scroll_reset(&mut rendered,0));
