@@ -842,6 +842,10 @@ impl Studio{
         // Resolve deferred cancellation before exposing another interactive frame.
         if self.resolve_wizard_cancel(&mut draft,false){return;}
         let mut open=true;let mut cancel=false;let mut finish=false;
+        // Do not steal Escape from text editing, popups or Application Settings.
+        if !self.settings_open&&draft.worker.is_none()&&!ctx.wants_keyboard_input()&&!ctx.memory(|m|m.any_popup_open()){
+            cancel=ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Escape));
+        }
         let titles=["Sources","Source options","Archive and disc options","Storage","Project name and save"];
         let mut step=self.wizard_step.min(titles.len()-1);
         let reset_scroll=wizard_scroll_reset(&mut self.wizard_rendered_step,step);
@@ -5128,6 +5132,25 @@ fn wizard_actual_render_preserves_draft_and_resets_on_forward_and_back(){
             assert!(studio.media_connections.is_empty()&&studio.worker.is_none());
         }
     }
+}
+#[cfg(test)]
+#[test]
+fn wizard_escape_input_cancels_idle_draft_without_touching_parent(){
+    let ctx=egui::Context::default();
+    let mut studio=Studio::default();
+    studio.global_registry=Some(disc_archive::media::ServiceRegistry::default());
+    studio.global_registry_attempted=true;
+    studio.project_name="Existing workspace".into();
+    assert!(studio.begin_project_wizard());
+    studio.wizard_step=1;
+    studio.wizard.as_mut().unwrap().project_name="Discarded draft".into();
+    let frame=|events|egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,800.))),events,..Default::default()};
+    let _=ctx.run(frame(vec![]),|ctx|studio.project_wizard_ui(ctx));
+    assert!(studio.wizard.is_some());
+    let _=ctx.run(frame(vec![egui::Event::Key{key:egui::Key::Escape,physical_key:Some(egui::Key::Escape),pressed:true,repeat:false,modifiers:egui::Modifiers::NONE}]),|ctx|studio.project_wizard_ui(ctx));
+    assert!(studio.wizard.is_none());
+    assert_eq!(studio.project_name,"Existing workspace");
+    assert!(studio.worker.is_none()&&!studio.dirty&&!studio.wizard_cancel_pending);
 }
 #[cfg(test)]
 #[test]

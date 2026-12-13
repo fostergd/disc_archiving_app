@@ -362,3 +362,7 @@ Exact CI 49139208588/job 151159965099 at b8cccc81abf2d1b7b2f5ad256834d6c2bfeaea9
 ### Root reset beneath covering owner exception — 2026-12-13
 
 Exact CI 49141675243/job 151167821749 at 537e0147817c76e29093af44a3687b247370fca6: actual 581673-character logs, 204 core +83 GUI +1 dedicated account =288 unique PASS, effective root mixed-state regression, account cleanup, 350 notices and PUBLICATION_BLOCKED. Root reset now overrides a surviving covering owner path exception at the selected root only, retaining sibling policies. Regression covers both directions, Windows identity, unlisted owners and unloaded content. New CI pending. Native input and full historical traceability remain open.
+
+### Wizard keyboard cancellation input — 2026-12-13
+
+Exact CI 49144987355/job 151178455665 at 82a0cb7e0362357e0608e6d42aca47232d6a709a: actual 581924-character logs, 205 core +83 GUI +1 dedicated account =289 unique PASS, root reset regression, account cleanup, 350 notices and PUBLICATION_BLOCKED. Add idle wizard Escape cancellation with guards for settings, worker, keyboard focus and popups; regression injects actual egui key input into rendered wizard and checks parent isolation. This is headless input coverage, not native Windows interaction acceptance. New CI pending; full historical traceability remains open.
