@@ -354,3 +354,7 @@ Exact Windows CI 49135539925/job 151148318100 at a3dbaf197fa442119eed68ff2581a64
 ### Root checkbox visibility for unlisted path exceptions — 2026-12-13
 
 Exact Windows CI 49137910411/job 151155842315 at 02682f4bfbb2e5bdc90409df2cb8e79e4e9ec0e2: actual 581212-character logs, 202 core +83 GUI +1 dedicated account =286 unique PASS, root exception regression, account cleanup, 350 notices and PUBLICATION_BLOCKED. Both Library root checkbox renderers now conservatively mark a root mixed when saved path exceptions lie within it even if the owner is absent from the listing. Regression covers case-insensitive matching, sibling isolation and clearing. This is rule-level coverage, not native pointer acceptance. New CI pending.
+
+### Effective root mixed-state refinement — 2026-12-13
+
+Exact CI 49139208588/job 151159965099 at b8cccc81abf2d1b7b2f5ad256834d6c2bfeaea9e: actual 581454-character logs, 203 core +83 GUI +1 dedicated account =287 unique PASS; unlisted root exception regression, account cleanup, 350 notices and PUBLICATION_BLOCKED. Compare effective path values rather than mere exception presence, include covering ancestor exceptions, and remove unrelated owner-path presence checks in both root renderers. Regression covers redundant same-value exceptions, ancestor exclusions, masked ancestors and unrelated roots. Native input and exhaustive traceability remain open. New CI pending.

@@ -92,10 +92,15 @@ impl HierarchyRules{
             !rules.is_empty()
         });
     }
-    /// Root mixed state includes saved path exceptions even for owners
-    /// absent from the current listing. Ignore exceptions outside this root.
+    /// Compare effective owner path values against the root checkbox value.
+    /// Include ancestor exceptions that cover the root, even for unlisted owners.
     pub fn root_has_path_exceptions(&self,path:&str)->bool{
-        self.paths.values().any(|rules|rules.keys().any(|p|path_within(p,path).unwrap_or(false)))
+        let effective=self.root_selected(path);
+        self.paths.iter().any(|(&id,rules)|rules.keys().any(|p|{
+            if path_within(p,path).unwrap_or(false){self.path_selected(id,p)!=effective}
+            else if path_within(path,p).unwrap_or(false){self.path_selected(id,path)!=effective}
+            else{false}
+        }))
     }
     pub fn set_parent(&mut self,id:u64,path:Option<&str>,selected:bool){
         self.parents.remove(&id);self.paths.remove(&id);
@@ -1180,6 +1185,20 @@ fn application_registry_is_scope_free_revision_guarded_and_conflict_safe(){
     assert!(!json.contains("parent_ids")&&!json.contains("api_key")&&!json.contains("scope"));
 }
 
+#[cfg(test)]
+#[test]
+fn hierarchy_root_mixed_state_uses_effective_values_and_covering_ancestors(){
+    let mut rules=HierarchyRules::new(true);
+    rules.set_parent(7,None,false);
+    rules.set_path(7,"/tv/show",true);
+    assert!(!rules.root_has_path_exceptions("/tv"));
+    rules.set_path(8,"/tv",false);
+    assert!(rules.root_has_path_exceptions("/tv/show"));
+    assert!(!rules.root_has_path_exceptions("/music"));
+    rules.set_path(8,"/tv/show",true);
+    assert!(!rules.root_has_path_exceptions("/tv/show"));
+    assert!(rules.root_has_path_exceptions("/tv"));
+}
 #[cfg(test)]
 #[test]
 fn hierarchy_root_reports_unlisted_path_exceptions_without_unrelated_roots(){
