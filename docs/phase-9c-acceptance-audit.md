@@ -332,3 +332,8 @@ Exact CI 49087299443/job 150995671733 at 4b675d4: 279 unique PASS; exact CI 4908
 ### Wizard entry context isolation — 2026-12-13
 
 Exact CI 49090630740/job 151006078734 at 61f58faaf429a73d9740bfa71d6a09269aa00895: actual 580255-character logs, 201 core +79 GUI +1 dedicated account =281 unique PASS, inherited mixed-folder regression, actual account cleanup and PUBLICATION_BLOCKED. New wizard entry discards prior settings review and closes prior settings context before copying the applied registry; regression checks no implicit adoption, retained registry, no idle worker and no review resurrection on registry sync. Native pointer interaction and complete historical inventory remain outstanding. New exact CI pending; no owner acceptance or publication inferred.
+
+
+### 2026-12-13 — Deferred wizard cancellation
+
+Verified parent `869efec87fe336ec67434f5435a55a76cc827d69`: push CI 49092672244, Windows job 151012521381, actual 580460-character logs: 201 core + 80 GUI + 1 dedicated account = 282 unique passing tests; PUBLICATION_BLOCKED. Preserve close intent across settings/worker ownership; resolve after safe closure without registry reload or legacy adoption. Added headless action-boundary regression `wizard_cancel_survives_settings_context`; new CI pending, native interaction not claimed.

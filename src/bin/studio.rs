@@ -351,6 +351,7 @@ struct Studio {
     wizard_step:usize,
     wizard_rendered_step:Option<usize>,
     wizard_saving:bool,
+    wizard_cancel_pending:bool,
     picker_focus:Option<String>,
     inline_expanded:std::collections::BTreeSet<String>,
     inline_cache:std::collections::BTreeMap<String,InlineTree>,
@@ -391,7 +392,7 @@ struct Studio {
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
-    fn default()->Self{Self{settings_open:false,wizard:None,wizard_step:0,wizard_rendered_step:None,wizard_saving:false,picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,legacy_review:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
+    fn default()->Self{Self{settings_open:false,wizard:None,wizard_step:0,wizard_rendered_step:None,wizard_saving:false,wizard_cancel_pending:false,picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,legacy_review:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
         worker:None,activity:None,activity_started:None,media_cancel:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),inventory_filter:InventoryFilter::default(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,image_receipt_recovered:false,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
@@ -806,7 +807,7 @@ impl Studio{
         let mut draft=Self::default();
         draft.global_registry=self.global_registry.clone();
         draft.global_registry_attempted=self.global_registry_attempted;
-        self.wizard=Some(Box::new(draft));self.wizard_step=0;self.wizard_rendered_step=None;true
+        self.wizard=Some(Box::new(draft));self.wizard_step=0;self.wizard_rendered_step=None;self.wizard_cancel_pending=false;true
     }
     fn close_wizard_settings(&mut self,draft:&mut Studio){
         self.settings_open=false;
@@ -822,6 +823,16 @@ impl Studio{
         if self.sources.is_empty()&&self.media_connections.is_empty(){anyhow::bail!("Select at least one source");}
         if self.project_name.trim().is_empty(){anyhow::bail!("Enter a project name");}
         let project=self.snapshot()?;project.validate()?;Ok(project)
+    }
+    // Preserve a close request while settings or a draft worker owns the context.
+    fn resolve_wizard_cancel(&mut self,draft:&mut Studio,requested:bool)->bool{
+        self.wizard_cancel_pending|=requested;
+        if !self.wizard_cancel_pending||self.settings_open||draft.worker.is_some(){return false;}
+        draft.cancel_legacy_review();
+        self.sync_wizard_registry(draft);
+        self.wizard_rendered_step=None;
+        self.wizard_cancel_pending=false;
+        true
     }
     fn project_wizard_ui(&mut self,ctx:&egui::Context){
         let Some(mut draft)=self.wizard.take()else{return;};
@@ -883,8 +894,8 @@ impl Studio{
             else if draft.status_error{ui.colored_label(ui.visuals().error_fg_color,&draft.status);}
         });
         if draft.settings_open{draft.settings_open=false;self.settings_open=true;}
+        if self.resolve_wizard_cancel(&mut draft,cancel||!open){return;}
         if draft.worker.is_some(){self.wizard=Some(draft);return;}
-        if (cancel||!open)&&!self.settings_open{draft.cancel_legacy_review();self.sync_wizard_registry(&draft);self.wizard_rendered_step=None;return;}
         if self.settings_open{
             let mut settings_open=true;
             egui::Window::new("Application settings").id(egui::Id::new("application_settings_dialog")).open(&mut settings_open).resizable(true).default_width(740.).vscroll(true).show(ctx,|ui|{draft.global_services_ui(ui);});
@@ -898,6 +909,7 @@ impl Studio{
             }
             self.sync_wizard_registry(&draft);
         }
+        if self.resolve_wizard_cancel(&mut draft,false){return;}
         if finish&&!self.settings_open&&draft.worker.is_none(){
             match draft.wizard_project(){
                 Ok(project)=>{
@@ -5178,6 +5190,37 @@ fn wizard_entry_discards_previous_settings_review_without_adoption(){
     studio.sync_wizard_registry(&draft);
     assert_eq!(studio.global_registry.as_ref(),Some(&prior));
     assert!(studio.legacy_review.is_none()&&!studio.dirty&&studio.worker.is_none());
+}
+#[cfg(test)]
+#[test]
+fn wizard_cancel_survives_settings_context(){
+    use disc_archive::media::{ServiceRegistry,RegisteredService,ConnectionSettings,Service,Scope};
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let mut registry=ServiceRegistry::default();
+    registry.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    let mut studio=Studio::default();
+    studio.global_registry=Some(registry.clone());studio.global_registry_attempted=true;
+    assert!(studio.begin_project_wizard());
+    let mut draft=studio.wizard.take().unwrap();
+    draft.media_connections.push(c.clone());draft.reset_provider_membership();
+    let mut legacy=registry.clone();
+    let mut extra=c.clone();extra.instance="extra".into();
+    legacy.upsert(RegisteredService::from_connection(&extra),false).unwrap();
+    let review=registry.review_legacy_profiles(&legacy).unwrap();
+    let rows=legacy_review_rows(&review);
+    draft.legacy_review=Some((review,rows));
+    studio.settings_open=true;
+    assert!(!studio.resolve_wizard_cancel(&mut draft,true));
+    assert!(studio.wizard_cancel_pending&&draft.legacy_review.is_some());
+    assert!(!studio.resolve_wizard_cancel(&mut draft,false));
+    studio.close_wizard_settings(&mut draft);
+    assert!(studio.resolve_wizard_cancel(&mut draft,false));
+    assert!(!studio.wizard_cancel_pending&&draft.legacy_review.is_none());
+    assert_eq!(studio.global_registry.as_ref(),Some(&registry));
+    assert_eq!(draft.media_connections,vec![c]);
+    assert!(draft.global_selected.contains("fixture")&&!draft.global_selected.contains("extra"));
+    assert!(studio.begin_project_wizard());
+    assert!(!studio.wizard_cancel_pending);
 }
 #[cfg(test)]
 #[test]
