@@ -387,3 +387,7 @@ Exact CI 49155748233/job 151212748648 at a36a02360280efa80bc112d50498b39ec7fc03f
 ### Focused-input wizard cancellation regression
 
 Parent `fc22dbbc50cbfb89c69214e6e7961795b30957e3`: Windows push run 49157547072, job 151218492407, actual logs (582878 characters): 206 core + 87 GUI + 1 distinct account = 294 passing, zero failures; account cleanup PASS, 350 notice files, PUBLICATION_BLOCKED. Added headless egui focused text input Escape regression; candidate CI pending. No native desktop acceptance claimed.
+
+### Focused-input Escape regression failure correction — 2026-12-13
+
+Exact Windows CI 49157547072/job 151218492407 at fc22dbbc50cbfb89c69214e6e7961795b30957e3: 582878 actual log characters, 206 core +87 GUI +1 account =294 PASS, cleanup, 350 notices, PUBLICATION_BLOCKED. Candidate d7847858dc6c975fd67e22336cfdaf4ee577ae50 CI 49167972639/job 151251855513: 446676 actual characters; 206 core pass, 87 GUI pass, focused-input regression failed at wants_keyboard_input assertion. Inspected egui 0.31.1 memory/mod.rs and context.rs: Focus::begin_pass clears focused_widget on Escape before rendering; wants_keyboard_input only checks current focus. Fix tracks prior wizard focus identity, checks had_focus_last_frame and resets state at wizard lifecycle boundaries. Regression establishes focus before wizard rendering and asserts real focus loss on Escape, key non-consumption, fresh idle cancellation and parent isolation. New CI pending; no native acceptance claimed.

@@ -350,6 +350,7 @@ struct Studio {
     wizard:Option<Box<Studio>>,
     wizard_step:usize,
     wizard_rendered_step:Option<usize>,
+    wizard_previous_focus:Option<egui::Id>,
     wizard_saving:bool,
     wizard_cancel_pending:bool,
     picker_focus:Option<String>,
@@ -392,7 +393,7 @@ struct Studio {
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
-    fn default()->Self{Self{settings_open:false,wizard:None,wizard_step:0,wizard_rendered_step:None,wizard_saving:false,wizard_cancel_pending:false,picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,legacy_review:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
+    fn default()->Self{Self{settings_open:false,wizard:None,wizard_step:0,wizard_rendered_step:None,wizard_previous_focus:None,wizard_saving:false,wizard_cancel_pending:false,picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,legacy_review:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
         worker:None,activity:None,activity_started:None,media_cancel:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),inventory_filter:InventoryFilter::default(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,image_receipt_recovered:false,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
@@ -807,7 +808,7 @@ impl Studio{
         let mut draft=Self::default();
         draft.global_registry=self.global_registry.clone();
         draft.global_registry_attempted=self.global_registry_attempted;
-        self.wizard=Some(Box::new(draft));self.wizard_step=0;self.wizard_rendered_step=None;self.wizard_cancel_pending=false;true
+        self.wizard=Some(Box::new(draft));self.wizard_step=0;self.wizard_rendered_step=None;self.wizard_previous_focus=None;self.wizard_cancel_pending=false;true
     }
     fn close_wizard_settings(&mut self,draft:&mut Studio){
         self.settings_open=false;
@@ -831,6 +832,7 @@ impl Studio{
         draft.cancel_legacy_review();
         self.sync_wizard_registry(draft);
         self.wizard_rendered_step=None;
+        self.wizard_previous_focus=None;
         self.wizard_cancel_pending=false;
         true
     }
@@ -843,7 +845,11 @@ impl Studio{
         if self.resolve_wizard_cancel(&mut draft,false){return;}
         let mut open=true;let mut cancel=false;let mut finish=false;
         // Do not steal Escape from text editing, popups or Application Settings.
-        if !self.settings_open&&draft.worker.is_none()&&!ctx.wants_keyboard_input()&&!ctx.memory(|m|m.any_popup_open()){
+        // egui clears keyboard focus at the start of an Escape frame.
+        // Retain the preceding frame's focus identity to avoid treating that
+        // same key as a second, wizard-level cancellation action.
+        let focus_released= self.wizard_previous_focus.is_some_and(|id|ctx.memory(|m|m.had_focus_last_frame(id)));
+        if !self.settings_open&&draft.worker.is_none()&&!focus_released&&!ctx.wants_keyboard_input()&&!ctx.memory(|m|m.any_popup_open()){
             cancel=ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Escape));
         }
         let titles=["Sources","Source options","Archive and disc options","Storage","Project name and save"];
@@ -936,6 +942,7 @@ impl Studio{
                 Err(e)=>{draft.status=e.to_string();draft.status_error=true;}
             }
         }
+        self.wizard_previous_focus=ctx.memory(|m|m.focused());
         self.wizard_step=step;self.wizard=Some(draft);
     }
     fn can_create_managed(&self)->bool{
@@ -5259,13 +5266,15 @@ fn wizard_escape_preserves_focused_input(){
     let field=egui::Id::new("wizard_focus_guard_fixture");
     let mut value=String::from("fixture");
     let _=ctx.run(frame(vec![]),|ctx|{
-        studio.project_wizard_ui(ctx);
         egui::Area::new(field.with("area")).show(ctx,|ui|{
             ui.add(egui::TextEdit::singleline(&mut value).id(field)).request_focus();
         });
+        studio.project_wizard_ui(ctx);
+        assert_eq!(studio.wizard_previous_focus,Some(field));
     });
     let _=ctx.run(frame(vec![escape(true)]),|ctx|{
-        assert!(ctx.wants_keyboard_input());
+        assert!(ctx.memory(|m|m.had_focus_last_frame(field)));
+        assert!(!ctx.wants_keyboard_input(),"egui releases focus before wizard rendering");
         studio.project_wizard_ui(ctx);
         assert!(ctx.input(|i|i.key_pressed(egui::Key::Escape)));
         ctx.memory_mut(|m|m.surrender_focus(field));
