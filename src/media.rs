@@ -413,10 +413,11 @@ fn legacy_directory_chain(path:&Path)->Result<Vec<File>>{
 fn legacy_directory_guard(path:&Path)->Result<File>{
     use std::os::windows::fs::OpenOptionsExt;
     // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
-    // FILE_READ_ATTRIBUTES rather than GENERIC_READ avoids requiring
-    // enumeration permission on every ancestor. Deny write/delete sharing
-    // to prevent reparse-point mutation or directory replacement.
-    let file=std::fs::OpenOptions::new().access_mode(0x80).share_mode(1).custom_flags(0x02200000).open(path)?;
+    // Metadata-only access does not reliably participate in Windows share
+    // checks. Request actual directory read access so rename/delete denial
+    // applies to the opened directory itself as well as its ancestors.
+    // Fail closed if an ancestor does not permit this access.
+    let file=std::fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x02200000).open(path)?;
     let meta=file.metadata()?;
     if !meta.is_dir()||redirected(&meta){bail!("Invalid legacy registry directory");}
     Ok(file)
@@ -484,6 +485,7 @@ fn legacy_directory_chain_denies_ancestor_substitution(){
     assert!(guards.len()>=3);
     assert!(std::fs::rename(&ancestor,root.path().join("moved")).is_err());
     assert!(std::fs::rename(&source,ancestor.join("replacement")).is_err());
+    assert!(std::fs::rename(&dir,source.join("replacement")).is_err());
     assert!(legacy_directory_chain(&dir.join("..").join("DiscArchiveStudio")).is_err());
     drop(guards);
     std::fs::rename(&ancestor,root.path().join("moved")).unwrap();
