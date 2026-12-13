@@ -378,3 +378,7 @@ Exact CI 49152938491/job 151203767589 at fa79ed49d2a2577b6f8baa88b7f35e844a3f779
 ### Listed-owner outside-root exception preservation — 2026-12-13
 
 Exact CI 49154013027/job 151207205080 at e4f8c538ced11261f3ae30bf0a1db647e36da5ce: actual 582499-character logs, 205 core +86 GUI +1 dedicated account =292 unique PASS; settings Escape regression, cleanup, 350 notices and PUBLICATION_BLOCKED. Root reset retains explicit out-of-root path exceptions for listed owners while clearing their owner-wide override and in-root exceptions. Regression covers both directions and unrelated paths. New CI pending; native interaction and complete historical reconciliation remain open.
+
+### Wizard popup keyboard guard — 2026-12-13
+
+Exact CI 49155748233/job 151212748648 at a36a02360280efa80bc112d50498b39ec7fc03fe: actual 582715-character logs, 206 core +86 GUI +1 dedicated account =293 unique PASS; listed-owner outside-root regression, cleanup, 350 notices and PUBLICATION_BLOCKED. Added rendered egui Escape regression using an explicit popup-memory fixture, asserting the wizard does not consume the key while a popup is open, followed by fresh idle cancellation and parent isolation. This is headless guard coverage, not native popup interaction acceptance. New CI pending; full historical traceability remains open.
