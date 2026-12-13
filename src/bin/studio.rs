@@ -5031,7 +5031,7 @@ fn committed_reload_survives_late_cancellation_and_reports_revision_mismatch(){
 }
 fn provider_group_selection<'a>(ids:impl Iterator<Item=&'a String>,selected:&std::collections::BTreeSet<String>,whole:&std::collections::BTreeSet<String>,pending:bool)->(bool,bool){
     let mut count=0usize;let mut any=false;let mut all=true;
-    for id in ids{count+=1;any|=selected.contains(id);all&=selected.contains(id)&&whole.contains(id);}
+    for id in ids{let key=id.to_ascii_lowercase();count+=1;any|=selected.contains(&key);all&=selected.contains(&key)&&whole.contains(&key);}
     let all=!pending&&count>0&&all;
     (all,pending||(!all&&any))
 }
@@ -5046,6 +5046,9 @@ fn provider_group_state_is_explicit_and_ignores_unlisted_providers(){
     assert_eq!(provider_group_selection(ids.iter(),&selected,&whole,false),(false,true));
     whole.insert("tv".into());selected.insert("music".into());whole.insert("music".into());
     assert_eq!(provider_group_selection(ids.iter(),&selected,&whole,false),(true,false));
+    let mixed_case=vec!["TV".to_owned(),"Music".to_owned()];
+    assert_eq!(provider_group_selection(mixed_case.iter(),&selected,&whole,false),(true,false));
+    assert_eq!(provider_group_selection(mixed_case.iter(),&selected,&whole,true),(false,true));
     assert_eq!(provider_group_selection(ids.iter(),&selected,&whole,true),(false,true));
     let mut expanded=ids.clone();expanded.push("new".into());
     assert_eq!(provider_group_selection(expanded.iter(),&selected,&whole,false),(false,true));
