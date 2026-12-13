@@ -365,7 +365,7 @@ struct Studio {
     pending_mapping:Option<(String,disc_archive::media::ConnectionSettings,disc_archive::media::RegisteredService)>,
     scope_comparison:Option<(PathBuf,String,disc_archive::media::ConnectionSettings,disc_archive::media::Scope,disc_archive::media_api::ScopeComparison)>,
     physical_summary:Option<(String,disc_archive::refresh::PhysicalSourceSummary)>,
-    global_registry:Option<disc_archive::media::ServiceRegistry>, global_draft:Option<disc_archive::media::ConnectionSettings>, global_edit_id:Option<String>, global_http:bool, global_selected:std::collections::BTreeSet<String>, global_whole:std::collections::BTreeSet<String>, global_selection_dirty:bool, global_provider_expanded:bool, global_registry_attempted:bool, library_inline_id:Option<String>, global_remove_confirm:bool, 
+    global_registry:Option<disc_archive::media::ServiceRegistry>, legacy_review:Option<(disc_archive::media::LegacyMigrationReview,Vec<String>)>, global_draft:Option<disc_archive::media::ConnectionSettings>, global_edit_id:Option<String>, global_http:bool, global_selected:std::collections::BTreeSet<String>, global_whole:std::collections::BTreeSet<String>, global_selection_dirty:bool, global_provider_expanded:bool, global_registry_attempted:bool, library_inline_id:Option<String>, global_remove_confirm:bool, 
     burn_requests:Vec<disc_archive::batch::Request>, burn_previews:Vec<disc_archive::optical::BurnPreview>, burn_confirm:bool, burn_progress:Option<Receiver<(String,disc_archive::optical::BurnStage)>>, burn_stages:std::collections::BTreeMap<String,disc_archive::optical::BurnStage>, burn_outcomes:Vec<disc_archive::batch::Outcome>,
     drives:Option<disc_archive::optical::Discovery>,
     storage:disc_archive::storage::Settings, planning_recorder:Option<String>, storage_report:Option<String>,
@@ -390,7 +390,7 @@ struct Studio {
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
-    fn default()->Self{Self{settings_open:false,wizard:None,wizard_step:0,wizard_saving:false,picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
+    fn default()->Self{Self{settings_open:false,wizard:None,wizard_step:0,wizard_saving:false,picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,legacy_review:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
         worker:None,activity:None,activity_started:None,media_cancel:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),inventory_filter:InventoryFilter::default(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,image_receipt_recovered:false,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
@@ -3882,6 +3882,7 @@ impl Studio{
         provider_registry_reload_allowed(self.worker.is_some(),!self.burn_requests.is_empty(),self.global_selection_dirty,self.provider_scope_drafts_pending())
     }
     fn reload_global_registry(&mut self){
+        self.legacy_review=None;
         // Enforce at the action boundary as well as in Library and Settings.
         // Even an implicit initial-load path must not discard project drafts.
         if !self.registry_reload_allowed(){
@@ -4505,7 +4506,7 @@ impl Studio{
         if appearance!=previous{apply_theme(ui.ctx(),appearance);}
         ui.separator();ui.heading("Media service connections");
         ui.weak("Services and path mappings are shared by all Windows users. Administrator access is required to change them.");
-        if self.project_path.is_some()&&ui.button("Return to Library / sources").clicked(){self.settings_open=false;self.tab=0;}
+        if self.project_path.is_some()&&ui.button("Return to Library / sources").clicked(){self.settings_open=false;self.legacy_review=None;self.tab=0;return;}
         if !self.global_registry_attempted&&self.registry_reload_allowed(){self.reload_global_registry();}
         if ui.add_enabled(self.registry_reload_allowed(),egui::Button::new("Reload saved connections")).on_hover_text("Finish pending work and apply or discard provider drafts before reloading configured services.").clicked(){self.reload_global_registry();}
         let Some(registry)=self.global_registry.clone() else{
@@ -4518,24 +4519,54 @@ impl Studio{
         };
         let registry_edit_allowed=self.registry_reload_allowed();
         if !registry_edit_allowed{ui.weak("Finish pending work and apply or discard provider drafts in Library / sources before saving or removing configured services. You can continue editing connection details here.");}
-        if ui.add_enabled(registry_edit_allowed,egui::Button::new("Import legacy user service profiles")).on_hover_text("Explicitly copy profiles and mappings only; conflicts reject the whole import. Re-enter keys and review HTTP authorization separately.").clicked(){
+        if ui.add_enabled(registry_edit_allowed,egui::Button::new("Review legacy user service profiles")).on_hover_text("Review every profile and mapping before explicit import. Keys and HTTP authorization are never transferred.").clicked(){
+            self.legacy_review=None;
             let result=(||->anyhow::Result<()>{
                 #[cfg(windows)]{
                     let legacy=disc_archive::media::ServiceRegistry::load_legacy_user_profiles()?;
                     let review=registry.review_legacy_profiles(&legacy)?;
-                    let rows=review.review_lines();
-                    if rows.is_empty(){return Ok(());}
-                    let description=format!("Import {} legacy profile(s)?\\n\\n{}\\n\\nOnly profiles and mappings are copied. Credentials and HTTP authorization are not transferred.",rows.len(),rows.join("\\n"));
-                    if rfd::MessageDialog::new().set_title("Review legacy profile migration").set_description(&description).set_buttons(rfd::MessageButtons::YesNo).show()!=rfd::MessageDialogResult::Yes{
-                        anyhow::bail!("Legacy migration cancelled; no changes saved");
+                    let rows=legacy_review_rows(&review);
+                    if rows.is_empty(){
+                        self.status="No new legacy profiles to import.".into();
+                    }else{
+                        self.legacy_review=Some((review,rows));
+                        self.status="Review proposed migration; nothing has been saved.".into();
                     }
-                    if !self.registry_reload_allowed(){anyhow::bail!("Finish pending work before importing profiles");}
-                    self.global_registry=Some(review.commit_machine()?);
                     Ok(())
                 }
                 #[cfg(not(windows))]{anyhow::bail!("Legacy Windows user profile migration requires Windows")}
             })();
-            match result{Ok(())=>{self.status="Legacy profiles imported; keys and HTTP trust were not migrated.".into();self.status_error=false;},Err(e)=>{self.status=e.to_string();self.status_error=true;}}
+            self.status_error=result.is_err();
+            if let Err(e)=result{self.status=e.to_string();}
+        }
+        if let Some((_,rows))=&self.legacy_review{
+            ui.group(|ui|{
+                ui.strong("Review proposed legacy migration");
+                ui.label("Only service profiles and mappings are copied. No keys or HTTP authorization are transferred.");
+                ui.label(format!("{} review rows",rows.len()));
+                egui::ScrollArea::both().id_salt("legacy_migration_review").max_height(280.).auto_shrink([false,true]).show_rows(ui,24.,rows.len(),|ui,range|{
+                    for i in range{
+                        ui.add(egui::Label::new(&rows[i]).wrap_mode(egui::TextWrapMode::Extend));
+                    }
+                });
+            });
+            let mut commit=false;let mut cancel=false;
+            ui.horizontal(|ui|{
+                commit=ui.add_enabled(registry_edit_allowed,primary_button(ui,"Import reviewed profiles")).clicked();
+                cancel=ui.button("Cancel migration review").clicked();
+            });
+            if cancel{self.legacy_review=None;self.status="Migration cancelled; nothing saved.".into();self.status_error=false;}
+            if commit&&self.registry_reload_allowed(){
+                if let Some((review,_))=self.legacy_review.take(){
+                    let result=(||->anyhow::Result<()>{
+                        #[cfg(windows)]{self.global_registry=Some(review.commit_machine()?);Ok(())}
+                        #[cfg(not(windows))]{let _=review;anyhow::bail!("Legacy Windows user profile migration requires Windows")}
+                    })();
+                    match result{Ok(())=>{self.status="Reviewed legacy profiles imported; keys and HTTP trust were not migrated.".into();self.status_error=false;},Err(e)=>{self.status=e.to_string();self.status_error=true;}}
+                }
+            }
+            // Do not expose other registry mutation controls while reviewing.
+            return;
         }
         for entry in &registry.services{
             ui.horizontal_wrapped(|ui|{
@@ -4938,7 +4969,7 @@ impl Studio{
         if self.settings_open{
             let mut open=true;
             egui::Window::new("Application settings").id(egui::Id::new("application_settings_dialog")).open(&mut open).resizable(true).default_width(740.).vscroll(true).show(ctx,|ui|{ui.add_enabled_ui(self.worker.is_none(),|ui|self.global_services_ui(ui));});
-            if !open{self.settings_open=false;}
+            if !open{self.settings_open=false;self.legacy_review=None;}
         }
         if self.tab!=initial_tab{if self.tab!=0&&self.worker.is_none(){self.stash_inline_tree();}self.burn_confirm=false;self.verify_confirm=false;self.reconcile_confirm=false;self.manual_confirm=false;if self.tab==1{self.media_checked=None;}}
         self.maybe_autosave(ctx);
@@ -5008,6 +5039,25 @@ fn provider_group_state_is_explicit_and_ignores_unlisted_providers(){
     assert_eq!(provider_group_selection(expanded.iter(),&selected,&whole,false),(false,true));
     assert!(!selected.contains("new"));assert!(!whole.contains("new"));
     assert_eq!(provider_group_selection(std::iter::empty(),&selected,&whole,false),(false,false));
+}
+fn legacy_review_rows(review:&disc_archive::media::LegacyMigrationReview)->Vec<String>{
+    review.review_lines().into_iter().flat_map(|entry|entry.lines().map(str::to_owned).collect::<Vec<_>>()).collect()
+}
+#[cfg(test)]
+#[test]
+fn legacy_review_virtual_rows_preserve_all_mappings(){
+    use disc_archive::media::{ServiceRegistry,RegisteredService,ConnectionSettings,Mapping,Service,Scope};
+    let prior=ServiceRegistry::default();
+    let mut legacy=prior.clone();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),scope:Scope::All,mappings:(0..100).map(|i|Mapping{remote_root:format!("/tv/{i}"),local_root:PathBuf::from(format!(r"C:\fixture\{i}"))}).collect()};
+    legacy.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    let review=prior.review_legacy_profiles(&legacy).unwrap();
+    let rows=legacy_review_rows(&review);
+    assert_eq!(rows.len(),101);
+    assert!(rows[0].contains("fixture"));
+    assert!(rows.iter().any(|r|r.contains("/tv/99")));
+    assert!(rows.iter().all(|r|!r.contains('\n')));
+    assert_eq!(review.confirm(&prior,&legacy).unwrap(),legacy);
 }
 fn provider_registry_reload_allowed(worker:bool,recording:bool,membership_pending:bool,scope_pending:bool)->bool{
     !worker&&!recording&&!membership_pending&&!scope_pending
