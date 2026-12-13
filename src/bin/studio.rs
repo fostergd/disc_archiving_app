@@ -860,9 +860,12 @@ impl Studio{
                 });
                 ui.separator();
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(step>0,egui::Button::new("Back")).clicked(){step-=1;}
-                    if step<titles.len()-1{
-                        if ui.add_enabled(!draft.initial_source_drafts_pending(),primary_button(ui,"Next")).clicked(){step+=1;}
+                    // Render controls from the step that produced this
+                    // frame, even when a navigation click changes next step.
+                    let rendered_step=step;
+                    if ui.add_enabled(rendered_step>0,egui::Button::new("Back")).clicked(){step=rendered_step-1;}
+                    if rendered_step<titles.len()-1{
+                        if ui.add_enabled(!draft.initial_source_drafts_pending(),primary_button(ui,"Next")).clicked(){step=rendered_step+1;}
                     }else if ui.add(primary_button(ui,"Create project")).clicked(){finish=true;}
                     if ui.button("Cancel").clicked(){cancel=true;}
                 });
@@ -5068,6 +5071,39 @@ fn wizard_scroll_reset(rendered:&mut Option<usize>,step:usize)->bool{
     let reset=*rendered!=Some(step);
     *rendered=Some(step);
     reset
+}
+#[cfg(test)]
+#[test]
+fn wizard_actual_render_preserves_draft_and_resets_on_forward_and_back(){
+    use disc_archive::media::{ConnectionSettings,Scope,Service,ServiceRegistry};
+    for width in [800.,1200.]{
+        let ctx=egui::Context::default();
+        let mut studio=Studio::default();
+        studio.global_registry=Some(ServiceRegistry::default());
+        studio.global_registry_attempted=true;
+        studio.project_name="Existing workspace".into();
+        assert!(studio.begin_project_wizard());
+        let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+        let draft=studio.wizard.as_mut().unwrap();
+        draft.project_name="Wizard fixture".into();
+        draft.media_connections=vec![c.clone()];
+        draft.reset_provider_membership();
+        for step in [0,0,1,2,3,4,3,2,1,0]{
+            studio.wizard_step=step;
+            let input=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,600.))),..Default::default()};
+            let out=ctx.run(input,|ctx|studio.project_wizard_ui(ctx));
+            assert!(!out.shapes.is_empty(),"wizard step {step} produced no UI");
+            assert_eq!(studio.wizard_rendered_step,Some(step));
+            assert_eq!(studio.wizard_step,step);
+            let draft=studio.wizard.as_ref().unwrap();
+            assert_eq!(draft.project_name,"Wizard fixture");
+            assert_eq!(draft.media_connections,vec![c.clone()]);
+            assert!(draft.global_selected.contains("fixture"));
+            assert!(draft.worker.is_none()&&!draft.dirty);
+            assert_eq!(studio.project_name,"Existing workspace");
+            assert!(studio.media_connections.is_empty()&&studio.worker.is_none());
+        }
+    }
 }
 #[cfg(test)]
 #[test]
