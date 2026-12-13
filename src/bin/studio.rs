@@ -5288,6 +5288,39 @@ fn wizard_escape_preserves_focused_input(){
 }
 #[cfg(test)]
 #[test]
+fn wizard_pointer_navigation_uses_rendered_footer_buttons(){
+    fn locate(shape:&egui::Shape,label:&str)->Option<egui::Pos2>{
+        match shape{
+            egui::Shape::Text(t) if t.galley.text()==label=>Some(t.pos+t.galley.rect.center().to_vec2()),
+            egui::Shape::Vec(shapes)=>shapes.iter().find_map(|s|locate(s,label)),
+            _=>None,
+        }
+    }
+    let ctx=egui::Context::default();
+    let mut studio=Studio::default();
+    studio.global_registry=Some(disc_archive::media::ServiceRegistry::default());
+    studio.global_registry_attempted=true;
+    studio.project_name="Existing workspace".into();
+    assert!(studio.begin_project_wizard());
+    studio.wizard_step=1;
+    studio.wizard.as_mut().unwrap().extensions="mkv,mp4".into();
+    let frame=|events|egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,800.))),events,..Default::default()};
+    for (label,expected) in [("Next",2),("Back",1),("Next",2)]{
+        let _=ctx.run(frame(vec![]),|ctx|studio.project_wizard_ui(ctx));
+        let out=ctx.run(frame(vec![]),|ctx|studio.project_wizard_ui(ctx));
+        let pos=out.shapes.iter().find_map(|s|locate(&s.shape,label)).expect("rendered wizard footer");
+        let _=ctx.run(frame(vec![egui::Event::PointerMoved(pos)]),|ctx|studio.project_wizard_ui(ctx));
+        for pressed in [true,false]{
+            let _=ctx.run(frame(vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]),|ctx|studio.project_wizard_ui(ctx));
+        }
+        assert_eq!(studio.wizard_step,expected,"pointer click on {label}");
+        assert_eq!(studio.wizard.as_ref().unwrap().extensions,"mkv,mp4");
+        assert_eq!(studio.project_name,"Existing workspace");
+    }
+    assert!(!studio.dirty&&studio.worker.is_none());
+}
+#[cfg(test)]
+#[test]
 fn wizard_scroll_resets_on_each_entry_but_not_idle_frames(){
     let mut rendered=None;
     assert!(wizard_scroll_reset(&mut rendered,0));
