@@ -91,6 +91,10 @@ impl HierarchyRules{
             rules.retain(|p,_|!path_within(p,path).unwrap_or(false));
             !rules.is_empty()
         });
+        // A surviving ancestor path exception can mask the new root value.
+        // Override it at this root only, retaining its policy for siblings.
+        let covered:Vec<_>=self.paths.iter().filter(|(_,rules)|rules.keys().any(|p|path_within(path,p).unwrap_or(false))).map(|(&id,_)|id).collect();
+        for id in covered{if self.path_selected(id,path)!=selected{self.paths.entry(id).or_default().insert(path.into(),selected);}}
     }
     /// Compare effective owner path values against the root checkbox value.
     /// Include ancestor exceptions that cover the root, even for unlisted owners.
@@ -1185,6 +1189,22 @@ fn application_registry_is_scope_free_revision_guarded_and_conflict_safe(){
     assert!(!json.contains("parent_ids")&&!json.contains("api_key")&&!json.contains("scope"));
 }
 
+#[cfg(test)]
+#[test]
+fn hierarchy_root_reset_overrides_covering_path_without_changing_siblings(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(selected);
+        rules.set_path(7,r"D:\Media",!selected);
+        rules.set_path(8,r"D:\Other",!selected);
+        assert!(rules.root_has_path_exceptions("d:/media/tv"));
+        rules.set_root("d:/media/tv",selected,&[]);
+        assert_eq!(rules.path_selected(7,r"D:\Media\TV\unloaded.mkv"),selected);
+        assert_eq!(rules.path_selected(7,r"D:\Media\Music\keep.mp3"),!selected);
+        assert_eq!(rules.path_selected(8,r"D:\Other\keep.mkv"),!selected);
+        assert!(!rules.root_has_path_exceptions("d:/media/tv"));
+        rules.validate().unwrap();
+    }
+}
 #[cfg(test)]
 #[test]
 fn hierarchy_root_mixed_state_uses_effective_values_and_covering_ancestors(){

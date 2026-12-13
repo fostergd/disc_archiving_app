@@ -358,3 +358,7 @@ Exact Windows CI 49137910411/job 151155842315 at 02682f4bfbb2e5bdc90409df2cb8e79
 ### Effective root mixed-state refinement — 2026-12-13
 
 Exact CI 49139208588/job 151159965099 at b8cccc81abf2d1b7b2f5ad256834d6c2bfeaea9e: actual 581454-character logs, 203 core +83 GUI +1 dedicated account =287 unique PASS; unlisted root exception regression, account cleanup, 350 notices and PUBLICATION_BLOCKED. Compare effective path values rather than mere exception presence, include covering ancestor exceptions, and remove unrelated owner-path presence checks in both root renderers. Regression covers redundant same-value exceptions, ancestor exclusions, masked ancestors and unrelated roots. Native input and exhaustive traceability remain open. New CI pending.
+
+### Root reset beneath covering owner exception — 2026-12-13
+
+Exact CI 49141675243/job 151167821749 at 537e0147817c76e29093af44a3687b247370fca6: actual 581673-character logs, 204 core +83 GUI +1 dedicated account =288 unique PASS, effective root mixed-state regression, account cleanup, 350 notices and PUBLICATION_BLOCKED. Root reset now overrides a surviving covering owner path exception at the selected root only, retaining sibling policies. Regression covers both directions, Windows identity, unlisted owners and unloaded content. New CI pending. Native input and full historical traceability remain open.
