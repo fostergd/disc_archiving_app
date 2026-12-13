@@ -337,3 +337,8 @@ Exact CI 49090630740/job 151006078734 at 61f58faaf429a73d9740bfa71d6a09269aa0089
 ### 2026-12-13 — Deferred wizard cancellation
 
 Verified parent `869efec87fe336ec67434f5435a55a76cc827d69`: push CI 49092672244, Windows job 151012521381, actual 580460-character logs: 201 core + 80 GUI + 1 dedicated account = 282 unique passing tests; PUBLICATION_BLOCKED. Preserve close intent across settings/worker ownership; resolve after safe closure without registry reload or legacy adoption. Added headless action-boundary regression `wizard_cancel_survives_settings_context`; new CI pending, native interaction not claimed.
+
+
+### Deferred wizard cancellation — worker completion
+
+Verified parent `3d54ba850a9a227d84b44f50e6ab293233650e05`, push CI 49105146797 / Windows job 151051941532: actual 580606-character logs, 201 core + 81 GUI + 1 dedicated account = 283 unique passing tests, zero failures, PUBLICATION_BLOCKED. Resolve pending cancellation before rendering another interactive wizard frame and disable wizard controls while cancellation is pending. Added channel-backed worker completion regression; new candidate CI pending. No native input or owner acceptance claimed.

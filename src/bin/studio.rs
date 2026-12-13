@@ -839,13 +839,15 @@ impl Studio{
         draft.poll();
         self.sync_wizard_registry(&draft);
         if self.wizard_saving{self.wizard=Some(draft);return;}
+        // Resolve deferred cancellation before exposing another interactive frame.
+        if self.resolve_wizard_cancel(&mut draft,false){return;}
         let mut open=true;let mut cancel=false;let mut finish=false;
         let titles=["Sources","Source options","Archive and disc options","Storage","Project name and save"];
         let mut step=self.wizard_step.min(titles.len()-1);
         let reset_scroll=wizard_scroll_reset(&mut self.wizard_rendered_step,step);
         egui::Window::new("New Project wizard").id(egui::Id::new("new_project_wizard")).open(&mut open).collapsible(false).resizable(true).default_width(760.).show(ctx,|ui|{
             ui.strong(format!("Step {} of {} — {}",step+1,titles.len(),titles[step]));
-            ui.add_enabled_ui(draft.worker.is_none()&&!self.settings_open,|ui|{
+            ui.add_enabled_ui(draft.worker.is_none()&&!self.settings_open&&!self.wizard_cancel_pending,|ui|{
                 let mut scroll=egui::ScrollArea::vertical().id_salt("wizard_step_content").max_height((ui.available_height()-70.).max(100.));
                 if reset_scroll{scroll=scroll.vertical_scroll_offset(0.);}
                 scroll.show(ui,|ui|{
@@ -5219,6 +5221,29 @@ fn wizard_cancel_survives_settings_context(){
     assert_eq!(studio.global_registry.as_ref(),Some(&registry));
     assert_eq!(draft.media_connections,vec![c]);
     assert!(draft.global_selected.contains("fixture")&&!draft.global_selected.contains("extra"));
+    assert!(studio.begin_project_wizard());
+    assert!(!studio.wizard_cancel_pending);
+}
+#[cfg(test)]
+#[test]
+fn wizard_cancel_waits_for_worker_completion(){
+    let mut studio=Studio::default();
+    studio.global_registry=Some(disc_archive::media::ServiceRegistry::default());
+    studio.global_registry_attempted=true;
+    assert!(studio.begin_project_wizard());
+    let mut draft=studio.wizard.take().unwrap();
+    let (tx,rx)=std::sync::mpsc::channel();
+    draft.worker=Some(rx);
+    assert!(!studio.resolve_wizard_cancel(&mut draft,true));
+    draft.poll();
+    assert!(draft.worker.is_some()&&studio.wizard_cancel_pending);
+    assert!(!studio.resolve_wizard_cancel(&mut draft,false));
+    tx.send(Work::Error("fixture worker completion".into())).unwrap();
+    draft.poll();
+    assert!(draft.worker.is_none());
+    assert!(studio.resolve_wizard_cancel(&mut draft,false));
+    assert!(!studio.wizard_cancel_pending);
+    assert_eq!(studio.global_registry,draft.global_registry);
     assert!(studio.begin_project_wizard());
     assert!(!studio.wizard_cancel_pending);
 }
