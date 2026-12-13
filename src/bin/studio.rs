@@ -804,6 +804,11 @@ impl Studio{
         draft.global_registry_attempted=self.global_registry_attempted;
         self.wizard=Some(Box::new(draft));self.wizard_step=0;self.wizard_rendered_step=None;true
     }
+    fn close_wizard_settings(&mut self,draft:&mut Studio){
+        self.settings_open=false;
+        draft.cancel_legacy_review();
+        self.sync_wizard_registry(draft);
+    }
     fn sync_wizard_registry(&mut self,draft:&Studio){
         self.global_registry=draft.global_registry.clone();
         self.global_registry_attempted=draft.global_registry_attempted;
@@ -883,10 +888,8 @@ impl Studio{
                 // A credential/settings worker belongs to the draft until
                 // completion. Do not close or reload around pending work.
                 if draft.worker.is_none(){
-                    self.settings_open=false;
-                    draft.cancel_legacy_review();
-                    draft.global_registry_attempted=false;
-                    draft.reload_global_registry();
+                    // Closing is not an explicit reload: preserve selection.
+                    self.close_wizard_settings(&mut draft);
                 }
             }
             self.sync_wizard_registry(&draft);
@@ -5147,6 +5150,37 @@ fn legacy_review_cancellation_preserves_wizard_and_applied_membership(){
     assert_eq!(draft.media_connections,vec![c]);
     assert_eq!(draft.global_registry.as_ref(),Some(&prior));
     assert!(!draft.dirty);
+}
+#[cfg(test)]
+#[test]
+fn wizard_settings_close_discards_review_without_reloading_membership(){
+    use disc_archive::media::{ServiceRegistry,RegisteredService,ConnectionSettings,Service,Scope};
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let mut registry=ServiceRegistry::default();
+    registry.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    let mut studio=Studio::default();
+    studio.global_registry=Some(registry.clone());
+    studio.global_registry_attempted=true;
+    assert!(studio.begin_project_wizard());
+    let mut draft=studio.wizard.take().unwrap();
+    draft.media_connections.push(c.clone());
+    draft.reset_provider_membership();
+    let mut legacy=registry.clone();
+    let mut extra=c.clone();extra.instance="extra".into();
+    legacy.upsert(RegisteredService::from_connection(&extra),false).unwrap();
+    let review=registry.review_legacy_profiles(&legacy).unwrap();
+    let rows=legacy_review_rows(&review);
+    draft.legacy_review=Some((review,rows));
+    studio.settings_open=true;
+    studio.close_wizard_settings(&mut draft);
+    assert!(!studio.settings_open&&draft.legacy_review.is_none());
+    assert!(draft.global_registry_attempted);
+    assert_eq!(draft.global_registry.as_ref(),Some(&registry));
+    assert_eq!(studio.global_registry.as_ref(),Some(&registry));
+    assert_eq!(draft.media_connections,vec![c]);
+    assert!(draft.global_selected.contains("fixture"));
+    assert!(!draft.global_selected.contains("extra"));
+    assert!(!draft.dirty&&draft.worker.is_none());
 }
 #[cfg(test)]
 #[test]
