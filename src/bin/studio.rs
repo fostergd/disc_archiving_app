@@ -2496,6 +2496,9 @@ impl Studio{
             }
         }
         self.media_connections=next;self.dirty=true;
+        // Scope application changes whole-service membership indicators too.
+        // No pending membership edits are allowed at this action boundary.
+        self.reset_provider_membership();
         self.source_check=None;self.combined_hold=None;self.hold_exclude=None;self.hold_selected.clear();self.pending_mapping=None;self.physical_summary=None;
         self.refresh_report=None;self.refresh_proposal=None;self.readiness=None;
         self.media_queue.clear();
@@ -5688,6 +5691,9 @@ fn wizard_nested_provider_scopes_roundtrip_without_implicit_new_services(){
     draft.stash_inline_tree();
     assert!(draft.wizard_project().is_err(),"unapplied selections must block creation");
     assert_eq!(draft.apply_provider_scope_drafts().unwrap(),2);
+    assert!(draft.global_whole.is_empty(),"nested scopes must not retain whole-service indicators");
+    assert!(draft.provider_membership_changes().is_empty(),"scope application must not propose widening saved selections");
+    assert_eq!(draft.global_selected.len(),2);
     let p=draft.wizard_project().unwrap();
     disc_archive::project::create_managed_from_selection(&path,&p).unwrap();
     let (saved,revision)=disc_archive::project::load_revision(&path).unwrap();
