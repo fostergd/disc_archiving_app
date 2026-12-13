@@ -82,7 +82,9 @@ impl HierarchyRules{
     pub fn set_root(&mut self,path:&str,selected:bool,descendants:&[u64]){
         self.roots.retain(|p,_|!path_within(p,path).unwrap_or(false));
         if self.root_selected(path)!=selected{self.roots.insert(path.into(),selected);}
-        for id in descendants{self.parents.remove(id);self.paths.remove(id);}
+        // Reset listed owner-wide overrides, but keep explicit path policies
+        // outside the selected root even for listed owners.
+        for id in descendants{self.parents.remove(id);}
         // Owners absent from the current library listing may still have
         // saved path exceptions under this root. Clear only those proven
         // path descendants; do not guess their owner-wide policy or erase
@@ -1189,6 +1191,23 @@ fn application_registry_is_scope_free_revision_guarded_and_conflict_safe(){
     assert!(!json.contains("parent_ids")&&!json.contains("api_key")&&!json.contains("scope"));
 }
 
+#[cfg(test)]
+#[test]
+fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(selected);
+        rules.set_parent(7,Some("/tv/show"),selected);
+        rules.set_path(7,"/tv/show/season",!selected);
+        rules.set_path(7,"/other/explicit",!selected);
+        rules.set_root("/tv",selected,&[7]);
+        assert!(!rules.parents.contains_key(&7));
+        assert_eq!(rules.path_selected(7,"/tv/show/season/new.mkv"),selected);
+        assert_eq!(rules.path_selected(7,"/other/explicit/new.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
+        assert!(!rules.root_has_path_exceptions("/tv"));
+        rules.validate().unwrap();
+    }
+}
 #[cfg(test)]
 #[test]
 fn hierarchy_root_reset_overrides_covering_path_without_changing_siblings(){

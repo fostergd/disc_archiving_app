@@ -374,3 +374,7 @@ Exact CI 49147124709/job 151185319298 at ed1ceecb9b7b3e487785cf63f8ea70d2da7babc
 ### Wizard settings keyboard guard — 2026-12-13
 
 Exact CI 49152938491/job 151203767589 at fa79ed49d2a2577b6f8baa88b7f35e844a3f779d: actual 582288-character logs, 205 core +85 GUI +1 dedicated account =291 unique PASS; active-worker Escape regression, cleanup, 350 notices and PUBLICATION_BLOCKED. Added rendered egui Escape input coverage while Application Settings holds a pending legacy review, followed by explicit settings closure and fresh idle cancellation. Registry adoption remains explicit. Headless interaction coverage only; native acceptance and full historical traceability remain open. New CI pending.
+
+### Listed-owner outside-root exception preservation — 2026-12-13
+
+Exact CI 49154013027/job 151207205080 at e4f8c538ced11261f3ae30bf0a1db647e36da5ce: actual 582499-character logs, 205 core +86 GUI +1 dedicated account =292 unique PASS; settings Escape regression, cleanup, 350 notices and PUBLICATION_BLOCKED. Root reset retains explicit out-of-root path exceptions for listed owners while clearing their owner-wide override and in-root exceptions. Regression covers both directions and unrelated paths. New CI pending; native interaction and complete historical reconciliation remain open.
