@@ -83,6 +83,14 @@ impl HierarchyRules{
         self.roots.retain(|p,_|!path_within(p,path).unwrap_or(false));
         if self.root_selected(path)!=selected{self.roots.insert(path.into(),selected);}
         for id in descendants{self.parents.remove(id);self.paths.remove(id);}
+        // Owners absent from the current library listing may still have
+        // saved path exceptions under this root. Clear only those proven
+        // path descendants; do not guess their owner-wide policy or erase
+        // exceptions outside this root.
+        self.paths.retain(|_,rules|{
+            rules.retain(|p,_|!path_within(p,path).unwrap_or(false));
+            !rules.is_empty()
+        });
     }
     pub fn set_parent(&mut self,id:u64,path:Option<&str>,selected:bool){
         self.parents.remove(&id);self.paths.remove(&id);
@@ -1167,6 +1175,27 @@ fn application_registry_is_scope_free_revision_guarded_and_conflict_safe(){
     assert!(!json.contains("parent_ids")&&!json.contains("api_key")&&!json.contains("scope"));
 }
 
+#[cfg(test)]
+#[test]
+fn hierarchy_root_clears_unlisted_owner_path_exceptions_only_within_root(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        rules.set_parent(7,None,selected);
+        rules.set_path(7,r"D:\TV\Show\Season",!selected);
+        rules.set_path(7,r"D:\Other\Keep",!selected);
+        rules.set_path(8,r"D:\TV\Unloaded",selected);
+        rules.set_root(r"d:/tv",selected,&[]);
+        assert_eq!(rules.parents.get(&7),Some(&selected));
+        assert_eq!(rules.path_selected(7,r"D:\TV\Show\Season\new.mkv"),selected);
+        assert_eq!(rules.path_selected(7,r"D:\Other\Keep\new.mkv"),!selected);
+        assert!(!rules.paths.contains_key(&8));
+        assert_eq!(rules.path_selected(8,r"D:\TV\Unloaded\new.mkv"),selected);
+        assert_eq!(rules.path_selected(8,r"D:\Other\new.mkv"),!selected);
+        rules.validate().unwrap();
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        assert_eq!(serde_json::from_slice::<HierarchyRules>(&bytes).unwrap(),rules);
+    }
+}
 #[cfg(test)]
 #[test]
 fn hierarchy_select_mixed_folder_overrides_unloaded_inherited_root_descendants(){
