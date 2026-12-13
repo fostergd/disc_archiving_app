@@ -2460,6 +2460,7 @@ impl Studio{
     }
     fn discard_cached_scope_draft(&mut self,id:&str){
         if self.worker.is_some(){return;}
+        let normalized=id.to_ascii_lowercase();let id=normalized.as_str();
         // An active inline draft must be stashed before removing its cache.
         if self.library_inline_id.as_deref()==Some(id){self.stash_inline_tree();}
         if !self.inline_cache.contains_key(id){return;}
@@ -4030,6 +4031,7 @@ impl Studio{
         self.global_selection_dirty=false;
     }
     fn revert_provider_membership(&mut self,id:&str){
+        let normalized=id.to_ascii_lowercase();let id=normalized.as_str();
         if let Some(c)=self.media_connections.iter().find(|c|c.instance.eq_ignore_ascii_case(id)){
             self.global_selected.insert(id.to_owned());
             if c.scope.is_all(){self.global_whole.insert(id.to_owned());}else{self.global_whole.remove(id);}
@@ -5632,6 +5634,27 @@ fn wizard_registry_sync_preserves_parent_and_draft_selection_boundaries(){
     assert!(again.global_selected.is_empty());
 }
 #[cfg(test)]
+#[test]
+fn mixed_case_provider_revert_preserves_nested_scope_and_other_membership(){
+    use disc_archive::media::{ConnectionSettings,HierarchyRules,Service,Scope};
+    let mut s=Studio::default();
+    let mut rules=HierarchyRules::new(false);
+    rules.set_parent(7,Some("/tv/show"),true);
+    rules.set_path(7,"/tv/show/season2",false);
+    let tv=ConnectionSettings{instance:"TV".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),mappings:vec![],scope:Scope::Hierarchy(rules)};
+    s.media_connections.push(tv.clone());
+    s.reset_provider_membership();
+    s.global_selected.remove("tv");
+    s.global_selected.insert("music".into());s.global_whole.insert("music".into());
+    s.global_selection_dirty=true;
+    s.revert_provider_membership("TV");
+    assert!(s.global_selected.contains("tv"));
+    assert!(!s.global_selected.contains("TV"));
+    assert!(!s.global_whole.contains("tv"));
+    assert!(s.global_whole.contains("music"));
+    assert_eq!(s.provider_membership_changes(),vec![("music".into(),"Add entire service")]);
+    assert_eq!(s.media_connections,vec![tv]);
+}
 #[test]
 fn wizard_nested_provider_scopes_roundtrip_without_implicit_new_services(){
     use disc_archive::media::{ConnectionSettings,HierarchyRules,RegisteredService,ServiceRegistry,Service,Scope,HttpTrust};
