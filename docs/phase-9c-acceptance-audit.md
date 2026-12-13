@@ -350,3 +350,7 @@ Actual exact Windows logs independently inspected: 49092672244/job 151012521381 
 ### Unlisted owner root path exceptions — 2026-12-13
 
 Exact Windows CI 49135539925/job 151148318100 at a3dbaf197fa442119eed68ff2581a64b554e7c4f: actual 580971-character logs, 201 core +83 GUI +1 dedicated account =285 unique PASS; successful browse cancellation regression, actual account cleanup, 350 notices and PUBLICATION_BLOCKED. Root selection now clears saved path exceptions within that root even for unlisted owners, retaining their explicit owner-wide policies and unrelated path exceptions. Regression covers both directions, case-insensitive Windows paths, unloaded descendants and serialization. New CI pending; native interaction and full historical traceability remain open.
+
+### Root checkbox visibility for unlisted path exceptions — 2026-12-13
+
+Exact Windows CI 49137910411/job 151155842315 at 02682f4bfbb2e5bdc90409df2cb8e79e4e9ec0e2: actual 581212-character logs, 202 core +83 GUI +1 dedicated account =286 unique PASS, root exception regression, account cleanup, 350 notices and PUBLICATION_BLOCKED. Both Library root checkbox renderers now conservatively mark a root mixed when saved path exceptions lie within it even if the owner is absent from the listing. Regression covers case-insensitive matching, sibling isolation and clearing. This is rule-level coverage, not native pointer acceptance. New CI pending.

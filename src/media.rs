@@ -92,6 +92,11 @@ impl HierarchyRules{
             !rules.is_empty()
         });
     }
+    /// Root mixed state includes saved path exceptions even for owners
+    /// absent from the current listing. Ignore exceptions outside this root.
+    pub fn root_has_path_exceptions(&self,path:&str)->bool{
+        self.paths.values().any(|rules|rules.keys().any(|p|path_within(p,path).unwrap_or(false)))
+    }
     pub fn set_parent(&mut self,id:u64,path:Option<&str>,selected:bool){
         self.parents.remove(&id);self.paths.remove(&id);
         // Explicit ownership override is necessary even when the current
@@ -1175,6 +1180,19 @@ fn application_registry_is_scope_free_revision_guarded_and_conflict_safe(){
     assert!(!json.contains("parent_ids")&&!json.contains("api_key")&&!json.contains("scope"));
 }
 
+#[cfg(test)]
+#[test]
+fn hierarchy_root_reports_unlisted_path_exceptions_without_unrelated_roots(){
+    let mut rules=HierarchyRules::new(true);
+    rules.set_path(7,r"D:\TV\Unloaded",false);
+    rules.set_path(8,r"D:\Other\Keep",false);
+    assert!(rules.root_has_path_exceptions("d:/tv"));
+    assert!(rules.root_has_path_exceptions("d:/other"));
+    assert!(!rules.root_has_path_exceptions("d:/tv2"));
+    rules.set_root("d:/tv",true,&[]);
+    assert!(!rules.root_has_path_exceptions("d:/tv"));
+    assert!(rules.root_has_path_exceptions("d:/other"));
+}
 #[cfg(test)]
 #[test]
 fn hierarchy_root_clears_unlisted_owner_path_exceptions_only_within_root(){
