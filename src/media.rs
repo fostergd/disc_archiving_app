@@ -72,8 +72,12 @@ impl HierarchyRules{
     }
     pub fn path_partial(&self,id:u64,path:&str)->bool{
         let effective=self.path_selected(id,path);
-        self.paths.get(&id).is_some_and(|rules|rules.iter().any(|(p,v)|*v!=effective&&path_within(p,path).unwrap_or(false)&&!same_root(p,path).unwrap_or(false)))||
-        (!self.parents.contains_key(&id)&&self.roots.iter().any(|(p,v)|*v!=effective&&path_within(p,path).unwrap_or(false)&&!same_root(p,path).unwrap_or(false)))
+        // Only effective descendant changes count as mixed. A root rule
+        // can be completely masked by a more specific per-parent path rule,
+        // including a rule at this very node.
+        let differs=|p:&str|path_within(p,path).unwrap_or(false)&&!same_root(p,path).unwrap_or(false)&&self.path_selected(id,p)!=effective;
+        self.paths.get(&id).is_some_and(|rules|rules.keys().any(|p|differs(p)))||
+        (!self.parents.contains_key(&id)&&self.roots.keys().any(|p|differs(p)))
     }
     pub fn set_root(&mut self,path:&str,selected:bool,descendants:&[u64]){
         self.roots.retain(|p,_|!path_within(p,path).unwrap_or(false));
@@ -1156,6 +1160,33 @@ fn application_registry_is_scope_free_revision_guarded_and_conflict_safe(){
     assert!(!json.contains("parent_ids")&&!json.contains("api_key")&&!json.contains("scope"));
 }
 
+#[cfg(test)]
+#[test]
+fn hierarchy_mixed_state_ignores_masked_root_rules_but_retains_deeper_exclusions(){
+    let mut rules=HierarchyRules::new(false);
+    rules.set_root("/tv",true,&[]);
+    rules.set_root("/tv/show/season2",false,&[]);
+    // Root exclusion is effective for other owners, but this owner's
+    // explicit subtree policy masks it. Do not present a false mixed state.
+    rules.set_path(7,"/tv/show/season2",true);
+    assert!(rules.path_selected(7,"/tv/show/season2/unloaded.mkv"));
+    assert!(!rules.path_partial(7,"/tv/show"));
+    assert!(rules.path_partial(8,"/tv/show"));
+    assert!(!rules.path_selected(8,"/tv/show/season2/unloaded.mkv"));
+    rules.set_path(7,"/tv/show/season2/special",false);
+    assert!(rules.path_partial(7,"/tv/show"));
+    assert!(rules.path_partial(7,"/tv/show/season2"));
+    assert!(!rules.path_selected(7,"/tv/show/season2/special/unloaded.mkv"));
+    rules.set_path(7,"/tv/show/season2/special/keep",true);
+    assert!(rules.path_partial(7,"/tv/show/season2/special"));
+    assert!(rules.path_selected(7,"/tv/show/season2/special/keep/unloaded.mkv"));
+    rules.validate().unwrap();
+    let encoded=serde_json::to_vec(&rules).unwrap();
+    let reopened:HierarchyRules=serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(reopened,rules);
+    assert!(reopened.path_partial(7,"/tv/show"));
+    assert!(reopened.path_partial(8,"/tv/show"));
+}
 #[cfg(test)]
 #[test]
 fn hierarchy_inherits_unloaded_descendants_and_isolates_parent_ownership(){
