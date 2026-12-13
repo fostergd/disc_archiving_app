@@ -370,3 +370,7 @@ Exact CI 49144987355/job 151178455665 at 82a0cb7e0362357e0608e6d42aca47232d6a709
 ### Wizard active-worker keyboard guard — 2026-12-13
 
 Exact CI 49147124709/job 151185319298 at ed1ceecb9b7b3e487785cf63f8ea70d2da7babcf: actual 582109-character logs, 205 core +84 GUI +1 dedicated account =290 unique PASS; idle Escape regression, account cleanup, 350 notices and PUBLICATION_BLOCKED. Added rendered egui input regression for Escape during channel-backed worker, release after completion and fresh idle cancellation, checking parent isolation. This addresses the scheduled worker's identified coverage gap, not native desktop acceptance. New CI pending; full historical requirements reconciliation remains open.
+
+### Wizard settings keyboard guard — 2026-12-13
+
+Exact CI 49152938491/job 151203767589 at fa79ed49d2a2577b6f8baa88b7f35e844a3f779d: actual 582288-character logs, 205 core +85 GUI +1 dedicated account =291 unique PASS; active-worker Escape regression, cleanup, 350 notices and PUBLICATION_BLOCKED. Added rendered egui Escape input coverage while Application Settings holds a pending legacy review, followed by explicit settings closure and fresh idle cancellation. Registry adoption remains explicit. Headless interaction coverage only; native acceptance and full historical traceability remain open. New CI pending.
