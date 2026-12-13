@@ -799,6 +799,10 @@ impl Studio{
     }
     fn begin_project_wizard(&mut self)->bool{
         if self.worker.is_some()||self.project_has_unsaved_work()||!self.burn_requests.is_empty()||self.close_prompt||self.exit_authorized||self.wizard.is_some(){return false;}
+        // Settings belongs to the previous context. Never carry its pending
+        // migration review into a new wizard or restore it after cancellation.
+        self.settings_open=false;
+        self.cancel_legacy_review();
         let mut draft=Self::default();
         draft.global_registry=self.global_registry.clone();
         draft.global_registry_attempted=self.global_registry_attempted;
@@ -5150,6 +5154,30 @@ fn legacy_review_cancellation_preserves_wizard_and_applied_membership(){
     assert_eq!(draft.media_connections,vec![c]);
     assert_eq!(draft.global_registry.as_ref(),Some(&prior));
     assert!(!draft.dirty);
+}
+#[cfg(test)]
+#[test]
+fn wizard_entry_discards_previous_settings_review_without_adoption(){
+    use disc_archive::media::{ServiceRegistry,RegisteredService,ConnectionSettings,Service,Scope};
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let prior=ServiceRegistry::default();
+    let mut legacy=prior.clone();
+    legacy.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    let review=prior.review_legacy_profiles(&legacy).unwrap();
+    let mut studio=Studio::default();
+    studio.global_registry=Some(prior.clone());studio.global_registry_attempted=true;
+    let rows=legacy_review_rows(&review);
+    studio.legacy_review=Some((review,rows));
+    studio.settings_open=true;
+    assert!(studio.begin_project_wizard());
+    assert!(!studio.settings_open&&studio.legacy_review.is_none());
+    let draft=studio.wizard.take().unwrap();
+    assert!(draft.legacy_review.is_none()&&!draft.settings_open);
+    assert_eq!(draft.global_registry.as_ref(),Some(&prior));
+    assert!(draft.global_registry_attempted&&draft.media_connections.is_empty());
+    studio.sync_wizard_registry(&draft);
+    assert_eq!(studio.global_registry.as_ref(),Some(&prior));
+    assert!(studio.legacy_review.is_none()&&!studio.dirty&&studio.worker.is_none());
 }
 #[cfg(test)]
 #[test]
