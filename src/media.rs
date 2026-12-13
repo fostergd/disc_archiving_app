@@ -93,7 +93,14 @@ impl HierarchyRules{
     }
     pub fn set_path(&mut self,id:u64,path:&str,selected:bool){
         if let Some(rules)=self.paths.get_mut(&id){rules.retain(|p,_|!path_within(p,path).unwrap_or(false));}
-        if self.path_selected(id,path)!=selected{self.paths.entry(id).or_default().insert(path.into(),selected);}
+        // A path selection must also override more-specific inherited root
+        // policies, even if the path itself already has the requested value.
+        // Otherwise selecting a mixed folder leaves unloaded descendants
+        // excluded (or included) by a root rule.
+        let inherited_differs=self.path_selected(id,path)!=selected||
+            (!self.parents.contains_key(&id)&&self.roots.keys().any(|p|
+                path_within(p,path).unwrap_or(false)&&self.path_selected(id,p)!=selected));
+        if inherited_differs{self.paths.entry(id).or_default().insert(path.into(),selected);}
         self.paths.retain(|_,rules|!rules.is_empty());
     }
     pub fn validate(&self)->Result<()>{
@@ -1160,6 +1167,31 @@ fn application_registry_is_scope_free_revision_guarded_and_conflict_safe(){
     assert!(!json.contains("parent_ids")&&!json.contains("api_key")&&!json.contains("scope"));
 }
 
+#[cfg(test)]
+#[test]
+fn hierarchy_select_mixed_folder_overrides_unloaded_inherited_root_descendants(){
+    let mut rules=HierarchyRules::new(true);
+    rules.set_root("/tv/show/season2",false,&[]);
+    assert!(rules.path_selected(7,"/tv/show"));
+    assert!(rules.path_partial(7,"/tv/show"));
+    rules.set_path(7,"/tv/show",true);
+    assert!(!rules.path_partial(7,"/tv/show"));
+    assert!(rules.path_selected(7,"/tv/show/season2/new/unloaded.mkv"));
+    assert!(!rules.path_selected(8,"/tv/show/season2/new/unloaded.mkv"));
+    let mut inverse=HierarchyRules::new(false);
+    inverse.set_root("/tv/show/season2",true,&[]);
+    assert!(!inverse.path_selected(7,"/tv/show"));
+    assert!(inverse.path_partial(7,"/tv/show"));
+    inverse.set_path(7,"/tv/show",false);
+    assert!(!inverse.path_partial(7,"/tv/show"));
+    assert!(!inverse.path_selected(7,"/tv/show/season2/new/unloaded.mkv"));
+    assert!(inverse.path_selected(8,"/tv/show/season2/new/unloaded.mkv"));
+    for policy in [rules,inverse]{
+        policy.validate().unwrap();
+        let bytes=serde_json::to_vec(&policy).unwrap();
+        assert_eq!(serde_json::from_slice::<HierarchyRules>(&bytes).unwrap(),policy);
+    }
+}
 #[cfg(test)]
 #[test]
 fn hierarchy_mixed_state_ignores_masked_root_rules_but_retains_deeper_exclusions(){
