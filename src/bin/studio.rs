@@ -875,6 +875,7 @@ impl Studio{
                 // completion. Do not close or reload around pending work.
                 if draft.worker.is_none(){
                     self.settings_open=false;
+                    draft.cancel_legacy_review();
                     draft.global_registry_attempted=false;
                     draft.reload_global_registry();
                 }
@@ -3881,16 +3882,22 @@ impl Studio{
     fn registry_reload_allowed(&self)->bool{
         provider_registry_reload_allowed(self.worker.is_some(),!self.burn_requests.is_empty(),self.global_selection_dirty,self.provider_scope_drafts_pending())
     }
+    fn cancel_legacy_review(&mut self){
+        if self.legacy_review.take().is_some(){
+            self.status="Migration review discarded; nothing saved.".into();
+            self.status_error=false;
+        }
+    }
     fn reload_global_registry(&mut self){
-        self.legacy_review=None;
         // Enforce at the action boundary as well as in Library and Settings.
         // Even an implicit initial-load path must not discard project drafts.
         if !self.registry_reload_allowed(){
             self.status="Finish pending work and apply or discard provider drafts before reloading configured services.".into();self.status_error=true;return;
         }
+        self.cancel_legacy_review();
         self.global_registry_attempted=true;
         match Self::load_machine_registry(){
-            Ok(registry)=>{self.global_registry=Some(registry);self.global_selected.clear();}
+            Ok(registry)=>{self.global_registry=Some(registry);self.reset_provider_membership();}
             Err(e)=>{self.global_registry=None;self.status=format!("Service registry unavailable: {e}");self.status_error=true;}
         }
     }
@@ -4506,7 +4513,7 @@ impl Studio{
         if appearance!=previous{apply_theme(ui.ctx(),appearance);}
         ui.separator();ui.heading("Media service connections");
         ui.weak("Services and path mappings are shared by all Windows users. Administrator access is required to change them.");
-        if self.project_path.is_some()&&ui.button("Return to Library / sources").clicked(){self.settings_open=false;self.legacy_review=None;self.tab=0;return;}
+        if self.project_path.is_some()&&ui.button("Return to Library / sources").clicked(){self.settings_open=false;self.cancel_legacy_review();self.tab=0;return;}
         if !self.global_registry_attempted&&self.registry_reload_allowed(){self.reload_global_registry();}
         if ui.add_enabled(self.registry_reload_allowed(),egui::Button::new("Reload saved connections")).on_hover_text("Finish pending work and apply or discard provider drafts before reloading configured services.").clicked(){self.reload_global_registry();}
         let Some(registry)=self.global_registry.clone() else{
@@ -4555,7 +4562,7 @@ impl Studio{
                 commit=ui.add_enabled(registry_edit_allowed,primary_button(ui,"Import reviewed profiles")).clicked();
                 cancel=ui.button("Cancel migration review").clicked();
             });
-            if cancel{self.legacy_review=None;self.status="Migration cancelled; nothing saved.".into();self.status_error=false;}
+            if cancel{self.cancel_legacy_review();}
             if commit&&self.registry_reload_allowed(){
                 if let Some((review,_))=self.legacy_review.take(){
                     let result=(||->anyhow::Result<()>{
@@ -4969,7 +4976,7 @@ impl Studio{
         if self.settings_open{
             let mut open=true;
             egui::Window::new("Application settings").id(egui::Id::new("application_settings_dialog")).open(&mut open).resizable(true).default_width(740.).vscroll(true).show(ctx,|ui|{ui.add_enabled_ui(self.worker.is_none(),|ui|self.global_services_ui(ui));});
-            if !open{self.settings_open=false;self.legacy_review=None;}
+            if !open{self.settings_open=false;self.cancel_legacy_review();}
         }
         if self.tab!=initial_tab{if self.tab!=0&&self.worker.is_none(){self.stash_inline_tree();}self.burn_confirm=false;self.verify_confirm=false;self.reconcile_confirm=false;self.manual_confirm=false;if self.tab==1{self.media_checked=None;}}
         self.maybe_autosave(ctx);
@@ -5042,6 +5049,29 @@ fn provider_group_state_is_explicit_and_ignores_unlisted_providers(){
 }
 fn legacy_review_rows(review:&disc_archive::media::LegacyMigrationReview)->Vec<String>{
     review.review_lines().into_iter().flat_map(|entry|entry.lines().map(str::to_owned).collect::<Vec<_>>()).collect()
+}
+#[cfg(test)]
+#[test]
+fn legacy_review_cancellation_preserves_wizard_and_applied_membership(){
+    use disc_archive::media::{ServiceRegistry,RegisteredService,ConnectionSettings,Service,Scope};
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://localhost:8989".into(),scope:Scope::All,mappings:vec![]};
+    let prior=ServiceRegistry::default();
+    let mut legacy=prior.clone();legacy.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    let mut draft=Studio::default();
+    draft.global_registry=Some(prior.clone());draft.global_registry_attempted=true;
+    draft.media_connections.push(c.clone());draft.reset_provider_membership();
+    let review=prior.review_legacy_profiles(&legacy).unwrap();
+    let rows=legacy_review_rows(&review);draft.legacy_review=Some((review,rows));
+    draft.global_selection_dirty=true;
+    draft.reload_global_registry();
+    assert!(draft.legacy_review.is_some(),"blocked reload must preserve review");
+    draft.cancel_legacy_review();
+    assert!(draft.legacy_review.is_none());
+    assert!(draft.global_selection_dirty);
+    assert!(draft.global_selected.contains("fixture"));
+    assert_eq!(draft.media_connections,vec![c]);
+    assert_eq!(draft.global_registry.as_ref(),Some(&prior));
+    assert!(!draft.dirty);
 }
 #[cfg(test)]
 #[test]
