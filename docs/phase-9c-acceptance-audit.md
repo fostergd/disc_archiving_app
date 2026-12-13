@@ -382,3 +382,8 @@ Exact CI 49154013027/job 151207205080 at e4f8c538ced11261f3ae30bf0a1db647e36da5c
 ### Wizard popup keyboard guard — 2026-12-13
 
 Exact CI 49155748233/job 151212748648 at a36a02360280efa80bc112d50498b39ec7fc03fe: actual 582715-character logs, 206 core +86 GUI +1 dedicated account =293 unique PASS; listed-owner outside-root regression, cleanup, 350 notices and PUBLICATION_BLOCKED. Added rendered egui Escape regression using an explicit popup-memory fixture, asserting the wizard does not consume the key while a popup is open, followed by fresh idle cancellation and parent isolation. This is headless guard coverage, not native popup interaction acceptance. New CI pending; full historical traceability remains open.
+
+
+### Focused-input wizard cancellation regression
+
+Parent `fc22dbbc50cbfb89c69214e6e7961795b30957e3`: Windows push run 49157547072, job 151218492407, actual logs (582878 characters): 206 core + 87 GUI + 1 distinct account = 294 passing, zero failures; account cleanup PASS, 350 notice files, PUBLICATION_BLOCKED. Added headless egui focused text input Escape regression; candidate CI pending. No native desktop acceptance claimed.

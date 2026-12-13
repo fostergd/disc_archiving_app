@@ -5246,6 +5246,39 @@ fn wizard_escape_input_does_not_steal_open_popup(){
 }
 #[cfg(test)]
 #[test]
+fn wizard_escape_preserves_focused_input(){
+    let ctx=egui::Context::default();
+    let mut studio=Studio::default();
+    studio.global_registry=Some(disc_archive::media::ServiceRegistry::default());
+    studio.global_registry_attempted=true;
+    studio.project_name="Existing workspace".into();
+    assert!(studio.begin_project_wizard());
+    studio.wizard_step=1;
+    let frame=|events|egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,800.))),events,..Default::default()};
+    let escape=|pressed|egui::Event::Key{key:egui::Key::Escape,physical_key:Some(egui::Key::Escape),pressed,repeat:false,modifiers:egui::Modifiers::NONE};
+    let field=egui::Id::new("wizard_focus_guard_fixture");
+    let mut value=String::from("fixture");
+    let _=ctx.run(frame(vec![]),|ctx|{
+        studio.project_wizard_ui(ctx);
+        egui::Area::new(field.with("area")).show(ctx,|ui|{
+            ui.add(egui::TextEdit::singleline(&mut value).id(field)).request_focus();
+        });
+    });
+    let _=ctx.run(frame(vec![escape(true)]),|ctx|{
+        assert!(ctx.wants_keyboard_input());
+        studio.project_wizard_ui(ctx);
+        assert!(ctx.input(|i|i.key_pressed(egui::Key::Escape)));
+        ctx.memory_mut(|m|m.surrender_focus(field));
+    });
+    assert!(studio.wizard.is_some()&&!studio.wizard_cancel_pending);
+    let _=ctx.run(frame(vec![escape(false)]),|ctx|studio.project_wizard_ui(ctx));
+    let _=ctx.run(frame(vec![escape(true)]),|ctx|studio.project_wizard_ui(ctx));
+    assert!(studio.wizard.is_none());
+    assert_eq!(studio.project_name,"Existing workspace");
+    assert!(!studio.dirty&&studio.worker.is_none());
+}
+#[cfg(test)]
+#[test]
 fn wizard_scroll_resets_on_each_entry_but_not_idle_frames(){
     let mut rendered=None;
     assert!(wizard_scroll_reset(&mut rendered,0));
