@@ -342,3 +342,7 @@ Verified parent `869efec87fe336ec67434f5435a55a76cc827d69`: push CI 49092672244,
 ### Deferred wizard cancellation — worker completion
 
 Verified parent `3d54ba850a9a227d84b44f50e6ab293233650e05`, push CI 49105146797 / Windows job 151051941532: actual 580606-character logs, 201 core + 81 GUI + 1 dedicated account = 283 unique passing tests, zero failures, PUBLICATION_BLOCKED. Resolve pending cancellation before rendering another interactive wizard frame and disable wizard controls while cancellation is pending. Added channel-backed worker completion regression; new candidate CI pending. No native input or owner acceptance claimed.
+
+### Deferred cancellation mutation boundary — 2026-12-13
+
+Actual exact Windows logs independently inspected: 49092672244/job 151012521381 (282 unique PASS), 49105146797/job 151051941532 (283), 49117021891/job 151089517922 (284 = 201 core +82 GUI +1 dedicated account; 580766 characters). All three show account cleanup, 350 notices and PUBLICATION_BLOCKED. While wizard cancellation awaits settings close, suppress settings mutation controls rather than expose further registry edits. Add successful channel-backed source browse completion cancellation regression verifying draft-only cache and parent source isolation. New exact CI pending; native pointer interaction and full historical inventory remain open. No owner acceptance inferred.

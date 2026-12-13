@@ -900,7 +900,10 @@ impl Studio{
         if draft.worker.is_some(){self.wizard=Some(draft);return;}
         if self.settings_open{
             let mut settings_open=true;
-            egui::Window::new("Application settings").id(egui::Id::new("application_settings_dialog")).open(&mut settings_open).resizable(true).default_width(740.).vscroll(true).show(ctx,|ui|{draft.global_services_ui(ui);});
+            egui::Window::new("Application settings").id(egui::Id::new("application_settings_dialog")).open(&mut settings_open).resizable(true).default_width(740.).vscroll(true).show(ctx,|ui|{
+                if self.wizard_cancel_pending{ui.label("Close Application settings to finish cancelling the new project.");}
+                else{draft.global_services_ui(ui);}
+            });
             if !settings_open{
                 // A credential/settings worker belongs to the draft until
                 // completion. Do not close or reload around pending work.
@@ -5246,6 +5249,31 @@ fn wizard_cancel_waits_for_worker_completion(){
     assert_eq!(studio.global_registry,draft.global_registry);
     assert!(studio.begin_project_wizard());
     assert!(!studio.wizard_cancel_pending);
+}
+#[cfg(test)]
+#[test]
+fn wizard_cancel_after_successful_browse_keeps_parent_sources_unchanged(){
+    let mut studio=Studio::default();
+    studio.global_registry=Some(disc_archive::media::ServiceRegistry::default());
+    studio.global_registry_attempted=true;
+    let parent_root=PathBuf::from("existing-parent-source");
+    studio.sources.push(parent_root.clone());
+    assert!(studio.begin_project_wizard());
+    let mut draft=studio.wizard.take().unwrap();
+    let root=PathBuf::from("draft-only-source");
+    let (tx,rx)=std::sync::mpsc::channel();
+    draft.worker=Some(rx);
+    assert!(!studio.resolve_wizard_cancel(&mut draft,true));
+    tx.send(Work::SourceChildren(root.clone(),vec![(root.join("child"),true)])).unwrap();
+    draft.poll();
+    assert!(draft.worker.is_none());
+    assert!(draft.local_browser_cache.contains_key(&root));
+    assert!(studio.resolve_wizard_cancel(&mut draft,false));
+    assert!(!studio.wizard_cancel_pending);
+    assert_eq!(studio.sources,vec![parent_root]);
+    assert!(!studio.local_browser_cache.contains_key(&root));
+    assert_eq!(studio.global_registry,draft.global_registry);
+    assert!(!studio.dirty&&studio.worker.is_none());
 }
 #[cfg(test)]
 #[test]
