@@ -5393,6 +5393,38 @@ fn legacy_migration_rendered_scroll_retains_offset_until_reset(){
 }
 #[cfg(test)]
 #[test]
+fn legacy_migration_rendered_scroll_responds_to_mouse_wheel(){
+    let ctx=egui::Context::default();
+    let render=|events:Vec<egui::Event>|{
+        let mut result=(egui::Vec2::ZERO,egui::Rect::NOTHING);
+        let _=ctx.run(egui::RawInput{
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(640.,480.))),
+            events,..Default::default()
+        },|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                let out=legacy_migration_scroll_area(ctx).show_rows(ui,24.,100,|ui,range|{
+                    for _ in range{ui.allocate_space(egui::vec2(1600.,24.));}
+                });
+                result=(out.state.offset,out.inner_rect);
+            });
+        });
+        result
+    };
+    let _=render(vec![]);
+    let (initial,rect)=render(vec![]);
+    assert_eq!(initial,egui::Vec2::ZERO);
+    let _=render(vec![egui::Event::PointerMoved(rect.center())]);
+    let (scrolled,_)=render(vec![egui::Event::MouseWheel{
+        unit:egui::MouseWheelUnit::Point,delta:egui::vec2(-120.,-180.),modifiers:egui::Modifiers::NONE
+    }]);
+    assert!(scrolled.x>0.&&scrolled.y>0.,"wheel must move both axes: {scrolled:?}");
+    let (retained,_)=render(vec![]);
+    assert!(retained.x>=scrolled.x&&retained.y>=scrolled.y);
+    // Use a fresh context for the reset test above; this test deliberately
+    // does not demand immediate reset while wheel smoothing is in flight.
+}
+#[cfg(test)]
+#[test]
 fn legacy_migration_scroll_reset_is_one_shot(){
     let ctx=egui::Context::default();
     assert!(!take_legacy_migration_scroll_reset(&ctx));

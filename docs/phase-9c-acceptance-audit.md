@@ -415,3 +415,7 @@ Parent a1f13e13d640fce99e0d3cc7429545941a8f3d3f: Windows CI 49207730937, job 151
 ### Rendered migration review scroll regression
 
 Parent 26abeb6cf598dc482d703421b1bf6f914b69af3f: Windows CI 49257414372/job 151542508432, 583382 actual log characters, 206 core + 90 GUI + 1 distinct account = 297 PASS, zero failures, fixture cleanup PASS, 350 notices, PUBLICATION_BLOCKED. Extracted shared production migration scroll-area builder and added headless rendered two-axis offset retention/reset regression using seeded offsets, not native pointer input. Candidate CI pending; no owner acceptance or publication.
+
+### Migration review mouse-wheel input regression — 2026-12-14
+
+Exact CI 49351474992/job 151873664789 at f5c3a9dee7e5eb28082fb8038d13b3202c0e9e73: actual 583588-character logs, 206 core +91 GUI +1 distinct account =298 unique PASS, rendered scroll reset/retention regression, fixture cleanup, 350 notices and PUBLICATION_BLOCKED. Added headless egui pointer movement and two-axis mouse-wheel events using production scroll builder, checking positive offsets and retention during subsequent frame. No seeded offsets in new test; wheel smoothing may continue. New CI pending; native desktop acceptance and complete historical traceability remain open.
