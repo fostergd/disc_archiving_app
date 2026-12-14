@@ -4586,6 +4586,7 @@ impl Studio{
                         self.status="No new legacy profiles to import.".into();
                     }else{
                         self.legacy_review=Some((review,rows));
+                        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("legacy_migration_scroll_reset"),true));
                         self.status="Review proposed migration; nothing has been saved.".into();
                     }
                     Ok(())
@@ -4600,7 +4601,9 @@ impl Studio{
                 ui.strong("Review proposed legacy migration");
                 ui.label("Only service profiles and mappings are copied. No keys or HTTP authorization are transferred.");
                 ui.label(format!("{} review rows",rows.len()));
-                egui::ScrollArea::both().id_salt("legacy_migration_review").max_height(280.).auto_shrink([false,true]).show_rows(ui,24.,rows.len(),|ui,range|{
+                let mut area=egui::ScrollArea::both().id_salt("legacy_migration_review").max_height(280.).auto_shrink([false,true]);
+                if take_legacy_migration_scroll_reset(ui.ctx()){area=area.scroll_offset(egui::Vec2::ZERO);}
+                area.show_rows(ui,24.,rows.len(),|ui,range|{
                     for i in range{
                         ui.add(egui::Label::new(&rows[i]).wrap_mode(egui::TextWrapMode::Extend));
                     }
@@ -5355,6 +5358,20 @@ fn wizard_scroll_resets_on_each_entry_but_not_idle_frames(){
 }
 fn legacy_review_rows(review:&disc_archive::media::LegacyMigrationReview)->Vec<String>{
     review.review_lines().into_iter().flat_map(|entry|entry.lines().map(str::to_owned).collect::<Vec<_>>()).collect()
+}
+fn take_legacy_migration_scroll_reset(ctx:&egui::Context)->bool{
+    ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("legacy_migration_scroll_reset")).unwrap_or(false))
+}
+#[cfg(test)]
+#[test]
+fn legacy_migration_scroll_reset_is_one_shot(){
+    let ctx=egui::Context::default();
+    assert!(!take_legacy_migration_scroll_reset(&ctx));
+    for _ in 0..2{
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("legacy_migration_scroll_reset"),true));
+        assert!(take_legacy_migration_scroll_reset(&ctx));
+        assert!(!take_legacy_migration_scroll_reset(&ctx));
+    }
 }
 #[cfg(test)]
 #[test]

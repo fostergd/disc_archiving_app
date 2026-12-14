@@ -405,3 +405,8 @@ Parent b2a420ab9f979118664e49ee7e46aab7e88145d8: completed Windows CI 4918094915
 
 
 - Migration review lifecycle regression: repeated dismissal and dismissal of a newly staged review preserve pending selection, applied membership and registry. Parent `d74e3f5f6159f9147dcad100b18d588bcf560e2a`, Windows run 49200407760/job 151356411993: 206 core + 89 GUI + 1 dedicated account = 296 unique passing tests; fixture cleanup PASS, 350 notices, PUBLICATION_BLOCKED. Candidate CI pending.
+
+
+### Legacy migration review scroll lifecycle
+
+Parent a1f13e13d640fce99e0d3cc7429545941a8f3d3f: Windows CI 49207730937, job 151379946027, 583222 log characters inspected; 206 core + 89 GUI + 1 dedicated account passed, zero failed, DISTINCT_ACCOUNT_FIXTURE_CLEANUP_PASS, NOTICE_BUNDLE_REVIEW_PASS files=350 distribution_approved=false, PUBLICATION_BLOCKED. Candidate resets both migration review scroll axes once on staging a nonempty review; subsequent frames retain scrolling. Added headless one-shot flag regression. Candidate CI pending; no publication or owner testing.
