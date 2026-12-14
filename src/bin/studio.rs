@@ -5373,6 +5373,14 @@ fn legacy_review_cancellation_preserves_wizard_and_applied_membership(){
     assert!(draft.legacy_review.is_some(),"blocked reload must preserve review");
     draft.cancel_legacy_review();
     assert!(draft.legacy_review.is_none());
+    // Repeated dismissal must be harmless, including after a new review is staged.
+    draft.cancel_legacy_review();
+    assert!(draft.legacy_review.is_none());
+    let review=prior.review_legacy_profiles(&legacy).unwrap();
+    let rows=legacy_review_rows(&review);
+    draft.legacy_review=Some((review,rows));
+    draft.cancel_legacy_review();
+    assert!(draft.legacy_review.is_none());
     assert!(draft.global_selection_dirty);
     assert!(draft.global_selected.contains("fixture"));
     assert_eq!(draft.media_connections,vec![c]);

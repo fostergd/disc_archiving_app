@@ -402,3 +402,6 @@ Exact CI 49169992971/job 151258318222 at 33de243e408347508f80c4ee42e7edd860733b9
 Parent b2a420ab9f979118664e49ee7e46aab7e88145d8: completed Windows CI 49180949155/job 151293416773, actual 583230 log characters; 206 core + 89 GUI + 1 dedicated account = 296 unique passes, zero failures, cleanup PASS, 350 notice files, PUBLICATION_BLOCKED. Extend existing rendered pointer navigation regression to click Cancel and assert draft removal and unchanged parent. Candidate CI pending; no native owner acceptance or publication.
 
 - Parent 558865d845119ec579c2b82b8e600761d92f76dc: Windows CI 49187307293/job 151313918860, 583234 log characters, 206 core + 89 GUI + 1 distinct account = 296 passing, cleanup PASS, 350 notices, PUBLICATION_BLOCKED. Extended rendered Cancel regression to reopen a fresh wizard and verify step, scroll lifecycle, extension defaults and parent preservation. Candidate CI pending; no native acceptance claimed.
+
+
+- Migration review lifecycle regression: repeated dismissal and dismissal of a newly staged review preserve pending selection, applied membership and registry. Parent `d74e3f5f6159f9147dcad100b18d588bcf560e2a`, Windows run 49200407760/job 151356411993: 206 core + 89 GUI + 1 dedicated account = 296 unique passing tests; fixture cleanup PASS, 350 notices, PUBLICATION_BLOCKED. Candidate CI pending.
