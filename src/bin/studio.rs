@@ -5328,6 +5328,13 @@ fn wizard_pointer_navigation_uses_rendered_footer_buttons(){
     assert!(studio.wizard.is_none());
     assert_eq!(studio.project_name,"Existing workspace");
     assert!(!studio.dirty&&studio.worker.is_none());
+    // Reopening after a rendered Cancel must start a fresh draft, not resurrect edits.
+    assert!(studio.begin_project_wizard());
+    assert_eq!(studio.wizard_step,0);
+    assert_eq!(studio.wizard_rendered_step,None);
+    assert_eq!(studio.wizard.as_ref().unwrap().extensions,studio.extensions);
+    assert_eq!(studio.project_name,"Existing workspace");
+    assert!(!studio.dirty&&studio.worker.is_none());
 }
 #[cfg(test)]
 #[test]
