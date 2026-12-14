@@ -5317,6 +5317,16 @@ fn wizard_pointer_navigation_uses_rendered_footer_buttons(){
         assert_eq!(studio.wizard.as_ref().unwrap().extensions,"mkv,mp4");
         assert_eq!(studio.project_name,"Existing workspace");
     }
+    // A real pointer cancellation must discard the edited draft, not the parent.
+    let _=ctx.run(frame(vec![]),|ctx|studio.project_wizard_ui(ctx));
+    let out=ctx.run(frame(vec![]),|ctx|studio.project_wizard_ui(ctx));
+    let pos=out.shapes.iter().find_map(|s|locate(&s.shape,"Cancel")).expect("rendered Cancel footer");
+    let _=ctx.run(frame(vec![egui::Event::PointerMoved(pos)]),|ctx|studio.project_wizard_ui(ctx));
+    for pressed in [true,false]{
+        let _=ctx.run(frame(vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]),|ctx|studio.project_wizard_ui(ctx));
+    }
+    assert!(studio.wizard.is_none());
+    assert_eq!(studio.project_name,"Existing workspace");
     assert!(!studio.dirty&&studio.worker.is_none());
 }
 #[cfg(test)]

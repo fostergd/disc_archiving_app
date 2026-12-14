@@ -395,3 +395,8 @@ Exact Windows CI 49157547072/job 151218492407 at fc22dbbc50cbfb89c69214e6e796179
 ### Rendered wizard footer pointer navigation — 2026-12-13
 
 Exact CI 49169992971/job 151258318222 at 33de243e408347508f80c4ee42e7edd860733b9b: 583035 actual log characters, 206 core +88 GUI +1 distinct account =295 unique PASS; corrected focused-input regression, account cleanup, 350 notices and PUBLICATION_BLOCKED. Added actual headless pointer movement and press/release regression locating rendered Next/Back labels from egui output shapes, testing repeated forward/back navigation and draft/parent isolation without direct step assignment after initialization. New CI pending; native Windows desktop acceptance and full traceability remain open.
+
+
+### Rendered wizard pointer cancellation
+
+Parent b2a420ab9f979118664e49ee7e46aab7e88145d8: completed Windows CI 49180949155/job 151293416773, actual 583230 log characters; 206 core + 89 GUI + 1 dedicated account = 296 unique passes, zero failures, cleanup PASS, 350 notice files, PUBLICATION_BLOCKED. Extend existing rendered pointer navigation regression to click Cancel and assert draft removal and unchanged parent. Candidate CI pending; no native owner acceptance or publication.
