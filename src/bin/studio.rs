@@ -5511,6 +5511,46 @@ fn legacy_review_cancellation_preserves_wizard_and_applied_membership(){
 }
 #[cfg(test)]
 #[test]
+fn legacy_review_pointer_cancel_preserves_pending_provider_changes(){
+    use disc_archive::media::{ServiceRegistry,RegisteredService,ConnectionSettings,Service,Scope};
+    fn locate(shape:&egui::Shape,label:&str)->Option<egui::Pos2>{
+        match shape{
+            egui::Shape::Text(t) if t.galley.text()==label=>Some(t.pos+t.galley.rect.center().to_vec2()),
+            egui::Shape::Vec(shapes)=>shapes.iter().find_map(|s|locate(s,label)),
+            _=>None,
+        }
+    }
+    let ctx=egui::Context::default();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let prior=ServiceRegistry::default();
+    let mut legacy=prior.clone();legacy.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    let mut studio=Studio::default();
+    studio.global_registry=Some(prior.clone());studio.global_registry_attempted=true;
+    studio.media_connections.push(c.clone());studio.reset_provider_membership();
+    studio.global_selection_dirty=true;
+    let review=prior.review_legacy_profiles(&legacy).unwrap();
+    let rows=legacy_review_rows(&review);
+    studio.legacy_review=Some((review,rows));
+    let frame=|events|egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,900.))),events,..Default::default()};
+    let mut render=|events|ctx.run(frame(events),|ctx|{
+        egui::CentralPanel::default().show(ctx,|ui|studio.global_services_ui(ui));
+    });
+    let _=render(vec![]);
+    let out=render(vec![]);
+    let pos=out.shapes.iter().find_map(|s|locate(&s.shape,"Cancel migration review")).expect("rendered review cancellation");
+    let _=render(vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true,false]{
+        let _=render(vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]);
+    }
+    assert!(studio.legacy_review.is_none());
+    assert!(studio.global_selection_dirty&&studio.global_selected.contains("fixture"));
+    assert_eq!(studio.media_connections,vec![c]);
+    assert_eq!(studio.global_registry.as_ref(),Some(&prior));
+    assert_eq!(studio.status,"Migration review discarded; nothing saved.");
+    assert!(!studio.status_error&&!studio.dirty&&studio.worker.is_none());
+}
+#[cfg(test)]
+#[test]
 fn wizard_entry_discards_previous_settings_review_without_adoption(){
     use disc_archive::media::{ServiceRegistry,RegisteredService,ConnectionSettings,Service,Scope};
     let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
