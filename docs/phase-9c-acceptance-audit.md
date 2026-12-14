@@ -419,3 +419,7 @@ Parent 26abeb6cf598dc482d703421b1bf6f914b69af3f: Windows CI 49257414372/job 1515
 ### Migration review mouse-wheel input regression — 2026-12-14
 
 Exact CI 49351474992/job 151873664789 at f5c3a9dee7e5eb28082fb8038d13b3202c0e9e73: actual 583588-character logs, 206 core +91 GUI +1 distinct account =298 unique PASS, rendered scroll reset/retention regression, fixture cleanup, 350 notices and PUBLICATION_BLOCKED. Added headless egui pointer movement and two-axis mouse-wheel events using production scroll builder, checking positive offsets and retention during subsequent frame. No seeded offsets in new test; wheel smoothing may continue. New CI pending; native desktop acceptance and complete historical traceability remain open.
+
+### Wizard held Escape protection — 2026-12-14
+
+Exact CI 49354170738/job 151883331219 at 04312353c882422a220ed698c8a9b9868c4bf674: 583771 actual log characters, 206 core +92 GUI +1 distinct account =299 unique PASS; rendered migration scroll and mouse-wheel regressions, fixture cleanup, 350 notices and PUBLICATION_BLOCKED. Inspected egui 0.31.1 input_state/mod.rs: consume_key includes key-repeat events. Wizard cancellation now consumes only a fresh matching Escape press so held Escape cannot cancel the wizard after focus is released. New rendered regression sends focus-release Escape, three repeats, release and fresh press; checks draft retention and parent isolation. Candidate CI pending; native interaction and complete historical traceability remain open.

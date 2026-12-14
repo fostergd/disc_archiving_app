@@ -850,7 +850,18 @@ impl Studio{
         // same key as a second, wizard-level cancellation action.
         let focus_released= self.wizard_previous_focus.is_some_and(|id|ctx.memory(|m|m.had_focus_last_frame(id)));
         if !self.settings_open&&draft.worker.is_none()&&!focus_released&&!ctx.wants_keyboard_input()&&!ctx.memory(|m|m.any_popup_open()){
-            cancel=ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Escape));
+            // A held Escape that already dismissed focus or a popup must
+            // not become a new cancellation when the guard clears.
+            cancel=ctx.input_mut(|i|{
+                let mut fresh=false;
+                i.events.retain(|event|{
+                    let matched=matches!(event,egui::Event::Key{key:egui::Key::Escape,pressed:true,repeat:false,modifiers,..}
+                        if modifiers.matches_logically(egui::Modifiers::NONE));
+                    fresh|=matched;
+                    !matched
+                });
+                fresh
+            });
         }
         let titles=["Sources","Source options","Archive and disc options","Storage","Project name and save"];
         let mut step=self.wizard_step.min(titles.len()-1);
@@ -5283,6 +5294,39 @@ fn wizard_escape_preserves_focused_input(){
     assert!(studio.wizard.is_some()&&!studio.wizard_cancel_pending);
     let _=ctx.run(frame(vec![escape(false)]),|ctx|studio.project_wizard_ui(ctx));
     let _=ctx.run(frame(vec![escape(true)]),|ctx|studio.project_wizard_ui(ctx));
+    assert!(studio.wizard.is_none());
+    assert_eq!(studio.project_name,"Existing workspace");
+    assert!(!studio.dirty&&studio.worker.is_none());
+}
+#[cfg(test)]
+#[test]
+fn wizard_held_escape_after_focus_release_requires_new_press(){
+    let ctx=egui::Context::default();
+    let mut studio=Studio::default();
+    studio.global_registry=Some(disc_archive::media::ServiceRegistry::default());
+    studio.global_registry_attempted=true;
+    studio.project_name="Existing workspace".into();
+    assert!(studio.begin_project_wizard());
+    studio.wizard_step=1;
+    let frame=|events|egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,800.))),events,..Default::default()};
+    let escape=|pressed,repeat|egui::Event::Key{key:egui::Key::Escape,physical_key:Some(egui::Key::Escape),pressed,repeat,modifiers:egui::Modifiers::NONE};
+    let field=egui::Id::new("wizard_held_escape_fixture");
+    let mut value=String::from("fixture");
+    let _=ctx.run(frame(vec![]),|ctx|{
+        egui::Area::new(field.with("area")).show(ctx,|ui|{
+            ui.add(egui::TextEdit::singleline(&mut value).id(field)).request_focus();
+        });
+        studio.project_wizard_ui(ctx);
+        assert_eq!(studio.wizard_previous_focus,Some(field));
+    });
+    let _=ctx.run(frame(vec![escape(true,false)]),|ctx|studio.project_wizard_ui(ctx));
+    assert!(studio.wizard.is_some()&&!studio.wizard_cancel_pending);
+    for _ in 0..3{
+        let _=ctx.run(frame(vec![escape(true,true)]),|ctx|studio.project_wizard_ui(ctx));
+        assert!(studio.wizard.is_some()&&!studio.wizard_cancel_pending);
+    }
+    let _=ctx.run(frame(vec![escape(false,false)]),|ctx|studio.project_wizard_ui(ctx));
+    let _=ctx.run(frame(vec![escape(true,false)]),|ctx|studio.project_wizard_ui(ctx));
     assert!(studio.wizard.is_none());
     assert_eq!(studio.project_name,"Existing workspace");
     assert!(!studio.dirty&&studio.worker.is_none());
