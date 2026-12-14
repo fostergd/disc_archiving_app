@@ -3941,6 +3941,18 @@ impl Studio{
     fn registry_reload_allowed(&self)->bool{
         provider_registry_reload_allowed(self.worker.is_some(),!self.burn_requests.is_empty(),self.global_selection_dirty,self.provider_scope_drafts_pending())
     }
+    fn stage_legacy_review(&mut self,ctx:&egui::Context,review:disc_archive::media::LegacyMigrationReview){
+        let rows=legacy_review_rows(&review);
+        self.legacy_review=None;
+        let _=take_legacy_migration_scroll_reset(ctx);
+        if rows.is_empty(){
+            self.status="No new legacy profiles to import.".into();
+        }else{
+            self.legacy_review=Some((review,rows));
+            ctx.data_mut(|data|data.insert_temp(egui::Id::new("legacy_migration_scroll_reset"),true));
+            self.status="Review proposed migration; nothing has been saved.".into();
+        }
+    }
     fn cancel_legacy_review(&mut self){
         if self.legacy_review.take().is_some(){
             self.status="Migration review discarded; nothing saved.".into();
@@ -4592,14 +4604,7 @@ impl Studio{
                 #[cfg(windows)]{
                     let legacy=disc_archive::media::ServiceRegistry::load_legacy_user_profiles()?;
                     let review=registry.review_legacy_profiles(&legacy)?;
-                    let rows=legacy_review_rows(&review);
-                    if rows.is_empty(){
-                        self.status="No new legacy profiles to import.".into();
-                    }else{
-                        self.legacy_review=Some((review,rows));
-                        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("legacy_migration_scroll_reset"),true));
-                        self.status="Review proposed migration; nothing has been saved.".into();
-                    }
+                    self.stage_legacy_review(ui.ctx(),review);
                     Ok(())
                 }
                 #[cfg(not(windows))]{anyhow::bail!("Legacy Windows user profile migration requires Windows")}
@@ -5466,6 +5471,29 @@ fn legacy_migration_rendered_scroll_responds_to_mouse_wheel(){
     assert!(retained.x>=scrolled.x&&retained.y>=scrolled.y);
     // Use a fresh context for the reset test above; this test deliberately
     // does not demand immediate reset while wheel smoothing is in flight.
+}
+#[cfg(test)]
+#[test]
+fn legacy_review_staging_resets_only_nonempty_proposals(){
+    use disc_archive::media::{ServiceRegistry,RegisteredService,ConnectionSettings,Service,Scope};
+    let ctx=egui::Context::default();
+    let prior=ServiceRegistry::default();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let mut legacy=prior.clone();legacy.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    let mut studio=Studio::default();
+    studio.global_registry=Some(prior.clone());studio.global_registry_attempted=true;
+    studio.stage_legacy_review(&ctx,prior.review_legacy_profiles(&legacy).unwrap());
+    assert!(studio.legacy_review.is_some());
+    assert!(take_legacy_migration_scroll_reset(&ctx));
+    assert!(!take_legacy_migration_scroll_reset(&ctx));
+    studio.stage_legacy_review(&ctx,prior.review_legacy_profiles(&legacy).unwrap());
+    studio.stage_legacy_review(&ctx,prior.review_legacy_profiles(&prior).unwrap());
+    assert!(studio.legacy_review.is_none());
+    assert!(!take_legacy_migration_scroll_reset(&ctx));
+    assert_eq!(studio.global_registry.as_ref(),Some(&prior));
+    assert!(!studio.dirty&&studio.worker.is_none());
+    studio.stage_legacy_review(&ctx,prior.review_legacy_profiles(&legacy).unwrap());
+    assert!(studio.legacy_review.is_some()&&take_legacy_migration_scroll_reset(&ctx));
 }
 #[cfg(test)]
 #[test]

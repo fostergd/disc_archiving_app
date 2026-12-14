@@ -427,3 +427,7 @@ Exact CI 49354170738/job 151883331219 at 04312353c882422a220ed698c8a9b9868c4bf67
 ### Actual migration review cancellation with pending provider changes — 2026-12-14
 
 Exact CI 49360133832/job 151904631829 at 9e3170f94391f88a7c71cf3ce3dc639802abe159: 583964 actual log characters, 206 core +93 GUI +1 distinct account =300 unique PASS, held Escape regression, fixture cleanup, 350 notices and PUBLICATION_BLOCKED. Added headless pointer movement and press/release on the rendered Cancel migration review control with pending provider selection; verifies explicit dismissal, registry isolation, applied membership, pending changes and no background work. Uses actual production settings renderer with in-memory registry; no machine registry writes. Candidate CI pending; native acceptance and complete historical traceability remain open.
+
+### Migration review staging lifecycle
+
+Parent 99852daf838dbfc7d812b7fa962dd53bc7c0c804 exact Windows CI 49379728549/job 151974786703: 584172 actual log characters; 206 core +94 GUI +1 distinct account =301 PASS; cleanup and publication denial. Extract production review staging helper and clear stale reset for empty proposals; regression exercises nonempty/empty/re-stage, no registry writes. Candidate CI pending; no native acceptance.
