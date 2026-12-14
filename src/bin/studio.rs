@@ -4601,9 +4601,7 @@ impl Studio{
                 ui.strong("Review proposed legacy migration");
                 ui.label("Only service profiles and mappings are copied. No keys or HTTP authorization are transferred.");
                 ui.label(format!("{} review rows",rows.len()));
-                let mut area=egui::ScrollArea::both().id_salt("legacy_migration_review").max_height(280.).auto_shrink([false,true]);
-                if take_legacy_migration_scroll_reset(ui.ctx()){area=area.scroll_offset(egui::Vec2::ZERO);}
-                area.show_rows(ui,24.,rows.len(),|ui,range|{
+                legacy_migration_scroll_area(ui.ctx()).show_rows(ui,24.,rows.len(),|ui,range|{
                     for i in range{
                         ui.add(egui::Label::new(&rows[i]).wrap_mode(egui::TextWrapMode::Extend));
                     }
@@ -5361,6 +5359,37 @@ fn legacy_review_rows(review:&disc_archive::media::LegacyMigrationReview)->Vec<S
 }
 fn take_legacy_migration_scroll_reset(ctx:&egui::Context)->bool{
     ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("legacy_migration_scroll_reset")).unwrap_or(false))
+}
+fn legacy_migration_scroll_area(ctx:&egui::Context)->egui::ScrollArea{
+    let area=egui::ScrollArea::both().id_salt("legacy_migration_review").max_height(280.).auto_shrink([false,true]);
+    if take_legacy_migration_scroll_reset(ctx){area.scroll_offset(egui::Vec2::ZERO)}else{area}
+}
+#[cfg(test)]
+#[test]
+fn legacy_migration_rendered_scroll_retains_offset_until_reset(){
+    let ctx=egui::Context::default();
+    let render=|seed:bool|{
+        let mut offset=egui::Vec2::ZERO;
+        let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(640.,480.))),..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                let mut area=legacy_migration_scroll_area(ctx);
+                if seed{area=area.scroll_offset(egui::vec2(100.,200.));}
+                offset=area.show_rows(ui,24.,100,|ui,range|{
+                    for _ in range{ui.allocate_space(egui::vec2(1600.,24.));}
+                }).state.offset;
+            });
+        });
+        offset
+    };
+    render(false);
+    let scrolled=render(true);
+    assert!(scrolled.x>0.&&scrolled.y>0.);
+    assert_eq!(render(false),scrolled);
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("legacy_migration_scroll_reset"),true));
+    assert_eq!(render(false),egui::Vec2::ZERO);
+    let scrolled_again=render(true);
+    assert!(scrolled_again.x>0.&&scrolled_again.y>0.);
+    assert_eq!(render(false),scrolled_again);
 }
 #[cfg(test)]
 #[test]

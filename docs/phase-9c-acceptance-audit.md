@@ -410,3 +410,8 @@ Parent b2a420ab9f979118664e49ee7e46aab7e88145d8: completed Windows CI 4918094915
 ### Legacy migration review scroll lifecycle
 
 Parent a1f13e13d640fce99e0d3cc7429545941a8f3d3f: Windows CI 49207730937, job 151379946027, 583222 log characters inspected; 206 core + 89 GUI + 1 dedicated account passed, zero failed, DISTINCT_ACCOUNT_FIXTURE_CLEANUP_PASS, NOTICE_BUNDLE_REVIEW_PASS files=350 distribution_approved=false, PUBLICATION_BLOCKED. Candidate resets both migration review scroll axes once on staging a nonempty review; subsequent frames retain scrolling. Added headless one-shot flag regression. Candidate CI pending; no publication or owner testing.
+
+
+### Rendered migration review scroll regression
+
+Parent 26abeb6cf598dc482d703421b1bf6f914b69af3f: Windows CI 49257414372/job 151542508432, 583382 actual log characters, 206 core + 90 GUI + 1 distinct account = 297 PASS, zero failures, fixture cleanup PASS, 350 notices, PUBLICATION_BLOCKED. Extracted shared production migration scroll-area builder and added headless rendered two-axis offset retention/reset regression using seeded offsets, not native pointer input. Candidate CI pending; no owner acceptance or publication.
