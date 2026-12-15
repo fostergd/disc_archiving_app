@@ -152,12 +152,28 @@ impl HierarchyRules{
         // proves membership for every descendant, so redundant descendants
         // need not consume the bounded path-rule budget.
         let mut compact=std::collections::BTreeMap::new();
-        let mut paths:Vec<_>=known.into_iter().collect();
-        paths.sort_by_key(|(p,_)|remote(p).map(|(_,parts,_)|parts.len()).unwrap_or(usize::MAX));
-        for (p,value) in paths{
-            if !compact.keys().any(|ancestor:&String|path_within(&p,ancestor).unwrap_or(false)){
-                compact.insert(p,value);
+        // Parse each path once. Sorting normalized component vectors puts
+        // each ancestor immediately before its contiguous descendant range.
+        // This avoids pairwise path parsing for large, disjoint libraries.
+        let mut paths=Vec::with_capacity(known.len());
+        for (p,value) in known{
+            match remote(&p){
+                Ok((prefix,mut parts,fold))=>{
+                    if fold{for part in &mut parts{*part=part.to_lowercase();}}
+                    paths.push((prefix,parts,p,value));
+                }
+                // Keep invalid existing entries so validation still rejects
+                // them rather than silently repairing corrupt saved state.
+                Err(_)=>{compact.insert(p,value);}
             }
+        }
+        paths.sort();
+        let mut previous:Option<(String,Vec<String>)>=None;
+        for (prefix,parts,p,value) in paths{
+            if previous.as_ref().is_some_and(|(base,ancestor)|
+                base==&prefix&&parts.starts_with(ancestor)){continue;}
+            previous=Some((prefix,parts));
+            compact.insert(p,value);
         }
         if !compact.is_empty(){self.paths.insert(id,compact);}
         self.parents.insert(id,selected);
@@ -1257,6 +1273,36 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/explicit/new.mkv"),!selected);
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_owner_reset_compaction_indexes_large_disjoint_and_unc_paths(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        rules.set_parent(7,None,selected);
+        let mut known=std::collections::BTreeMap::new();
+        for n in 0..2048{
+            known.insert(format!("/media/Show{n:04}"),!selected);
+            known.insert(format!("/media/Show{n:04}/Season"),selected);
+        }
+        known.insert(r"\\server\share\TV".into(),!selected);
+        known.insert("//SERVER/SHARE/tv/Show".into(),selected);
+        known.insert("//server/share/TV2/Show".into(),!selected);
+        known.insert("/media/show0000".into(),!selected);
+        rules.paths.insert(7,known);
+        rules.set_parent(7,None,selected);
+        let known=rules.paths.get(&7).unwrap();
+        assert_eq!(known.len(),2051);
+        assert!(known.values().all(|v|*v==selected));
+        assert!(known.contains_key("/media/show0000"));
+        assert!(known.contains_key("/media/Show0000"));
+        assert!(known.contains_key("//server/share/TV2/Show"));
+        rules.validate().unwrap();
+        rules.set_root("//server/share/TV/Show",!selected,&[]);
+        assert_eq!(rules.path_selected(7,"//SERVER/SHARE/TV/Show/file.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,"//server/share/TV2/Show/file.mkv"),selected);
         rules.validate().unwrap();
     }
 }
