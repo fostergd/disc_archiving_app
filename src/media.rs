@@ -123,6 +123,12 @@ impl HierarchyRules{
     }
     /// Compare effective owner path values against the root checkbox value.
     /// Include ancestor exceptions that cover the root, even for unlisted owners.
+    /// A listed owner's advertised folder may be masked by a path rule.
+    /// Root checkbox state must compare the effective folder, not the
+    /// underlying owner-wide default.
+    pub fn root_has_listed_owner_exception(&self,id:u64,folder:&str,root:&str)->bool{
+        path_within(folder,root).unwrap_or(false)&&self.path_selected(id,folder)!=self.root_selected(root)
+    }
     pub fn root_has_path_exceptions(&self,path:&str)->bool{
         let effective=self.root_selected(path);
         self.paths.iter().any(|(&id,rules)|rules.keys().any(|p|{
@@ -1241,6 +1247,26 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
         rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_root_mixed_state_respects_masked_listed_owner_policy(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(selected);
+        rules.set_parent(7,Some("/media/TV/Show"),!selected);
+        assert!(rules.root_has_listed_owner_exception(7,"/media/TV/Show","/media/TV"));
+        rules.set_root("/media/TV",selected,&[]);
+        assert!(!rules.root_has_listed_owner_exception(7,"/media/TV/Show","/media/TV"));
+        assert!(!rules.root_has_path_exceptions("/media/TV"));
+        assert_eq!(rules.parent_selected(7,Some("/media/TV/Show")),!selected);
+        assert_eq!(rules.path_selected(7,"/outside/file.mkv"),!selected);
+        rules.set_parent(8,Some("/media/TV2/Show"),!selected);
+        assert!(!rules.root_has_listed_owner_exception(8,"/media/TV2/Show","/media/TV"));
+        rules.validate().unwrap();
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        let restored:HierarchyRules=serde_json::from_slice(&bytes).unwrap();
+        assert!(!restored.root_has_listed_owner_exception(7,"/media/TV/Show","/media/TV"));
     }
 }
 #[cfg(test)]
