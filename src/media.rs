@@ -1214,6 +1214,22 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
 }
 #[cfg(test)]
 #[test]
+fn hierarchy_root_reset_respects_unc_component_boundaries(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(selected);
+        rules.set_parent(7,None,!selected);
+        rules.set_path(7,"//server/share/TV/Show",selected);
+        rules.set_path(7,"//server/share/TV2/Keep",selected);
+        rules.set_root("//SERVER/SHARE/tv",selected,&[]);
+        assert_eq!(rules.path_selected(7,"//server/share/TV/New/file.mkv"),selected);
+        assert_eq!(rules.path_selected(7,"//server/share/TV2/Keep/file.mkv"),selected);
+        assert_eq!(rules.path_selected(7,"//server/share/TV2/Other/file.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,"//server/other/TV/file.mkv"),!selected);
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
 fn hierarchy_root_reset_overrides_unlisted_owner_with_proven_descendant(){
     for selected in [true,false]{
         let mut rules=HierarchyRules::new(selected);

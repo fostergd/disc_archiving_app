@@ -439,3 +439,7 @@ Exact CI 49388140800/job 152004694684 at 10cfba9dd0dc84e95feb8b194d3fce6dbdb4fd0
 ### Nested root reset with unlisted owner policy — 2026-12-15
 
 Exact CI 49432128251/job 152159673864 at fbded1191e276117bcfb486646549b67abcb266f: 584569 actual log characters, 206 core +96 GUI +1 distinct account =303 unique PASS, cleanup, 350 notices and PUBLICATION_BLOCKED. Root reset previously discovered overlapping owners only after pruning descendant exceptions, allowing an unlisted owner's explicit owner-wide policy to mask the reset. Capture proven overlapping owners before pruning, then override only the selected root where necessary; preserve owner-wide policy, unrelated paths and unassociated owners. Regression covers both directions, unloaded descendants and serialization. Candidate CI pending; native acceptance and full historical traceability remain open.
+
+### UNC root reset boundary coverage
+
+Parent 84783c80cb201a93a80bc7df19e9050342da8b90 exact CI 49490711041/job 152356430907: 584783 actual log characters; 207 core +96 GUI +1 account =304 PASS, fixture cleanup, 350 notices and PUBLICATION_BLOCKED. Add UNC component-boundary root reset regression, including sibling TV2 and another share, both selection directions. Candidate CI pending; no native acceptance.
