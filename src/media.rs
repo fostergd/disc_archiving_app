@@ -128,6 +128,11 @@ impl HierarchyRules{
         let _=path;self.parents.insert(id,selected);
     }
     pub fn set_path(&mut self,id:u64,path:&str,selected:bool){
+        // Preserve evidence of owner membership when pruning the last known
+        // path under an explicit owner policy. A later root reset may need
+        // that association even if this choice matches the inherited value.
+        let retained_association=self.parents.contains_key(&id)&&self.paths.get(&id).is_some_and(|rules|
+            rules.keys().any(|p|path_within(p,path).unwrap_or(false)));
         if let Some(rules)=self.paths.get_mut(&id){rules.retain(|p,_|!path_within(p,path).unwrap_or(false));}
         // A path selection must also override more-specific inherited root
         // policies, even if the path itself already has the requested value.
@@ -136,7 +141,7 @@ impl HierarchyRules{
         let inherited_differs=self.path_selected(id,path)!=selected||
             (!self.parents.contains_key(&id)&&self.roots.keys().any(|p|
                 path_within(p,path).unwrap_or(false)&&self.path_selected(id,p)!=selected));
-        if inherited_differs{self.paths.entry(id).or_default().insert(path.into(),selected);}
+        if inherited_differs||retained_association{self.paths.entry(id).or_default().insert(path.into(),selected);}
         self.paths.retain(|_,rules|!rules.is_empty());
     }
     pub fn validate(&self)->Result<()>{
@@ -1217,6 +1222,26 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/explicit/new.mkv"),!selected);
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_root_reset_preserves_owner_association_after_redundant_path_choice(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        rules.set_parent(7,None,selected);
+        rules.set_path(7,"/media/TV/Show",!selected);
+        rules.set_path(7,"/media/Music/Keep",!selected);
+        rules.set_root("/media/TV",selected,&[]);
+        rules.set_path(7,"/media/TV",selected);
+        rules.validate().unwrap();
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        let mut rules:HierarchyRules=serde_json::from_slice(&bytes).unwrap();
+        rules.set_root("/media/TV",!selected,&[]);
+        assert_eq!(rules.path_selected(7,"/media/TV/Unloaded/file.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,"/media/Music/file.mp3"),selected);
+        assert_eq!(rules.path_selected(7,"/media/Music/Keep/file.mp3"),!selected);
         rules.validate().unwrap();
     }
 }
