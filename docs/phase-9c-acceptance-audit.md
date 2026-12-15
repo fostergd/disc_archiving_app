@@ -483,3 +483,24 @@ Exact parent 9896a7cfc5a3eaa40363ad8c9cf9f178b9d04813 CI 49624041212/job 1528268
 ### First redundant owner path POSIX identity coverage
 
 Exact parent 9776a6c7cdbe6e8de7c1cb4d6da92d707985953a CI 49627459096/job 152839081001: 586580 actual log characters; 215 core +96 GUI +1 dedicated account =312 PASS, first redundant owner-path regression, fixture cleanup, 350 notices and publication denial verified. Add POSIX identity coverage for the first explicit redundant path choice, distinguishing TV, tv and TV2 across independently alternating root resets, serialization, both selection directions and unrelated owner isolation. No production change; expected 313 pending CI. Historical traceability: case-sensitive remote paths must preserve independent source choices even on Windows hosts. Native acceptance and full historical reconciliation remain open.
+
+### Owner-wide reset and current requirements consolidation — 2026-12-15
+
+Exact parent e993108e7c7f0eefc3fe358b0ee190faa2fc59f8 CI 49630173794/job 152848789286: 586796 actual log characters, 216 core +96 GUI +1 dedicated account =313 PASS; POSIX identity regression, fixture cleanup, 350 notices and publication denial verified. Both GUI owner-selection callers supply advertised paths; set_parent discarded them and prior associations. Reset retained path values to the new owner policy and preserve valid advertised path without equivalent aliases; previous exceptions are cleared semantically. Update prior regression to check effective uniform selection, add bidirectional roundtrip and independent root reset regression. Existing schema and limits unchanged; retained paths count toward limits. Expected 314 pending CI. No native acceptance.
+
+The following current matrix supplements (does not erase) the December 11 and December 13 evidence matrices. Synthetic results do not authorize target testing or distribution.
+
+| Requirement | Current implementation / evidence anchor | Remaining gate |
+|---|---|---|
+| Static and refreshable sources; explicit create/check/review/save/reopen | refresh.rs, Studio wizard; December 13 rendered wizard, cancellation and revision lifecycle entries | Native disposable wizard workflow C05-C11 |
+| Machine-wide admin registry and endpoint-bound credentials/trust | machine_media.rs, media_windows.rs, December 13 reconciliation and distinct-account CI above | Target provisioning and real services C02-C04 |
+| Unified local/network/services tree, independent expansion and selection | Studio unified source tree, media.rs hierarchy; exact 313-test baseline and recent UNC/POSIX regression entries | Native tree interaction C05-C08; owner-reset candidate pending |
+| Explicit migration and provider membership | December 13 reconciliation, migration scroll/staging/cancel entries | Native reviewed migration and conflict handling |
+| Immutable observations, archive history, locked assignments and images | media_inventory, media_append, project guards; December 11 closeout | Disposable history and append C13-C14 |
+| External archived declaration and reversible evidence | manual_archive, shared_history; original audit | Native declaration/reversal; no physical evidence fabricated |
+| Managed image preparation and verification | December 11 closeout, image and verification handoff entries | C15-C16; no recording authorized |
+| Network recovery, cancellation and performance | Original audit, bounded review and native cancellation entries; synthetic UNC identity tests | Native SMB recovery and measured target performance C17-C18 |
+| Publication and explicit refresh | Exact parent PUBLICATION_BLOCKED; no on-open refresh or physical recording | Separate owner authorization |
+| Continuous development and independent monitoring | Both hourly tasks enabled; five consecutive implementation failures through execution 811ec964-f2bc-8327-b798-19badc13f5d0; independent monitoring operational | Autonomous reliability unresolved; no duplicate task |
+
+Full historical chat-by-chat reconciliation remains open. Main remains unchanged.

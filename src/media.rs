@@ -121,11 +121,18 @@ impl HierarchyRules{
         }))
     }
     pub fn set_parent(&mut self,id:u64,path:Option<&str>,selected:bool){
-        self.parents.remove(&id);self.paths.remove(&id);
-        // Explicit ownership override is necessary even when the current
-        // advertised folder inherits the same value: API-owned files may
-        // reside outside that folder.
-        let _=path;self.parents.insert(id,selected);
+        // Clear old selection values, not the known owner/path associations.
+        // The owner-wide override still applies to files outside those paths.
+        let mut known=self.paths.remove(&id).unwrap_or_default();
+        for value in known.values_mut(){*value=selected;}
+        if let Some(path)=path.filter(|p|remote(p).is_ok()){
+            // Equivalent Windows spellings must not create duplicate rules.
+            if !known.keys().any(|p|same_root(p,path).unwrap_or(false)){
+                known.insert(path.into(),selected);
+            }
+        }
+        if !known.is_empty(){self.paths.insert(id,known);}
+        self.parents.insert(id,selected);
     }
     pub fn set_path(&mut self,id:u64,path:&str,selected:bool){
         // An explicit owner-specific path choice establishes membership even
@@ -1227,6 +1234,34 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
 }
 #[cfg(test)]
 #[test]
+fn hierarchy_parent_reset_retains_known_membership_without_old_exceptions(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        rules.set_parent(7,Some("/media/TV/Show"),!selected);
+        rules.set_path(7,"/media/Music/Keep",selected);
+        rules.set_path(7,"/media/TV/Show/Season",selected);
+        rules.set_parent(7,Some("/media/TV/Show"),selected);
+        rules.set_parent(8,None,selected);
+        assert!(rules.paths.get(&7).unwrap().values().all(|v|*v==selected));
+        assert_eq!(rules.path_selected(7,"/media/TV/Show/Season/file.mkv"),selected);
+        assert!(!rules.path_partial(7,"/media/TV/Show"));
+        rules.validate().unwrap();
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        let mut rules:HierarchyRules=serde_json::from_slice(&bytes).unwrap();
+        rules.set_root("/media/TV",!selected,&[]);
+        assert_eq!(rules.path_selected(7,"/media/TV/Unloaded/file.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,"/media/Music/Keep/file.mp3"),selected);
+        assert_eq!(rules.path_selected(8,"/media/TV/file.mkv"),selected);
+        rules.set_root("/media/Music",!selected,&[]);
+        assert_eq!(rules.path_selected(7,"/media/Music/Unloaded/file.mp3"),!selected);
+        assert_eq!(rules.path_selected(7,"/outside/file.mkv"),selected);
+        rules.set_root("/media/TV",selected,&[]);
+        assert_eq!(rules.path_selected(7,"/media/TV/Unloaded/file.mkv"),selected);
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
 fn hierarchy_first_redundant_path_choice_respects_posix_identity(){
     for selected in [true,false]{
         let mut rules=HierarchyRules::new(!selected);
@@ -1573,7 +1608,9 @@ fn hierarchy_inherits_unloaded_descendants_and_isolates_parent_ownership(){
     assert!(!rules.path_selected(7,"/music/artist/album/skip.mp3"));
     rules.set_parent(7,Some("/music/artist"),true);
     assert!(rules.path_selected(7,"/outside/new.mp3"));
-    assert!(!rules.paths.contains_key(&7));
+    assert!(rules.paths.get(&7).unwrap().values().all(|v|*v));
+    assert!(!rules.path_partial(7,"/music/artist"));
+    assert!(rules.path_selected(7,"/music/artist/album/skip.mp3"));
     rules.set_root("/music",false,&[7,8]);
     assert!(!rules.path_selected(7,"/music/unknown/new.mp3"));
     assert!(rules.path_selected(9,"/other/new.mp3"));
