@@ -435,3 +435,7 @@ Parent 99852daf838dbfc7d812b7fa962dd53bc7c0c804 exact Windows CI 49379728549/job
 ### Migration review reset ownership — 2026-12-14
 
 Exact CI 49388140800/job 152004694684 at 10cfba9dd0dc84e95feb8b194d3fce6dbdb4fd05: 584348 actual log characters; 206 core +95 GUI +1 distinct account =302 PASS; staging and pointer cancellation regressions, cleanup, 350 notices and PUBLICATION_BLOCKED. Replace shared egui reset flag with per-Studio review state; clear on cancel, restage, failed restage and import. Existing rendered scroll regressions use explicit reset state. New regression checks independent draft/parent ownership and dismissal before rendering. No registry writes. Candidate CI pending; native acceptance and historical reconciliation remain open.
+
+### Nested root reset with unlisted owner policy — 2026-12-15
+
+Exact CI 49432128251/job 152159673864 at fbded1191e276117bcfb486646549b67abcb266f: 584569 actual log characters, 206 core +96 GUI +1 distinct account =303 unique PASS, cleanup, 350 notices and PUBLICATION_BLOCKED. Root reset previously discovered overlapping owners only after pruning descendant exceptions, allowing an unlisted owner's explicit owner-wide policy to mask the reset. Capture proven overlapping owners before pruning, then override only the selected root where necessary; preserve owner-wide policy, unrelated paths and unassociated owners. Regression covers both directions, unloaded descendants and serialization. Candidate CI pending; native acceptance and full historical traceability remain open.

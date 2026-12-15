@@ -89,13 +89,17 @@ impl HierarchyRules{
         // saved path exceptions under this root. Clear only those proven
         // path descendants; do not guess their owner-wide policy or erase
         // exceptions outside this root.
+        // Remember owners with proven overlapping path rules before pruning.
+        // An unlisted owner-wide policy can otherwise mask the reset after
+        // its last in-root exception has been removed.
+        let covered:Vec<_>=self.paths.iter().filter(|(_,rules)|rules.keys().any(|p|
+            path_within(path,p).unwrap_or(false)||path_within(p,path).unwrap_or(false))).map(|(&id,_)|id).collect();
         self.paths.retain(|_,rules|{
             rules.retain(|p,_|!path_within(p,path).unwrap_or(false));
             !rules.is_empty()
         });
-        // A surviving ancestor path exception can mask the new root value.
-        // Override it at this root only, retaining its policy for siblings.
-        let covered:Vec<_>=self.paths.iter().filter(|(_,rules)|rules.keys().any(|p|path_within(path,p).unwrap_or(false))).map(|(&id,_)|id).collect();
+        // Override surviving ancestor or owner policy at this root only.
+        // Preserve owner-wide selection and unrelated sibling paths.
         for id in covered{if self.path_selected(id,path)!=selected{self.paths.entry(id).or_default().insert(path.into(),selected);}}
     }
     /// Compare effective owner path values against the root checkbox value.
@@ -1206,6 +1210,27 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
         rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_root_reset_overrides_unlisted_owner_with_proven_descendant(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(selected);
+        rules.set_parent(7,None,!selected);
+        rules.set_path(7,r"D:\Media\TV\Show",selected);
+        rules.set_parent(8,None,!selected);
+        rules.set_path(8,r"D:\Other\Keep",selected);
+        rules.set_root("d:/media/tv",selected,&[]);
+        assert_eq!(rules.parents.get(&7),Some(&!selected));
+        assert_eq!(rules.path_selected(7,r"D:\Media\TV\Unloaded\new.mkv"),selected);
+        assert_eq!(rules.path_selected(7,r"D:\Media\Music\keep.mp3"),!selected);
+        assert_eq!(rules.path_selected(8,r"D:\Media\TV\new.mkv"),!selected);
+        assert_eq!(rules.path_selected(8,r"D:\Other\Keep\new.mkv"),selected);
+        assert!(!rules.root_has_path_exceptions("d:/media/tv"));
+        rules.validate().unwrap();
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        assert_eq!(serde_json::from_slice::<HierarchyRules>(&bytes).unwrap(),rules);
     }
 }
 #[cfg(test)]
