@@ -504,3 +504,7 @@ The following current matrix supplements (does not erase) the December 11 and De
 | Continuous development and independent monitoring | Both hourly tasks enabled; five consecutive implementation failures through execution 811ec964-f2bc-8327-b798-19badc13f5d0; independent monitoring operational | Autonomous reliability unresolved; no duplicate task |
 
 Full historical chat-by-chat reconciliation remains open. Main remains unchanged.
+
+### Effective owner mixed-state evaluation — 2026-12-15
+
+Exact parent 6e588b9b4d64af504ff6cf74ff44b945574a3e3f CI 49649884943/job 152919456460: 587023 actual log characters; 217 core +96 GUI +1 dedicated account =314 PASS, owner-reset regression, cleanup and publication denial verified. Both owner checkbox renderers previously used raw explicit path values only. Centralize effective owner mixed-state evaluation in HierarchyRules::parent_partial, including inherited root descendants within the advertised folder, explicit owner masking, effective path exceptions and unknown-folder conservative behavior. Both GUI call sites replaced. Bidirectional regression tests inherited exclusions/inclusions, masking, retained membership, serialization and unrelated owners. Expected 315 pending CI; native acceptance not claimed. Historical traceability: unified hierarchy must display effective unloaded descendant selections, not merely raw rules. Existing schema and limits unchanged.

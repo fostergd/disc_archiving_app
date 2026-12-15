@@ -302,7 +302,7 @@ impl InlineTree{
                                 if !loaded{branch_request=Some(item.id);}else{if !self.parents.remove(&item.id){self.parents.insert(item.id);}rebuild=true;}
                             }
                             let effective=rules.parent_selected(item.id,item.path.as_deref());
-                            let partial=rules.paths.get(&item.id).is_some_and(|v|v.values().any(|selected|*selected!=effective));
+                            let partial=rules.parent_partial(item.id,item.path.as_deref());
                             let mut checked=effective&&!partial;
                             let label=picker_label(ui,&item.title,32.);let response=ui.add(egui::Checkbox::new(&mut checked,label).indeterminate(partial)).on_hover_text(&item.title);
                             if response.changed(){changed=true;rules.set_parent(item.id,item.path.as_deref(),checked);}
@@ -3405,7 +3405,7 @@ impl Studio{
                                 if !loaded{*branch_request=Some(item.id);}else{if !self.media_parent_collapsed.remove(&item.id){self.media_parent_collapsed.insert(item.id);}rebuild=true;}
                             }
                             let effective=rules.parent_selected(item.id,item.path.as_deref());
-                            let partial=rules.paths.get(&item.id).is_some_and(|v|v.values().any(|selected|*selected!=effective));
+                            let partial=rules.parent_partial(item.id,item.path.as_deref());
                             let mut checked=effective&&!partial;
                             let response=ui.add(egui::Checkbox::new(&mut checked,&item.title).indeterminate(partial));
                             if response.changed(){rules.set_parent(item.id,item.path.as_deref(),checked);}

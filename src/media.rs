@@ -70,6 +70,17 @@ impl HierarchyRules{
         let parent=self.parent_selected(id,Some(path));
         self.paths.get(&id).map(|rules|Self::nearest(rules,path,parent)).unwrap_or(parent)
     }
+    /// Effective mixed state of an owner, including unloaded descendants.
+    pub fn parent_partial(&self,id:u64,path:Option<&str>)->bool{
+        let effective=self.parent_selected(id,path);
+        let differs=|p:&str|self.path_selected(id,p)!=effective;
+        if self.paths.get(&id).is_some_and(|rules|rules.keys().any(|p|differs(p))){
+            return true;
+        }
+        if self.parents.contains_key(&id){return false;}
+        path.is_some_and(|folder|differs(folder)||self.roots.keys().any(|p|
+            path_within(p,folder).unwrap_or(false)&&differs(p)))
+    }
     pub fn path_partial(&self,id:u64,path:&str)->bool{
         let effective=self.path_selected(id,path);
         // Only effective descendant changes count as mixed. A root rule
@@ -1230,6 +1241,30 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
         rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_parent_mixed_state_uses_effective_inherited_rules(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(selected);
+        rules.set_root("/media/TV/Show/Season",!selected,&[]);
+        assert!(rules.parent_partial(7,Some("/media/TV/Show")));
+        assert!(!rules.parent_partial(8,Some("/media/Other")));
+        rules.set_path(7,"/media/TV/Show/Season",selected);
+        assert!(!rules.parent_partial(7,Some("/media/TV/Show")));
+        assert!(rules.parent_partial(8,Some("/media/TV/Show")));
+        rules.set_parent(7,Some("/media/TV/Show"),selected);
+        assert!(!rules.parent_partial(7,Some("/media/TV/Show")));
+        rules.set_path(7,"/media/TV/Show/Season",!selected);
+        assert!(rules.parent_partial(7,Some("/media/TV/Show")));
+        assert!(rules.parent_partial(7,None));
+        rules.set_parent(7,Some("/media/TV/Show"),selected);
+        assert!(!rules.parent_partial(7,Some("/media/TV/Show")));
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        let restored:HierarchyRules=serde_json::from_slice(&bytes).unwrap();
+        assert!(!restored.parent_partial(7,Some("/media/TV/Show")));
+        assert!(restored.parent_partial(8,Some("/media/TV/Show")));
     }
 }
 #[cfg(test)]
