@@ -350,6 +350,7 @@ struct Studio {
     wizard:Option<Box<Studio>>,
     wizard_step:usize,
     wizard_rendered_step:Option<usize>,
+    legacy_review_scroll_reset:bool,
     wizard_previous_focus:Option<egui::Id>,
     wizard_saving:bool,
     wizard_cancel_pending:bool,
@@ -393,7 +394,7 @@ struct Studio {
     catalog_path:Option<PathBuf>, catalog_projects:Vec<disc_archive::catalog::ProjectRow>, catalog_rows:Vec<disc_archive::catalog::Match>, catalog_term:String, catalog_project:Option<i64>, catalog_offset:usize, catalog_has_next:bool, catalog_query:Option<(String,Option<i64>)>,
 }
 impl Default for Studio {
-    fn default()->Self{Self{settings_open:false,wizard:None,wizard_step:0,wizard_rendered_step:None,wizard_previous_focus:None,wizard_saving:false,wizard_cancel_pending:false,picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,legacy_review:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
+    fn default()->Self{Self{settings_open:false,wizard:None,wizard_step:0,wizard_rendered_step:None,legacy_review_scroll_reset:false,wizard_previous_focus:None,wizard_saving:false,wizard_cancel_pending:false,picker_focus:None,inline_expanded:Default::default(),inline_cache:Default::default(),local_browser_roots:vec![],local_browser_cache:Default::default(),local_browser_open:Default::default(),local_picker_rows:Default::default(),source_groups_collapsed:Default::default(),source_check:None,combined_hold:None,hold_filter:String::new(),hold_exclude:None,hold_selected:Default::default(),pending_mapping:None,scope_comparison:None,physical_summary:None,global_registry:None,legacy_review:None,global_draft:None,global_edit_id:None,global_http:false,global_selected:Default::default(),global_whole:Default::default(),global_selection_dirty:false,global_provider_expanded:true,global_registry_attempted:false,library_inline_id:None,global_remove_confirm:false,burn_requests:vec![],burn_previews:vec![],burn_confirm:false,burn_progress:None,burn_stages:Default::default(),burn_outcomes:vec![],drives:None,storage:Default::default(),planning_recorder:None,storage_report:None,follow_media:false,auto_replan_media:false,media_checked:None,media_message:String::new(),journal_path:None,jobs:vec![],history_link:None,history_records:vec![],history_error:None,job_selection:None,job_recorder:String::new(),reconcile_note:String::new(),reconcile_confirm:false,verify_confirm:false,diagnostic_file:String::new(),diagnostic_report:None,sources:vec![],refreshable_sources:vec![],subtree_refresh:vec![],source_selection:vec![],folder_tree:None,folder_collapsed:Default::default(),folder_visible:vec![],refresh_report:None,refresh_proposal:None,manual_archive:vec![],manual_filter:String::new(),manual_note:String::new(),manual_confirm:false,shared_history_path:None,media_connections:vec![],media_http_trust:vec![],media_retry_seconds:None,media_appended:vec![],media_provenance:vec![],media_relocations:vec![],media_version_proposal:None,media_version_confirm:false,media_instance:String::new(),media_service:disc_archive::media::Service::Sonarr,media_url:String::new(),media_mappings:vec![(String::new(),String::new())],media_config_open:false,media_remove_confirm:false,media_scope_open:false,media_hierarchy:None,media_scope_all:true,media_scope_roots:String::new(),media_scope_ids:String::new(),media_scope_paths:Default::default(),media_scope_excluded:Default::default(),media_scope_empty:false,media_tree_rows:vec![],media_tree_visible:vec![],media_tree_collapsed:Default::default(),media_library:None,media_library_groups:vec![],media_parent_trees:Default::default(),media_parent_collapsed:Default::default(),media_unified_rows:vec![],media_library_collapsed:Default::default(),media_library_page:0,media_preview:String::new(),media_http:false,media_delete:false,media_result:None,media_result_stale:false,media_result_status:String::new(),media_result_filter:String::new(),media_result_page:0,media_observation_id:None,media_unresolved:vec![],media_history:vec![],media_show_ack:false,media_selected:Default::default(),media_queue:vec![],media_audit:vec![],media_audit_page:0,media_version_review:None,media_change_page:0,media_match:None,media_proposal:None,media_apply_confirm:false,media_ack_confirm:false,source_text:String::new(),extensions:String::new(),exclusions:String::new(),hash:false,
         capacities:"50000000000".into(),reserve:"50000000".into(),strategy:Strategy::Hybrid,inventory:None,plan:None,comparison:vec![],
         worker:None,activity:None,activity_started:None,media_cancel:None,pass_samples:Default::default(),readiness:None,burn_passes:Default::default(),burn_meters:Default::default(),status:"Add files or folders to begin.".into(),selected:None,pattern:"DISC_{n:03}".into(),move_path:String::new(),destination:1,search:String::new(),planner_folder:None,tab:11,inventory_stale:false,inventory_search:String::new(),inventory_filter:InventoryFilter::default(),duplicate_groups:vec![],dirty:false,close_prompt:false,exit_authorized:false,project_name:"Untitled archive".into(),project_path:None,project_revision:None,autosave_due:None,autosave_blocked:false,status_error:false,prepared_images:vec![],image_disc:1,image_receipt:None,image_receipt_recovered:false,verify_receipt:None,image_path:None,manifest_path:None,recorded_catalog:None,recorded_term:String::new(),recorded_rows:vec![],recorded_query:None,recorded_offset:0,recorded_next:false,planned_catalog:None,planned_term:String::new(),planned_rows:vec![],planned_query:None,planned_offset:0,planned_next:false,catalog_path:None,catalog_projects:vec![],catalog_rows:vec![],catalog_term:String::new(),catalog_project:None,catalog_offset:0,catalog_has_next:false,catalog_query:None}}
 }
@@ -3941,19 +3942,20 @@ impl Studio{
     fn registry_reload_allowed(&self)->bool{
         provider_registry_reload_allowed(self.worker.is_some(),!self.burn_requests.is_empty(),self.global_selection_dirty,self.provider_scope_drafts_pending())
     }
-    fn stage_legacy_review(&mut self,ctx:&egui::Context,review:disc_archive::media::LegacyMigrationReview){
+    fn stage_legacy_review(&mut self,review:disc_archive::media::LegacyMigrationReview){
         let rows=legacy_review_rows(&review);
         self.legacy_review=None;
-        let _=take_legacy_migration_scroll_reset(ctx);
+        self.legacy_review_scroll_reset=false;
         if rows.is_empty(){
             self.status="No new legacy profiles to import.".into();
         }else{
             self.legacy_review=Some((review,rows));
-            ctx.data_mut(|data|data.insert_temp(egui::Id::new("legacy_migration_scroll_reset"),true));
+            self.legacy_review_scroll_reset=true;
             self.status="Review proposed migration; nothing has been saved.".into();
         }
     }
     fn cancel_legacy_review(&mut self){
+        self.legacy_review_scroll_reset=false;
         if self.legacy_review.take().is_some(){
             self.status="Migration review discarded; nothing saved.".into();
             self.status_error=false;
@@ -4600,11 +4602,12 @@ impl Studio{
         if !registry_edit_allowed{ui.weak("Finish pending work and apply or discard provider drafts in Library / sources before saving or removing configured services. You can continue editing connection details here.");}
         if ui.add_enabled(registry_edit_allowed,egui::Button::new("Review legacy user service profiles")).on_hover_text("Review every profile and mapping before explicit import. Keys and HTTP authorization are never transferred.").clicked(){
             self.legacy_review=None;
+            self.legacy_review_scroll_reset=false;
             let result=(||->anyhow::Result<()>{
                 #[cfg(windows)]{
                     let legacy=disc_archive::media::ServiceRegistry::load_legacy_user_profiles()?;
                     let review=registry.review_legacy_profiles(&legacy)?;
-                    self.stage_legacy_review(ui.ctx(),review);
+                    self.stage_legacy_review(review);
                     Ok(())
                 }
                 #[cfg(not(windows))]{anyhow::bail!("Legacy Windows user profile migration requires Windows")}
@@ -4613,11 +4616,12 @@ impl Studio{
             if let Err(e)=result{self.status=e.to_string();}
         }
         if let Some((_,rows))=&self.legacy_review{
+            let reset=std::mem::take(&mut self.legacy_review_scroll_reset);
             ui.group(|ui|{
                 ui.strong("Review proposed legacy migration");
                 ui.label("Only service profiles and mappings are copied. No keys or HTTP authorization are transferred.");
                 ui.label(format!("{} review rows",rows.len()));
-                legacy_migration_scroll_area(ui.ctx()).show_rows(ui,24.,rows.len(),|ui,range|{
+                legacy_migration_scroll_area(reset).show_rows(ui,24.,rows.len(),|ui,range|{
                     for i in range{
                         ui.add(egui::Label::new(&rows[i]).wrap_mode(egui::TextWrapMode::Extend));
                     }
@@ -4630,6 +4634,7 @@ impl Studio{
             });
             if cancel{self.cancel_legacy_review();}
             if commit&&self.registry_reload_allowed(){
+                self.legacy_review_scroll_reset=false;
                 if let Some((review,_))=self.legacy_review.take(){
                     let result=(||->anyhow::Result<()>{
                         #[cfg(windows)]{self.global_registry=Some(review.commit_machine()?);Ok(())}
@@ -5406,22 +5411,19 @@ fn wizard_scroll_resets_on_each_entry_but_not_idle_frames(){
 fn legacy_review_rows(review:&disc_archive::media::LegacyMigrationReview)->Vec<String>{
     review.review_lines().into_iter().flat_map(|entry|entry.lines().map(str::to_owned).collect::<Vec<_>>()).collect()
 }
-fn take_legacy_migration_scroll_reset(ctx:&egui::Context)->bool{
-    ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("legacy_migration_scroll_reset")).unwrap_or(false))
-}
-fn legacy_migration_scroll_area(ctx:&egui::Context)->egui::ScrollArea{
+fn legacy_migration_scroll_area(reset:bool)->egui::ScrollArea{
     let area=egui::ScrollArea::both().id_salt("legacy_migration_review").max_height(280.).auto_shrink([false,true]);
-    if take_legacy_migration_scroll_reset(ctx){area.scroll_offset(egui::Vec2::ZERO)}else{area}
+    if reset{area.scroll_offset(egui::Vec2::ZERO)}else{area}
 }
 #[cfg(test)]
 #[test]
 fn legacy_migration_rendered_scroll_retains_offset_until_reset(){
     let ctx=egui::Context::default();
-    let render=|seed:bool|{
+    let render=|seed:bool,reset:bool|{
         let mut offset=egui::Vec2::ZERO;
         let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(640.,480.))),..Default::default()},|ctx|{
             egui::CentralPanel::default().show(ctx,|ui|{
-                let mut area=legacy_migration_scroll_area(ctx);
+                let mut area=legacy_migration_scroll_area(reset);
                 if seed{area=area.scroll_offset(egui::vec2(100.,200.));}
                 offset=area.show_rows(ui,24.,100,|ui,range|{
                     for _ in range{ui.allocate_space(egui::vec2(1600.,24.));}
@@ -5430,15 +5432,14 @@ fn legacy_migration_rendered_scroll_retains_offset_until_reset(){
         });
         offset
     };
-    render(false);
-    let scrolled=render(true);
+    render(false,false);
+    let scrolled=render(true,false);
     assert!(scrolled.x>0.&&scrolled.y>0.);
-    assert_eq!(render(false),scrolled);
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new("legacy_migration_scroll_reset"),true));
-    assert_eq!(render(false),egui::Vec2::ZERO);
-    let scrolled_again=render(true);
+    assert_eq!(render(false,false),scrolled);
+    assert_eq!(render(false,true),egui::Vec2::ZERO);
+    let scrolled_again=render(true,false);
     assert!(scrolled_again.x>0.&&scrolled_again.y>0.);
-    assert_eq!(render(false),scrolled_again);
+    assert_eq!(render(false,false),scrolled_again);
 }
 #[cfg(test)]
 #[test]
@@ -5451,7 +5452,7 @@ fn legacy_migration_rendered_scroll_responds_to_mouse_wheel(){
             events,..Default::default()
         },|ctx|{
             egui::CentralPanel::default().show(ctx,|ui|{
-                let out=legacy_migration_scroll_area(ctx).show_rows(ui,24.,100,|ui,range|{
+                let out=legacy_migration_scroll_area(false).show_rows(ui,24.,100,|ui,range|{
                     for _ in range{ui.allocate_space(egui::vec2(1600.,24.));}
                 });
                 result=(out.state.offset,out.inner_rect);
@@ -5476,35 +5477,59 @@ fn legacy_migration_rendered_scroll_responds_to_mouse_wheel(){
 #[test]
 fn legacy_review_staging_resets_only_nonempty_proposals(){
     use disc_archive::media::{ServiceRegistry,RegisteredService,ConnectionSettings,Service,Scope};
-    let ctx=egui::Context::default();
     let prior=ServiceRegistry::default();
     let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
     let mut legacy=prior.clone();legacy.upsert(RegisteredService::from_connection(&c),false).unwrap();
     let mut studio=Studio::default();
     studio.global_registry=Some(prior.clone());studio.global_registry_attempted=true;
-    studio.stage_legacy_review(&ctx,prior.review_legacy_profiles(&legacy).unwrap());
+    studio.stage_legacy_review(prior.review_legacy_profiles(&legacy).unwrap());
     assert!(studio.legacy_review.is_some());
-    assert!(take_legacy_migration_scroll_reset(&ctx));
-    assert!(!take_legacy_migration_scroll_reset(&ctx));
-    studio.stage_legacy_review(&ctx,prior.review_legacy_profiles(&legacy).unwrap());
-    studio.stage_legacy_review(&ctx,prior.review_legacy_profiles(&prior).unwrap());
+    assert!(std::mem::take(&mut studio.legacy_review_scroll_reset));
+    assert!(!std::mem::take(&mut studio.legacy_review_scroll_reset));
+    studio.stage_legacy_review(prior.review_legacy_profiles(&legacy).unwrap());
+    studio.stage_legacy_review(prior.review_legacy_profiles(&prior).unwrap());
     assert!(studio.legacy_review.is_none());
-    assert!(!take_legacy_migration_scroll_reset(&ctx));
+    assert!(!std::mem::take(&mut studio.legacy_review_scroll_reset));
     assert_eq!(studio.global_registry.as_ref(),Some(&prior));
     assert!(!studio.dirty&&studio.worker.is_none());
-    studio.stage_legacy_review(&ctx,prior.review_legacy_profiles(&legacy).unwrap());
-    assert!(studio.legacy_review.is_some()&&take_legacy_migration_scroll_reset(&ctx));
+    studio.stage_legacy_review(prior.review_legacy_profiles(&legacy).unwrap());
+    assert!(studio.legacy_review.is_some()&&std::mem::take(&mut studio.legacy_review_scroll_reset));
 }
 #[cfg(test)]
 #[test]
 fn legacy_migration_scroll_reset_is_one_shot(){
-    let ctx=egui::Context::default();
-    assert!(!take_legacy_migration_scroll_reset(&ctx));
+    let mut studio=Studio::default();
+    assert!(!std::mem::take(&mut studio.legacy_review_scroll_reset));
     for _ in 0..2{
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new("legacy_migration_scroll_reset"),true));
-        assert!(take_legacy_migration_scroll_reset(&ctx));
-        assert!(!take_legacy_migration_scroll_reset(&ctx));
+        studio.legacy_review_scroll_reset=true;
+        assert!(std::mem::take(&mut studio.legacy_review_scroll_reset));
+        assert!(!std::mem::take(&mut studio.legacy_review_scroll_reset));
     }
+}
+#[cfg(test)]
+#[test]
+fn legacy_review_scroll_reset_isolated_between_contexts_and_dismissal(){
+    use disc_archive::media::{ServiceRegistry,RegisteredService,ConnectionSettings,Service,Scope};
+    let prior=ServiceRegistry::default();
+    let c=ConnectionSettings{instance:"fixture".into(),service:Service::Sonarr,base_url:"https://example.invalid".into(),scope:Scope::All,mappings:vec![]};
+    let mut legacy=prior.clone();legacy.upsert(RegisteredService::from_connection(&c),false).unwrap();
+    let mut parent=Studio::default();
+    let mut draft=Studio::default();
+    parent.global_registry=Some(prior.clone());draft.global_registry=Some(prior.clone());
+    parent.stage_legacy_review(prior.review_legacy_profiles(&legacy).unwrap());
+    draft.stage_legacy_review(prior.review_legacy_profiles(&legacy).unwrap());
+    parent.cancel_legacy_review();
+    assert!(!parent.legacy_review_scroll_reset&&parent.legacy_review.is_none());
+    assert!(draft.legacy_review_scroll_reset&&draft.legacy_review.is_some());
+    assert!(std::mem::take(&mut draft.legacy_review_scroll_reset));
+    assert!(!std::mem::take(&mut draft.legacy_review_scroll_reset));
+    parent.stage_legacy_review(prior.review_legacy_profiles(&legacy).unwrap());
+    draft.cancel_legacy_review();
+    assert!(parent.legacy_review_scroll_reset&&parent.legacy_review.is_some());
+    assert!(!draft.legacy_review_scroll_reset&&draft.legacy_review.is_none());
+    assert_eq!(parent.global_registry.as_ref(),Some(&prior));
+    assert_eq!(draft.global_registry.as_ref(),Some(&prior));
+    assert!(!parent.dirty&&!draft.dirty);
 }
 #[cfg(test)]
 #[test]

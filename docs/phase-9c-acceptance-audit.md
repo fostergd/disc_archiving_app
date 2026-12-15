@@ -431,3 +431,7 @@ Exact CI 49360133832/job 151904631829 at 9e3170f94391f88a7c71cf3ce3dc639802abe15
 ### Migration review staging lifecycle
 
 Parent 99852daf838dbfc7d812b7fa962dd53bc7c0c804 exact Windows CI 49379728549/job 151974786703: 584172 actual log characters; 206 core +94 GUI +1 distinct account =301 PASS; cleanup and publication denial. Extract production review staging helper and clear stale reset for empty proposals; regression exercises nonempty/empty/re-stage, no registry writes. Candidate CI pending; no native acceptance.
+
+### Migration review reset ownership — 2026-12-14
+
+Exact CI 49388140800/job 152004694684 at 10cfba9dd0dc84e95feb8b194d3fce6dbdb4fd05: 584348 actual log characters; 206 core +95 GUI +1 distinct account =302 PASS; staging and pointer cancellation regressions, cleanup, 350 notices and PUBLICATION_BLOCKED. Replace shared egui reset flag with per-Studio review state; clear on cancel, restage, failed restage and import. Existing rendered scroll regressions use explicit reset state. New regression checks independent draft/parent ownership and dismissal before rendering. No registry writes. Candidate CI pending; native acceptance and historical reconciliation remain open.
