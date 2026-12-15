@@ -463,3 +463,7 @@ Exact failing parent 5d6fe7c6e9dede93b76726c438be61ee57bd10bd CI 49510718732/job
 ### Multiple unlisted owner root reset persistence
 
 Verified parent 6bea927eb4b06836a06a1771d32d0185ca135629 CI 49521660764/job 152462485818: 585439 actual log characters, 210 core + 96 GUI + 1 dedicated account = 307 PASS; fixture cleanup and publication denial confirmed. Add regression for two unlisted owners with opposing owner policies across repeated root resets and serialization, both defaults, with unrelated sibling owner preserved. Expected 308; candidate CI pending. No native acceptance claimed.
+
+### Relisted owner selection transition — 2026-12-15
+
+Exact parent CI 49581160585/job 152672641756 at 350502a86f3b67e00100702ed5864a294f84abb8: 585680 actual log characters; 211 core +96 GUI +1 distinct account =308 PASS; alternating regression, cleanup, 350 notices and publication denial verified. Original alternating failure CI 49510718732/job 152424440133, 422509 chars, confirmed. Add regression for transition from unlisted to relisted owner, preserving outside path policy, clearing stale owner-wide override, serialization and subsequent reset. Candidate CI pending; native acceptance and complete historical reconciliation remain open.

@@ -1222,6 +1222,32 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
 }
 #[cfg(test)]
 #[test]
+fn hierarchy_root_reset_relisted_owner_removes_stale_owner_policy(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        rules.set_parent(7,None,!selected);
+        rules.set_path(7,"/media/TV/Show",selected);
+        rules.set_path(7,"/media/Music/Keep",selected);
+        rules.set_root("/media/TV",selected,&[]);
+        assert!(rules.parents.contains_key(&7));
+        rules.set_root("/media/TV",!selected,&[]);
+        assert_eq!(rules.path_selected(7,"/media/TV/Unloaded/file.mkv"),!selected);
+        rules.set_root("/media/TV",selected,&[7]);
+        assert!(!rules.parents.contains_key(&7));
+        assert_eq!(rules.path_selected(7,"/media/TV/Unloaded/file.mkv"),selected);
+        assert_eq!(rules.path_selected(7,"/media/Music/Keep/file.mp3"),selected);
+        assert_eq!(rules.path_selected(7,"/media/Music/Other/file.mp3"),!selected);
+        rules.validate().unwrap();
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        let mut restored:HierarchyRules=serde_json::from_slice(&bytes).unwrap();
+        restored.set_root("/media/TV",!selected,&[7]);
+        assert_eq!(restored.path_selected(7,"/media/TV/Unloaded/file.mkv"),!selected);
+        assert_eq!(restored.path_selected(7,"/media/Music/Keep/file.mp3"),selected);
+        restored.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
 fn hierarchy_root_reset_retains_multiple_unlisted_owners_after_roundtrip(){
     for default in [true,false]{
         let mut rules=HierarchyRules::new(default);
