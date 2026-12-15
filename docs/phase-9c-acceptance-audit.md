@@ -451,3 +451,7 @@ Exact failing CI 49499632914/job 152386507502 at 88962b869e74e5f2489862d00912a3d
 ### POSIX root reset boundary coverage — 2026-12-15
 
 Parent 1758d598173b1c620b1c216d895bfe7170fb1c05 exact CI 49504305352/job 152402390007: 584992 actual log characters; 208 core +96 GUI +1 distinct account =305 PASS, zero failures, native loopback transport and UNC boundary regressions passed, fixture cleanup, 350 notices and PUBLICATION_BLOCKED. Add POSIX case-sensitive root reset boundary regression, both directions and serialization, including distinct TV/tv and TV2 siblings. Candidate CI pending; native acceptance not claimed.
+
+### Repeated root selection lifecycle — 2026-12-15
+
+Exact parent CI 49506978439/job 152411516240 at 6ddbe8283613303c275bcc355d4a62bd59c8ac82: 585215 actual log characters; 209 core +96 GUI +1 distinct account =306 PASS; POSIX/UNC/native loopback regressions, fixture cleanup, 350 notices and PUBLICATION_BLOCKED. Add repeated alternating root selection regression with unlisted owner and separate retained sibling exception. Candidate CI pending. Historical traceability remains incomplete; native acceptance deferred.

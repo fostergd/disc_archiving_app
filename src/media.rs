@@ -1214,6 +1214,23 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
 }
 #[cfg(test)]
 #[test]
+fn hierarchy_root_reset_repeated_opposite_choices_preserve_outside_policy(){
+    let mut rules=HierarchyRules::new(true);
+    rules.set_parent(7,None,false);
+    rules.set_path(7,"/media/TV/Show",true);
+    rules.set_path(7,"/media/Music/Keep",true);
+    for selected in [true,false,true,false,true]{
+        rules.set_root("/media/TV",selected,&[]);
+        assert_eq!(rules.path_selected(7,"/media/TV/Show/file.mkv"),selected);
+        assert_eq!(rules.path_selected(7,"/media/TV/Unloaded/file.mkv"),selected);
+        assert!(rules.path_selected(7,"/media/Music/Keep/file.mp3"));
+        assert!(!rules.path_selected(7,"/media/Music/Other/file.mp3"));
+        assert!(!rules.root_has_path_exceptions("/media/TV"));
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
 fn hierarchy_root_reset_respects_posix_case_and_component_boundaries(){
     for selected in [true,false]{
         let mut rules=HierarchyRules::new(selected);
