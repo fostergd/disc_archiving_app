@@ -1002,7 +1002,11 @@ mod tests{
             let worker=std::thread::spawn(move||{
                 let start=std::time::Instant::now();
                 let (mut stream,_)=loop{match server.accept(){Ok(v)=>break v,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&start.elapsed()<Duration::from_secs(10)=>std::thread::sleep(Duration::from_millis(20)),Err(_)=>panic!("Loopback fixture accept failed")}};
+                // Windows accepted sockets can inherit the listener's nonblocking
+                // mode. Explicitly restore blocking I/O before reading the request.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut request=vec![];
                 let mut b=[0;1024];
                 while !request.ends_with(b"\r\n\r\n"){let n=stream.read(&mut b).unwrap();assert!(n>0);request.extend_from_slice(&b[..n]);assert!(request.len()<16384);}

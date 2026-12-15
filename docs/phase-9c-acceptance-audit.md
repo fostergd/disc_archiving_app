@@ -443,3 +443,7 @@ Exact CI 49432128251/job 152159673864 at fbded1191e276117bcfb486646549b67abcb266
 ### UNC root reset boundary coverage
 
 Parent 84783c80cb201a93a80bc7df19e9050342da8b90 exact CI 49490711041/job 152356430907: 584783 actual log characters; 207 core +96 GUI +1 account =304 PASS, fixture cleanup, 350 notices and PUBLICATION_BLOCKED. Add UNC component-boundary root reset regression, including sibling TV2 and another share, both selection directions. Candidate CI pending; no native acceptance.
+
+### Native Windows loopback fixture correction — 2026-12-15
+
+Exact failing CI 49499632914/job 152386507502 at 88962b869e74e5f2489862d00912a3d4cdef028e: 422315 actual log characters; UNC regression passed, core 207 passed/1 failed/1 ignored; existing native_transport_gets_loopback_and_refuses_redirect fixture read failed at media_windows.rs:1008 with WSAEWOULDBLOCK 10035, worker join subsequently panicked. Listener is nonblocking for bounded accept; accepted Windows socket can inherit nonblocking mode. Explicitly restore blocking mode before bounded request read/write. Preserve all four sync/async success/redirect assertions, production transport unchanged. Last fully verified 304 PASS at 84783c8 CI 49490711041/job 152356430907. Corrective candidate expects 305, pending CI; no owner acceptance or publication.
