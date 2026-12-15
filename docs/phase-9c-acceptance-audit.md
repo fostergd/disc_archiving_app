@@ -459,3 +459,7 @@ Exact parent CI 49506978439/job 152411516240 at 6ddbe8283613303c275bcc355d4a62bd
 ### Repeated root reset association retention
 
 Exact failing parent 5d6fe7c6e9dede93b76726c438be61ee57bd10bd CI 49510718732/job 152424440133: 422509 actual log characters. Repeated root reset regression failed; retain proven owner/root association when explicit owner policy agrees with root reset, so opposite subsequent reset still knows owner. Existing alternating regression remains unchanged. Candidate CI pending; expected 307. No native acceptance.
+
+### Multiple unlisted owner root reset persistence
+
+Verified parent 6bea927eb4b06836a06a1771d32d0185ca135629 CI 49521660764/job 152462485818: 585439 actual log characters, 210 core + 96 GUI + 1 dedicated account = 307 PASS; fixture cleanup and publication denial confirmed. Add regression for two unlisted owners with opposing owner policies across repeated root resets and serialization, both defaults, with unrelated sibling owner preserved. Expected 308; candidate CI pending. No native acceptance claimed.
