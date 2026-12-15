@@ -148,7 +148,18 @@ impl HierarchyRules{
                 known.insert(path.into(),selected);
             }
         }
-        if !known.is_empty(){self.paths.insert(id,known);}
+        // All retained paths now carry the same owner policy. An ancestor
+        // proves membership for every descendant, so redundant descendants
+        // need not consume the bounded path-rule budget.
+        let mut compact=std::collections::BTreeMap::new();
+        let mut paths:Vec<_>=known.into_iter().collect();
+        paths.sort_by_key(|(p,_)|remote(p).map(|(_,parts,_)|parts.len()).unwrap_or(usize::MAX));
+        for (p,value) in paths{
+            if !compact.keys().any(|ancestor:&String|path_within(&p,ancestor).unwrap_or(false)){
+                compact.insert(p,value);
+            }
+        }
+        if !compact.is_empty(){self.paths.insert(id,compact);}
         self.parents.insert(id,selected);
     }
     pub fn set_path(&mut self,id:u64,path:&str,selected:bool){
@@ -1246,6 +1257,30 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/explicit/new.mkv"),!selected);
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_owner_reset_compacts_redundant_membership_without_losing_siblings(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        rules.set_parent(7,Some("/media/TV/Show"),!selected);
+        rules.set_path(7,"/media/TV/Show/Season1",selected);
+        rules.set_path(7,"/media/TV/Show/Season2",selected);
+        rules.set_path(7,"/media/TV2/Show",selected);
+        rules.set_parent(7,Some("/media/TV/Show"),selected);
+        let known=rules.paths.get(&7).unwrap();
+        assert_eq!(known.len(),2);
+        assert_eq!(known.get("/media/TV/Show"),Some(&selected));
+        assert_eq!(known.get("/media/TV2/Show"),Some(&selected));
+        rules.validate().unwrap();
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        let mut rules:HierarchyRules=serde_json::from_slice(&bytes).unwrap();
+        rules.set_root("/media/TV/Show/Season1",!selected,&[]);
+        assert_eq!(rules.path_selected(7,"/media/TV/Show/Season1/new.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,"/media/TV/Show/Season2/new.mkv"),selected);
+        assert_eq!(rules.path_selected(7,"/media/TV2/Show/new.mkv"),selected);
         rules.validate().unwrap();
     }
 }
