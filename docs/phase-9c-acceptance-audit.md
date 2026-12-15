@@ -455,3 +455,7 @@ Parent 1758d598173b1c620b1c216d895bfe7170fb1c05 exact CI 49504305352/job 1524023
 ### Repeated root selection lifecycle — 2026-12-15
 
 Exact parent CI 49506978439/job 152411516240 at 6ddbe8283613303c275bcc355d4a62bd59c8ac82: 585215 actual log characters; 209 core +96 GUI +1 distinct account =306 PASS; POSIX/UNC/native loopback regressions, fixture cleanup, 350 notices and PUBLICATION_BLOCKED. Add repeated alternating root selection regression with unlisted owner and separate retained sibling exception. Candidate CI pending. Historical traceability remains incomplete; native acceptance deferred.
+
+### Repeated root reset association retention
+
+Exact failing parent 5d6fe7c6e9dede93b76726c438be61ee57bd10bd CI 49510718732/job 152424440133: 422509 actual log characters. Repeated root reset regression failed; retain proven owner/root association when explicit owner policy agrees with root reset, so opposite subsequent reset still knows owner. Existing alternating regression remains unchanged. Candidate CI pending; expected 307. No native acceptance.

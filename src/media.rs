@@ -100,7 +100,15 @@ impl HierarchyRules{
         });
         // Override surviving ancestor or owner policy at this root only.
         // Preserve owner-wide selection and unrelated sibling paths.
-        for id in covered{if self.path_selected(id,path)!=selected{self.paths.entry(id).or_default().insert(path.into(),selected);}}
+        for id in covered{
+            // Retain the proven owner/root association even when the
+            // explicit owner-wide policy currently agrees with the reset.
+            // Otherwise a subsequent opposite root selection cannot find
+            // this unlisted owner after the last path rule was pruned.
+            if self.parents.contains_key(&id)||self.path_selected(id,path)!=selected{
+                self.paths.entry(id).or_default().insert(path.into(),selected);
+            }
+        }
     }
     /// Compare effective owner path values against the root checkbox value.
     /// Include ancestor exceptions that cover the root, even for unlisted owners.
