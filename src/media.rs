@@ -1227,6 +1227,29 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
 }
 #[cfg(test)]
 #[test]
+fn hierarchy_redundant_path_choice_preserves_unc_identity_and_siblings(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        rules.set_parent(7,None,selected);
+        rules.set_path(7,r"\\server\share\TV\Show",!selected);
+        rules.set_path(7,r"\\server\share\TV2\Keep",!selected);
+        rules.set_path(7,r"\\server\other\TV\Keep",!selected);
+        rules.set_root(r"//SERVER/SHARE/tv",selected,&[]);
+        rules.set_path(7,r"\\server\share\TV",selected);
+        rules.validate().unwrap();
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        let mut rules:HierarchyRules=serde_json::from_slice(&bytes).unwrap();
+        rules.set_root(r"//server/share/TV",!selected,&[]);
+        assert_eq!(rules.path_selected(7,r"\\server\share\TV\Unloaded\file.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,r"\\server\share\TV2\file.mkv"),selected);
+        assert_eq!(rules.path_selected(7,r"\\server\share\TV2\Keep\file.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,r"\\server\other\TV\Keep\file.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,r"\\server\other\TV\file.mkv"),selected);
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
 fn hierarchy_root_reset_preserves_owner_association_after_redundant_path_choice(){
     for selected in [true,false]{
         let mut rules=HierarchyRules::new(!selected);
