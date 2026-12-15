@@ -1214,6 +1214,26 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
 }
 #[cfg(test)]
 #[test]
+fn hierarchy_root_reset_respects_posix_case_and_component_boundaries(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(selected);
+        rules.set_parent(7,None,!selected);
+        rules.set_path(7,"/media/TV/Show",selected);
+        rules.set_path(7,"/media/tv/Keep",selected);
+        rules.set_path(7,"/media/TV2/Keep",selected);
+        rules.set_root("/media/TV",selected,&[]);
+        assert_eq!(rules.path_selected(7,"/media/TV/New/file.mkv"),selected);
+        assert_eq!(rules.path_selected(7,"/media/tv/Keep/file.mkv"),selected);
+        assert_eq!(rules.path_selected(7,"/media/tv/Other/file.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,"/media/TV2/Keep/file.mkv"),selected);
+        assert_eq!(rules.path_selected(7,"/media/TV2/Other/file.mkv"),!selected);
+        rules.validate().unwrap();
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        assert_eq!(serde_json::from_slice::<HierarchyRules>(&bytes).unwrap(),rules);
+    }
+}
+#[cfg(test)]
+#[test]
 fn hierarchy_root_reset_respects_unc_component_boundaries(){
     for selected in [true,false]{
         let mut rules=HierarchyRules::new(selected);

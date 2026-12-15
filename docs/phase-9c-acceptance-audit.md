@@ -447,3 +447,7 @@ Parent 84783c80cb201a93a80bc7df19e9050342da8b90 exact CI 49490711041/job 1523564
 ### Native Windows loopback fixture correction — 2026-12-15
 
 Exact failing CI 49499632914/job 152386507502 at 88962b869e74e5f2489862d00912a3d4cdef028e: 422315 actual log characters; UNC regression passed, core 207 passed/1 failed/1 ignored; existing native_transport_gets_loopback_and_refuses_redirect fixture read failed at media_windows.rs:1008 with WSAEWOULDBLOCK 10035, worker join subsequently panicked. Listener is nonblocking for bounded accept; accepted Windows socket can inherit nonblocking mode. Explicitly restore blocking mode before bounded request read/write. Preserve all four sync/async success/redirect assertions, production transport unchanged. Last fully verified 304 PASS at 84783c8 CI 49490711041/job 152356430907. Corrective candidate expects 305, pending CI; no owner acceptance or publication.
+
+### POSIX root reset boundary coverage — 2026-12-15
+
+Parent 1758d598173b1c620b1c216d895bfe7170fb1c05 exact CI 49504305352/job 152402390007: 584992 actual log characters; 208 core +96 GUI +1 distinct account =305 PASS, zero failures, native loopback transport and UNC boundary regressions passed, fixture cleanup, 350 notices and PUBLICATION_BLOCKED. Add POSIX case-sensitive root reset boundary regression, both directions and serialization, including distinct TV/tv and TV2 siblings. Candidate CI pending; native acceptance not claimed.
