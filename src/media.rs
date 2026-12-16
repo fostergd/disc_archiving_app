@@ -205,11 +205,16 @@ impl HierarchyRules{
                     // Retain the closest differing ancestor, including a
                     // restoration of the default below a contrary exception.
                     let mut ordered=Vec::new();
-                    for (p,value) in rules.iter(){
-                        if !path_within(p,folder).unwrap_or(false){continue;}
-                        if let Ok((_,mut parts,fold))=remote(p){
-                            if fold{for part in &mut parts{*part=part.to_lowercase();}}
-                            ordered.push((parts,p.clone(),*value));
+                    // Parse the covering folder once and each candidate
+                    // once, rather than reparsing both for every rule.
+                    if let Ok((prefix,mut base,fold))=remote(folder){
+                        if fold{for part in &mut base{*part=part.to_lowercase();}}
+                        for (p,value) in rules.iter(){
+                            if let Ok((other,mut parts,other_fold))=remote(p){
+                                if prefix!=other||fold!=other_fold{continue;}
+                                if fold{for part in &mut parts{*part=part.to_lowercase();}}
+                                if parts.starts_with(&base){ordered.push((parts,p.clone(),*value));}
+                            }
                         }
                     }
                     ordered.sort();
@@ -1523,6 +1528,36 @@ fn hierarchy_listed_root_single_reset_matches_previous_two_pass_selection(){
             }
             let restored:HierarchyRules=serde_json::from_slice(&serde_json::to_vec(&rules).unwrap()).unwrap();
             assert_eq!(restored,expected);
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_covering_compaction_preserves_other_path_namespaces(){
+    for selected in [true,false]{
+        for (folder,alias,unrelated) in [
+            ("/media/TV","/media/TV",["/media/tv/First","/media/TV2/First","/Media/TV/First"]),
+            ("D:/Media","d:/MEDIA",["E:/Media/First","D:/Media2/First","/Media/First"]),
+            ("//Server/Share/TV","//server/share/tv",["//Server/Share2/TV/First","//Server2/Share/TV/First","//Server/Share/TV2/First"])]{
+            let first=format!("{alias}/First");
+            let root=format!("{folder}/Second");
+            let mut rules=HierarchyRules::new(!selected);
+            rules.set_parent(7,None,selected);
+            rules.set_path(7,&first,selected);
+            for p in unrelated{rules.set_path(7,p,selected);}
+            rules.set_listed_root(&root,selected,[(7,folder)]);
+            let paths=rules.paths.get(&7).unwrap();
+            assert_eq!(paths.len(),4);
+            assert_eq!(paths.get(folder),Some(&selected));
+            assert!(!paths.contains_key(&first));
+            for p in unrelated{assert_eq!(paths.get(p),Some(&selected));}
+            rules.validate().unwrap();
+            for p in unrelated{
+                rules.set_root(p,!selected,&[]);
+                assert_eq!(rules.path_selected(7,p),!selected);
+                assert_eq!(rules.path_selected(7,&first),selected);
+            }
+            rules.validate().unwrap();
         }
     }
 }
