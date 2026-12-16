@@ -163,9 +163,18 @@ fn unified_library_rows(library:&disc_archive::media_api::LibraryDiscovery,group
             if let Some(tree)=trees.get(&item.id){
                 // Suppress redundant ancestors above the API parent path. If a file
                 // is outside that path, preserve its full branch under its actual ID.
-                let visible=visible_media_rows_by(tree,|path|owner_path_collapsed(path_collapsed,item.id,path));
                 let depths=item.path.as_deref().and_then(|p|disc_archive::media::relative_media_depths(p,tree.iter().map(|(path,_)|path.as_str())).ok());
                 let under_parent=depths.as_ref().is_some_and(|depths|tree.iter().zip(depths).all(|((_,is_dir),depth)|*is_dir||depth.is_some()));
+                // A previously visible ancestor can become hidden when a
+                // refreshed branch moves entirely under its advertised owner.
+                // Hidden ancestors must not suppress visible descendants.
+                let visible=visible_media_rows_by(tree,|path|{
+                    if under_parent&&item.path.as_deref().is_some_and(|folder|
+                        disc_archive::media::path_within(folder,path).unwrap_or(false)){
+                        return false;
+                    }
+                    owner_path_collapsed(path_collapsed,item.id,path)
+                });
                 for (row,depth) in visible{
                     let depth=if under_parent{
                         match depths.as_ref().and_then(|v|v[row]){
@@ -1247,7 +1256,9 @@ impl Studio{
                                 else if view.identity_changed{"Connection or mappings changed; previous inventory is not a matching baseline.".into()}
                                 else if let Some(s)=&view.snapshot{format!("Saved review: {} {} (API {}), {} file records",s.review.version.application,s.review.version.version,s.review.version.api,s.review.files.len())}
                                 else{"No saved inventory for this connection.".into()};
-                            self.media_tree_rows=if view.stale||view.identity_changed{vec![]}else{view.snapshot.as_ref().map(|s|media_scope_rows(&s.review.files)).unwrap_or_default()};self.media_tree_collapsed.clear();self.media_owner_path_collapsed.clear();self.media_tree_visible=visible_media_rows(&self.media_tree_rows,&self.media_tree_collapsed);self.media_result=view.snapshot;self.media_result_page=0;self.media_observation_id=view.snapshot_id;self.media_unresolved=view.unresolved;self.media_history=view.historical;self.media_audit=view.audit;self.media_audit_page=0;self.media_version_review=None;self.media_version_proposal=None;self.media_version_confirm=false;self.media_selected.clear();self.media_show_ack=false;self.media_change_page=0;self.media_match=None;self.media_proposal=None;self.media_apply_confirm=false;self.media_ack_confirm=false;
+                            self.media_tree_rows=if view.stale||view.identity_changed{vec![]}else{view.snapshot.as_ref().map(|s|media_scope_rows(&s.review.files)).unwrap_or_default()};// A review snapshot replaces only the flat review tree.
+                            // Keep the independent library expansion state intact.
+                            self.media_tree_collapsed.clear();self.media_tree_visible=visible_media_rows(&self.media_tree_rows,&self.media_tree_collapsed);self.media_result=view.snapshot;self.media_result_page=0;self.media_observation_id=view.snapshot_id;self.media_unresolved=view.unresolved;self.media_history=view.historical;self.media_audit=view.audit;self.media_audit_page=0;self.media_version_review=None;self.media_version_proposal=None;self.media_version_confirm=false;self.media_selected.clear();self.media_show_ack=false;self.media_change_page=0;self.media_match=None;self.media_proposal=None;self.media_apply_confirm=false;self.media_ack_confirm=false;
                         }
                         Ok(MediaActionResult::Match(report))=>{self.media_match=Some(report);self.media_result_status="Selected checksum review stored; no archive decision applied".into();}
                         Ok(MediaActionResult::MediaProposal(proposal))=>{self.media_proposal=Some(proposal);self.media_apply_confirm=false;self.media_result_status="Review proposed new disc assignment; no plan change yet".into();}
@@ -7238,6 +7249,24 @@ fn expanded_tree_has_stable_depth_and_collapses_exact_subtree(){
     println!("MEDIA_TREE_MEASUREMENT rows={} elapsed_ms={}",visible.len(),start.elapsed().as_millis());
 }
 
+#[cfg(test)]
+#[test]
+fn unified_tree_hidden_ancestor_collapse_cannot_hide_owner_descendants(){
+    use disc_archive::media_api::{LibraryDiscovery,LibraryItem,Version};
+    let library=LibraryDiscovery{version:Version{application:"Sonarr".into(),version:"4.0.0".into(),api:"v3".into()},roots:vec!["/tv".into()],parents:vec![LibraryItem{id:1,path:Some("/tv/show".into()),title:"Show".into()}]};
+    let groups=vec![vec![0],vec![]];
+    let mixed=build_parent_trees(vec![(1,"/tv/show/Season/one.mkv".into()),(1,"/tv/other/two.mkv".into())]).unwrap();
+    let inside=build_parent_trees(vec![(1,"/tv/show/Season/one.mkv".into())]).unwrap();
+    let mut collapsed=OwnerPathCollapse::default();
+    toggle_owner_path(&mut collapsed,1,"/tv");
+    assert_eq!(unified_library_rows(&library,&groups,&mixed,&Default::default(),&Default::default(),&collapsed).len(),3);
+    let visible=unified_library_rows(&library,&groups,&inside,&Default::default(),&Default::default(),&collapsed);
+    assert_eq!(visible.len(),4);
+    toggle_owner_path(&mut collapsed,1,"/tv/show");
+    assert_eq!(unified_library_rows(&library,&groups,&inside,&Default::default(),&Default::default(),&collapsed).len(),4);
+    toggle_owner_path(&mut collapsed,1,"/tv/show/Season");
+    assert_eq!(unified_library_rows(&library,&groups,&inside,&Default::default(),&Default::default(),&collapsed).len(),3);
+}
 #[cfg(test)]
 #[test]
 fn unified_tree_shared_directory_expansion_is_owner_specific(){
