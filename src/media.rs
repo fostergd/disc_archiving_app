@@ -179,8 +179,10 @@ impl HierarchyRules{
     /// Evaluate a root's listed owners without repeatedly resolving the
     /// same root selection or parsing its path for each advertised folder.
     pub fn root_has_listed_owner_exceptions<'a>(&self,root:&str,owners:impl IntoIterator<Item=(u64,&'a str)>)->bool{
+        self.root_has_listed_owner_exceptions_at(root,self.root_selected(root),owners)
+    }
+    fn root_has_listed_owner_exceptions_at<'a>(&self,root:&str,effective:bool,owners:impl IntoIterator<Item=(u64,&'a str)>)->bool{
         let Ok((prefix,parts,fold))=remote(root) else{return false;};
-        let effective=self.root_selected(root);
         owners.into_iter().any(|(id,folder)|{
             let Ok((other,components,other_fold))=remote(folder) else{return false;};
             prefix==other&&fold==other_fold&&parts.len()<=components.len()&&
@@ -189,7 +191,17 @@ impl HierarchyRules{
         })
     }
     pub fn root_has_path_exceptions(&self,path:&str)->bool{
-        let effective=self.root_selected(path);
+        self.root_has_path_exceptions_at(path,self.root_selected(path))
+    }
+    /// Shared root checkbox evaluation for both library tree views.
+    pub fn root_checkbox_state<'a>(&self,root:&str,owners:impl IntoIterator<Item=(u64,&'a str)>)->(bool,bool){
+        let effective=self.root_selected(root);
+        let partial=self.root_has_path_exceptions_at(root,effective)||
+            self.roots.iter().any(|(p,v)|*v!=effective&&path_within(p,root).unwrap_or(false))||
+            self.root_has_listed_owner_exceptions_at(root,effective,owners);
+        (effective,partial)
+    }
+    fn root_has_path_exceptions_at(&self,path:&str,effective:bool)->bool{
         self.paths.iter().any(|(&id,rules)|{
             // Exact validated descendant rules already determine their
             // own effective values. Only covering ancestors require a
@@ -1342,6 +1354,36 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/explicit/new.mkv"),!selected);
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_shared_root_checkbox_state_covers_all_exception_sources(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(selected);
+        let owners=[(7,"/media/TV/Show"),(8,"/media/TV2/Show")];
+        let check=|rules:&HierarchyRules,root:&str|{
+            let effective=rules.root_selected(root);
+            let partial=rules.root_has_path_exceptions(root)||
+                rules.roots.iter().any(|(p,v)|*v!=effective&&path_within(p,root).unwrap_or(false))||
+                owners.iter().any(|(id,p)|rules.root_has_listed_owner_exception(*id,p,root));
+            assert_eq!(rules.root_checkbox_state(root,owners.iter().copied()),(effective,partial));
+            (effective,partial)
+        };
+        assert_eq!(check(&rules,"/media/TV"),(selected,false));
+        rules.set_root("/media/TV/Season",!selected,&[]);
+        assert_eq!(check(&rules,"/media/TV"),(selected,true));
+        rules.set_root("/media/TV",selected,&[]);
+        assert_eq!(check(&rules,"/media/TV"),(selected,false));
+        rules.set_path(9,"/media/TV/Unloaded",!selected);
+        assert_eq!(check(&rules,"/media/TV"),(selected,true));
+        rules.set_root("/media/TV",selected,&[]);
+        rules.set_parent(7,None,!selected);
+        assert_eq!(check(&rules,"/media/TV"),(selected,true));
+        assert_eq!(check(&rules,"/media/TV2"),(selected,false));
+        rules.set_path(7,"/media/TV/Show",selected);
+        assert_eq!(check(&rules,"/media/TV"),(selected,false));
         rules.validate().unwrap();
     }
 }
