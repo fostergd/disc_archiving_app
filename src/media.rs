@@ -56,10 +56,13 @@ impl HierarchyRules{
         rules.validate().ok()?;Some(rules)
     }
     fn nearest(rules:&std::collections::BTreeMap<String,bool>,path:&str,default:bool)->bool{
+        Self::nearest_override(rules,path).unwrap_or(default)
+    }
+    fn nearest_override(rules:&std::collections::BTreeMap<String,bool>,path:&str)->Option<bool>{
         // Parse the lookup target once, including for large disjoint rule
         // collections. Preserve longest-component matching and the existing
         // last-key tie behavior for any duplicate normalized paths.
-        let Ok((prefix,parts,fold))=remote(path) else{return default;};
+        let Ok((prefix,parts,fold))=remote(path) else{return None;};
         let mut best:Option<(usize,bool)>=None;
         for (p,value) in rules{
             let Ok((other,components,other_fold))=remote(p) else{continue;};
@@ -69,7 +72,7 @@ impl HierarchyRules{
                 if best.map_or(true,|(previous,_)|depth>=previous){best=Some((depth,*value));}
             }
         }
-        best.map(|(_,value)|value).unwrap_or(default)
+        best.map(|(_,value)|value)
     }
     pub fn root_selected(&self,path:&str)->bool{Self::nearest(&self.roots,path,self.all)}
     pub fn parent_selected(&self,id:u64,path:Option<&str>)->bool{self.parents.get(&id).copied().unwrap_or_else(||path.map(|p|self.root_selected(p)).unwrap_or(self.all))}
@@ -80,8 +83,12 @@ impl HierarchyRules{
         self.parents.get(&id).copied().unwrap_or_else(||self.all||self.roots.values().any(|v|*v))
     }
     pub fn path_selected(&self,id:u64,path:&str)->bool{
-        let parent=self.parent_selected(id,Some(path));
-        self.paths.get(&id).map(|rules|Self::nearest(rules,path,parent)).unwrap_or(parent)
+        // Explicit owner path policy has precedence over the inherited
+        // root default. Avoid scanning root rules when a path rule matches.
+        if let Some(rules)=self.paths.get(&id){
+            if let Some(value)=Self::nearest_override(rules,path){return value;}
+        }
+        self.parent_selected(id,Some(path))
     }
     /// Effective mixed state of an owner, including unloaded descendants.
     pub fn parent_partial(&self,id:u64,path:Option<&str>)->bool{
@@ -1312,6 +1319,34 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/explicit/new.mkv"),!selected);
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_path_override_short_circuit_preserves_inheritance_and_precedence(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        for n in 0..256{
+            rules.set_root(&format!("/media/Show{n:04}"),selected,&[]);
+        }
+        rules.set_path(7,"/media/Show0001",!selected);
+        rules.set_path(7,"/media/Show0001/Season",selected);
+        rules.set_parent(8,None,!selected);
+        rules.set_path(8,"/media/Show0001/Season",selected);
+        for id in [7,8,9]{
+            for path in ["/media/Show0001/file.mkv","/media/Show0001/Season/file.mkv",
+                "/media/Show0002/file.mkv","/media/show0001/file.mkv","/outside/file.mkv",
+                "relative/invalid","//server/share/TV/file.mkv"]{
+                let parent=rules.parent_selected(id,Some(path));
+                let expected=rules.paths.get(&id).map(|paths|
+                    HierarchyRules::nearest(paths,path,parent)).unwrap_or(parent);
+                assert_eq!(rules.path_selected(id,path),expected,"{id}: {path}");
+            }
+        }
+        assert_eq!(rules.path_selected(7,"/media/Show0001/file.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,"/media/Show0001/Season/file.mkv"),selected);
+        assert_eq!(rules.path_selected(9,"/media/Show0001/file.mkv"),selected);
         rules.validate().unwrap();
     }
 }
