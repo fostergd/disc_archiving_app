@@ -116,7 +116,12 @@ impl HierarchyRules{
             // explicit owner-wide policy currently agrees with the reset.
             // Otherwise a subsequent opposite root selection cannot find
             // this unlisted owner after the last path rule was pruned.
-            if self.parents.contains_key(&id)||self.path_selected(id,path)!=selected{
+            // A surviving strict ancestor already proves membership.
+            // Do not accumulate a redundant rule for every root reset
+            // that agrees with that ancestor's effective selection.
+            let covering=self.paths.get(&id).is_some_and(|rules|rules.keys().any(|p|
+                path_within(path,p).unwrap_or(false)&&!same_root(path,p).unwrap_or(false)));
+            if (self.parents.contains_key(&id)&&!covering)||self.path_selected(id,path)!=selected{
                 self.paths.entry(id).or_default().insert(path.into(),selected);
             }
         }
@@ -1278,6 +1283,32 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/explicit/new.mkv"),!selected);
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_redundant_root_resets_reuse_covering_owner_membership(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        rules.set_parent(7,Some("/media/TV/Show"),selected);
+        rules.set_path(7,"/media/TV2/Show",selected);
+        for n in 0..128{
+            rules.set_root(&format!("/media/TV/Show/Season{n}"),selected,&[]);
+        }
+        assert_eq!(rules.paths.get(&7).unwrap().len(),2);
+        rules.set_root("/media/TV/Show/Season1",!selected,&[]);
+        assert_eq!(rules.paths.get(&7).unwrap().len(),3);
+        assert_eq!(rules.path_selected(7,"/media/TV/Show/Season1/file.mkv"),!selected);
+        rules.set_root("/media/TV/Show/Season1",selected,&[]);
+        assert_eq!(rules.paths.get(&7).unwrap().len(),2);
+        rules.validate().unwrap();
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        let mut rules:HierarchyRules=serde_json::from_slice(&bytes).unwrap();
+        rules.set_root("/media/TV/Show/Season1",!selected,&[]);
+        assert_eq!(rules.path_selected(7,"/media/TV/Show/Season1/file.mkv"),!selected);
+        assert_eq!(rules.path_selected(7,"/media/TV/Show/Season2/file.mkv"),selected);
+        assert_eq!(rules.path_selected(7,"/media/TV2/Show/file.mkv"),selected);
         rules.validate().unwrap();
     }
 }
