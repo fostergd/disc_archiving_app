@@ -279,15 +279,22 @@ impl HierarchyRules{
         (effective,partial)
     }
     fn root_has_path_exceptions_at(&self,path:&str,effective:bool)->bool{
-        self.paths.iter().any(|(&id,rules)|{
-            // Exact validated descendant rules already determine their
-            // own effective values. Only covering ancestors require a
-            // lookup at the root, and that lookup is needed once per owner.
-            if rules.iter().any(|(p,value)|*value!=effective&&path_within(p,path).unwrap_or(false)){
-                return true;
+        let Ok((prefix,parts,fold))=remote(path) else{return false;};
+        self.paths.values().any(|rules|{
+            // Resolve both overlap directions in one pass. Exact descendant
+            // values win at their own node; the deepest covering rule wins
+            // at the root. Keep the existing last-key tie behavior.
+            let mut covering:Option<(usize,bool)>=None;
+            for (p,value) in rules{
+                let Ok((other,components,other_fold))=remote(p) else{continue;};
+                if prefix!=other||fold!=other_fold||
+                    !parts.iter().zip(&components).all(|(a,b)|equal(a,b,fold)){continue;}
+                if components.len()>=parts.len()&&*value!=effective{return true;}
+                if components.len()<=parts.len()&&covering.map_or(true,|(depth,_)|components.len()>=depth){
+                    covering=Some((components.len(),*value));
+                }
             }
-            rules.keys().any(|p|path_within(path,p).unwrap_or(false))&&
-                self.path_selected(id,path)!=effective
+            covering.is_some_and(|(_,value)|value!=effective)
         })
     }
     pub fn set_parent(&mut self,id:u64,path:Option<&str>,selected:bool){
@@ -1537,6 +1544,43 @@ fn hierarchy_listed_root_single_reset_matches_previous_two_pass_selection(){
             }
             let restored:HierarchyRules=serde_json::from_slice(&serde_json::to_vec(&rules).unwrap()).unwrap();
             assert_eq!(restored,expected);
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_root_mixed_state_single_pass_matches_reference(){
+    for selected in [true,false]{
+        for (folder,alias,other) in [
+            ("/media/TV","/media/TV","/media/tv"),
+            ("D:/Media","d:/MEDIA","E:/Media"),
+            ("//Server/Share/TV","//server/share/tv","//Server/Share2/TV")]{
+            let child=format!("{alias}/Child");
+            let inner=format!("{child}/Inner");
+            let sibling=format!("{folder}2/Child");
+            let outside=format!("{other}/Child");
+            let mut rules=HierarchyRules::new(selected);
+            rules.set_parent(7,None,selected);
+            rules.set_path(7,folder,!selected);
+            rules.set_path(7,&child,selected);
+            rules.set_path(7,&inner,!selected);
+            rules.set_path(8,&outside,!selected);
+            rules.set_path(9,&sibling,!selected);
+            rules.set_root(&inner,!selected,&[]);
+            for _ in 0..2{
+                for p in [folder,alias,child.as_str(),inner.as_str(),sibling.as_str(),outside.as_str(),other,"relative"]{
+                    for effective in [true,false]{
+                        let reference=rules.paths.iter().any(|(&id,paths)|{
+                            paths.iter().any(|(candidate,value)|*value!=effective&&path_within(candidate,p).unwrap_or(false))||
+                            (paths.keys().any(|candidate|path_within(p,candidate).unwrap_or(false))&&rules.path_selected(id,p)!=effective)
+                        });
+                        assert_eq!(rules.root_has_path_exceptions_at(p,effective),reference);
+                    }
+                }
+                rules.set_root(&child,selected,&[]);
+                rules.set_path(8,folder,!selected);
+            }
+            rules.validate().unwrap();
         }
     }
 }
