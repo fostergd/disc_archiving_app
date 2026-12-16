@@ -72,20 +72,25 @@ fn media_scope_rows(files:&[disc_archive::media_api::MediaFile])->Vec<(String,bo
     media_path_rows(files.iter().map(|f|f.remote_path.as_str()))
 }
 fn media_path_rows<'a>(paths:impl IntoIterator<Item=&'a str>)->Vec<(String,bool)>{
-    let mut rows=std::collections::BTreeMap::new();
+    // Index rows by backend-compatible identity, but retain display spelling.
+    // Equivalent Windows directory names must not create parallel branches.
+    let mut rows=std::collections::BTreeMap::<String,(String,bool)>::new();
     for path in paths{
         let path=path.replace('\\',"/");
-        rows.insert(path.clone(),false);
+        let key=owner_expansion_key(&path);
+        rows.entry(key).and_modify(|entry|entry.1=false).or_insert((path.clone(),false));
         let mut current=path.as_str();
         while let Some((parent,_))=current.rsplit_once('/'){
             if parent.is_empty()||parent.ends_with(':')||(parent.starts_with("//")&&parent[2..].split('/').count()<2){break;}
-            rows.entry(parent.to_owned()).or_insert(true);
+            rows.entry(owner_expansion_key(parent)).or_insert_with(||(parent.to_owned(),true));
             current=parent;
         }
         // Avoid unbounded GUI row allocation; an over-limit view is not a complete selection.
         if rows.len()>500_000{return vec![];}
     }
-    rows.into_iter().collect()
+    let mut rows:Vec<_>=rows.into_values().collect();
+    rows.sort_by(|a,b|a.0.cmp(&b.0));
+    rows
 }
 /// Compute display order only on load/expand changes, never once per frame.
 /// Exact parent strings avoid prefix collisions such as Season 1 vs Season 10.
@@ -93,10 +98,10 @@ fn visible_media_rows(rows:&[(String,bool)],collapsed:&std::collections::BTreeSe
     visible_media_rows_by(rows,|path|collapsed.contains(path))
 }
 fn visible_media_rows_by(rows:&[(String,bool)],is_collapsed:impl Fn(&str)->bool)->Vec<(usize,usize)>{
-    let index:std::collections::HashMap<&str,usize>=rows.iter().enumerate().map(|(i,(p,_))|(p.as_str(),i)).collect();
+    let index:std::collections::HashMap<String,usize>=rows.iter().enumerate().map(|(i,(p,_))|(owner_expansion_key(p),i)).collect();
     let mut children:Vec<Vec<usize>>=vec![vec![];rows.len()];let mut roots=vec![];
     for (i,(path,_)) in rows.iter().enumerate(){
-        if let Some(parent)=path.rsplit_once('/').and_then(|(p,_)|index.get(p)).copied(){children[parent].push(i);}else{roots.push(i);}
+        if let Some(parent)=path.rsplit_once('/').and_then(|(p,_)|index.get(&owner_expansion_key(p))).copied(){children[parent].push(i);}else{roots.push(i);}
     }
     let mut stack:Vec<(usize,usize)>=roots.into_iter().rev().map(|i|(i,0)).collect();
     let mut visible=vec![];
@@ -7259,6 +7264,23 @@ fn expanded_tree_has_stable_depth_and_collapses_exact_subtree(){
     println!("MEDIA_TREE_MEASUREMENT rows={} elapsed_ms={}",visible.len(),start.elapsed().as_millis());
 }
 
+#[cfg(test)]
+#[test]
+fn media_tree_coalesces_windows_directory_aliases_without_merging_posix_case(){
+    let rows=media_path_rows(["D:/TV/Show/Season/one.mkv","d:/tv/show/season/two.mkv",
+        "d:/TV/SHOW/SEASON/ONE.MKV","/tv/Show/one.mkv","/tv/show/two.mkv"]);
+    let key=|p:&str|owner_expansion_key(p);
+    assert_eq!(rows.iter().filter(|(p,d)|*d&&key(p)=="d:/tv/show/season").count(),1);
+    assert_eq!(rows.iter().filter(|(p,d)|!*d&&key(p)=="d:/tv/show/season/one.mkv").count(),1);
+    assert!(rows.iter().any(|(p,d)|*d&&p=="/tv/Show"));
+    assert!(rows.iter().any(|(p,d)|*d&&p=="/tv/show"));
+    let visible=visible_media_rows_by(&rows,|p|key(p)=="d:/tv/show/season");
+    assert!(!visible.iter().any(|(i,_)|!rows[*i].1&&key(&rows[*i].0).starts_with("d:/tv/")));
+    assert_eq!(visible.iter().filter(|(i,_)|!rows[*i].1&&rows[*i].0.starts_with("/tv/")).count(),2);
+    let unc=media_path_rows(["//SERVER/Share/TV/one.mkv","//server/share/tv/two.mkv"]);
+    assert_eq!(unc.iter().filter(|(_,d)|*d).count(),2);
+    assert_eq!(visible_media_rows_by(&unc,|p|key(p)=="//server/share/tv").len(),2);
+}
 #[cfg(test)]
 #[test]
 fn unified_tree_expansion_survives_windows_alias_refresh_without_posix_case_coupling(){
