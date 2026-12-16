@@ -300,8 +300,7 @@ impl InlineTree{
                             if ui.add_enabled(loaded||can_browse,egui::Button::new(if !loaded||self.parents.contains(&item.id){">"}else{"v"}).small()).clicked(){
                                 if !loaded{branch_request=Some(item.id);}else{if !self.parents.remove(&item.id){self.parents.insert(item.id);}rebuild=true;}
                             }
-                            let effective=rules.parent_selected(item.id,item.path.as_deref());
-                            let partial=rules.parent_partial(item.id,item.path.as_deref());
+                            let (effective,partial)=rules.parent_checkbox_state(item.id,item.path.as_deref());
                             let mut checked=effective&&!partial;
                             let label=picker_label(ui,&item.title,32.);let response=ui.add(egui::Checkbox::new(&mut checked,label).indeterminate(partial)).on_hover_text(&item.title);
                             if response.changed(){changed=true;rules.set_parent(item.id,item.path.as_deref(),checked);}
@@ -310,7 +309,7 @@ impl InlineTree{
                         LibraryTreeRow::Path{parent,row,depth}=>{
                             let(path,directory)=&self.trees[&parent][row];ui.add_space(((40+depth.min(24)*16) as f32).min(ui.available_width()/3.));
                             if *directory{if ui.small_button(if self.paths.contains(path){">"}else{"v"}).clicked(){if !self.paths.remove(path){self.paths.insert(path.clone());}rebuild=true;}}else{ui.add_space(20.);}
-                            let partial=rules.path_partial(parent,path);let mut checked=rules.path_selected(parent,path)&&!partial;
+                            let (effective,partial)=rules.path_checkbox_state(parent,path);let mut checked=effective&&!partial;
                             let name=path.rsplit('/').next().unwrap_or(path);
                             let label=picker_label(ui,name,32.);let response=ui.add(egui::Checkbox::new(&mut checked,label).indeterminate(partial)).on_hover_text(path);
                             if response.changed(){changed=true;rules.set_path(parent,path,checked);}
@@ -3402,8 +3401,7 @@ impl Studio{
                             if ui.add_enabled(loaded||(!self.dirty&&self.worker.is_none()),egui::Button::new(if !loaded||self.media_parent_collapsed.contains(&item.id){">"}else{"v"}).small()).clicked(){
                                 if !loaded{*branch_request=Some(item.id);}else{if !self.media_parent_collapsed.remove(&item.id){self.media_parent_collapsed.insert(item.id);}rebuild=true;}
                             }
-                            let effective=rules.parent_selected(item.id,item.path.as_deref());
-                            let partial=rules.parent_partial(item.id,item.path.as_deref());
+                            let (effective,partial)=rules.parent_checkbox_state(item.id,item.path.as_deref());
                             let mut checked=effective&&!partial;
                             let response=ui.add(egui::Checkbox::new(&mut checked,&item.title).indeterminate(partial));
                             if response.changed(){rules.set_parent(item.id,item.path.as_deref(),checked);}
@@ -3412,7 +3410,7 @@ impl Studio{
                         LibraryTreeRow::Path{parent,row,depth}=>{
                             let(path,directory)=&self.media_parent_trees[&parent][row];ui.add_space((40+depth.min(24)*16) as f32);
                             if *directory{if ui.small_button(if self.media_tree_collapsed.contains(path){">"}else{"v"}).clicked(){if !self.media_tree_collapsed.remove(path){self.media_tree_collapsed.insert(path.clone());}rebuild=true;}}else{ui.add_space(20.);}
-                            let partial=rules.path_partial(parent,path);let mut checked=rules.path_selected(parent,path)&&!partial;
+                            let (effective,partial)=rules.path_checkbox_state(parent,path);let mut checked=effective&&!partial;
                             let name=path.rsplit('/').next().unwrap_or(path);
                             let response=ui.add(egui::Checkbox::new(&mut checked,name).indeterminate(partial));
                             if response.changed(){rules.set_path(parent,path,checked);}

@@ -92,7 +92,13 @@ impl HierarchyRules{
     }
     /// Effective mixed state of an owner, including unloaded descendants.
     pub fn parent_partial(&self,id:u64,path:Option<&str>)->bool{
+        self.parent_checkbox_state(id,path).1
+    }
+    pub fn parent_checkbox_state(&self,id:u64,path:Option<&str>)->(bool,bool){
         let effective=self.parent_selected(id,path);
+        (effective,self.parent_partial_at(id,path,effective))
+    }
+    fn parent_partial_at(&self,id:u64,path:Option<&str>,effective:bool)->bool{
         let differs=|p:&str|self.path_selected(id,p)!=effective;
         // Each stored path is an exact match and therefore wins over
         // its ancestors. Validated rules cannot contain equivalent aliases.
@@ -104,7 +110,13 @@ impl HierarchyRules{
             path_within(p,folder).unwrap_or(false)&&differs(p)))
     }
     pub fn path_partial(&self,id:u64,path:&str)->bool{
+        self.path_checkbox_state(id,path).1
+    }
+    pub fn path_checkbox_state(&self,id:u64,path:&str)->(bool,bool){
         let effective=self.path_selected(id,path);
+        (effective,self.path_partial_at(id,path,effective))
+    }
+    fn path_partial_at(&self,id:u64,path:&str,effective:bool)->bool{
         // Only effective descendant changes count as mixed. A root rule
         // can be completely masked by a more specific per-parent path rule,
         // including a rule at this very node.
@@ -1355,6 +1367,33 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
         rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_shared_owner_and_path_checkbox_states_preserve_mixed_inheritance(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(selected);
+        rules.set_root("/media/TV/Season",!selected,&[]);
+        assert_eq!(rules.parent_checkbox_state(7,Some("/media/TV")),(selected,true));
+        assert_eq!(rules.path_checkbox_state(7,"/media/TV"),(selected,true));
+        rules.set_path(7,"/media/TV",selected);
+        assert_eq!(rules.parent_checkbox_state(7,Some("/media/TV")),(selected,false));
+        assert_eq!(rules.path_checkbox_state(7,"/media/TV"),(selected,false));
+        rules.set_path(7,"/media/TV/Season/Extra",!selected);
+        assert_eq!(rules.parent_checkbox_state(7,Some("/media/TV")),(selected,true));
+        assert_eq!(rules.path_checkbox_state(7,"/media/TV/Season"),(selected,true));
+        assert_eq!(rules.path_checkbox_state(7,"/media/TV2"),(selected,false));
+        assert_eq!(rules.path_checkbox_state(8,"/media/TV/Season"),(!selected,false));
+        rules.set_parent(7,Some("/media/TV"),!selected);
+        assert_eq!(rules.parent_checkbox_state(7,Some("/media/TV")),(!selected,false));
+        assert_eq!(rules.path_checkbox_state(7,"/media/TV"),(!selected,false));
+        assert_eq!(rules.parent_checkbox_state(7,None),(!selected,false));
+        rules.validate().unwrap();
+        let bytes=serde_json::to_vec(&rules).unwrap();
+        let restored:HierarchyRules=serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored.parent_checkbox_state(7,Some("/media/TV")),(!selected,false));
+        assert_eq!(restored.path_checkbox_state(7,"/media/TV"),(!selected,false));
     }
 }
 #[cfg(test)]
