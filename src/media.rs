@@ -120,7 +120,16 @@ impl HierarchyRules{
         // Only effective descendant changes count as mixed. A root rule
         // can be completely masked by a more specific per-parent path rule,
         // including a rule at this very node.
-        let strict_descendant=|p:&str|path_within(p,path).unwrap_or(false)&&!same_root(p,path).unwrap_or(false);
+        // Parse the visible folder only once. Mixed-state evaluation is
+        // invoked for every visible folder in both selection interfaces.
+        let Ok((prefix,mut parts,fold))=remote(path) else{return false;};
+        if fold{for part in &mut parts{*part=part.to_lowercase();}}
+        let strict_descendant=|p:&str|{
+            let Ok((other,mut components,other_fold))=remote(p) else{return false;};
+            if prefix!=other||fold!=other_fold||parts.len()>=components.len(){return false;}
+            if fold{for part in &mut components{*part=part.to_lowercase();}}
+            components.starts_with(&parts)
+        };
         // Validated owner paths have unique normalized identity, so their
         // exact stored values win without another full owner-rule lookup.
         self.paths.get(&id).is_some_and(|rules|rules.iter().any(|(p,value)|
@@ -1528,6 +1537,45 @@ fn hierarchy_listed_root_single_reset_matches_previous_two_pass_selection(){
             }
             let restored:HierarchyRules=serde_json::from_slice(&serde_json::to_vec(&rules).unwrap()).unwrap();
             assert_eq!(restored,expected);
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_path_mixed_state_matches_component_reference(){
+    for selected in [true,false]{
+        for (folder,alias,other) in [
+            ("/media/TV","/media/TV","/media/tv"),
+            ("D:/Media","d:/MEDIA","E:/Media"),
+            ("//Server/Share/TV","//server/share/tv","//Server/Share2/TV")]{
+            let child=format!("{alias}/Child");
+            let inner=format!("{child}/Inner");
+            let sibling=format!("{folder}2/Child");
+            let outside=format!("{other}/Child");
+            let mut rules=HierarchyRules::new(selected);
+            rules.set_root(&child,!selected,&[]);
+            rules.set_root(&inner,selected,&[]);
+            rules.set_root(&outside,!selected,&[]);
+            rules.set_path(7,&inner,!selected);
+            rules.set_parent(8,None,selected);
+            rules.set_path(8,&child,!selected);
+            rules.set_path(8,&inner,selected);
+            rules.set_path(8,&sibling,!selected);
+            rules.set_path(8,&outside,!selected);
+            for _ in 0..2{
+                for id in [7,8,9]{
+                    for p in [folder,alias,child.as_str(),inner.as_str(),sibling.as_str(),outside.as_str(),other,"relative"]{
+                        let effective=rules.path_selected(id,p);
+                        let strict=|candidate:&str|path_within(candidate,p).unwrap_or(false)&&!same_root(candidate,p).unwrap_or(false);
+                        let reference=rules.paths.get(&id).is_some_and(|paths|paths.iter().any(|(p,v)|*v!=effective&&strict(p)))||
+                            (!rules.parents.contains_key(&id)&&rules.roots.keys().any(|p|strict(p)&&rules.path_selected(id,p)!=effective));
+                        assert_eq!(rules.path_checkbox_state(id,p),(effective,reference));
+                    }
+                }
+                rules.set_path(7,folder,selected);
+                rules.set_path(8,folder,selected);
+            }
+            rules.validate().unwrap();
         }
     }
 }
