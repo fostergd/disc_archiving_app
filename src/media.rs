@@ -199,7 +199,31 @@ impl HierarchyRules{
                 let known=self.paths.get(&id).is_some_and(|rules|
                     rules.keys().any(|p|path_within(folder,p).unwrap_or(false)));
                 if !known{
-                    self.paths.entry(id).or_default().insert(folder.to_owned(),default);
+                    let rules=self.paths.entry(id).or_default();
+                    rules.insert(folder.to_owned(),default);
+                    // Compact only the newly proven covering subtree.
+                    // Retain the closest differing ancestor, including a
+                    // restoration of the default below a contrary exception.
+                    let mut ordered=Vec::new();
+                    for (p,value) in rules.iter(){
+                        if !path_within(p,folder).unwrap_or(false){continue;}
+                        if let Ok((_,mut parts,fold))=remote(p){
+                            if fold{for part in &mut parts{*part=part.to_lowercase();}}
+                            ordered.push((parts,p.clone(),*value));
+                        }
+                    }
+                    ordered.sort();
+                    let mut ancestors:Vec<(Vec<String>,bool)>=Vec::new();
+                    for (parts,p,value) in ordered{
+                        while ancestors.last().is_some_and(|(base,_)|!parts.starts_with(base)){
+                            ancestors.pop();
+                        }
+                        if ancestors.last().is_some_and(|(base,v)|base.len()<parts.len()&&*v==value){
+                            rules.remove(&p);
+                        }else{
+                            ancestors.push((parts,value));
+                        }
+                    }
                 }
             }
         }
@@ -1499,6 +1523,51 @@ fn hierarchy_listed_root_single_reset_matches_previous_two_pass_selection(){
             }
             let restored:HierarchyRules=serde_json::from_slice(&serde_json::to_vec(&rules).unwrap()).unwrap();
             assert_eq!(restored,expected);
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_new_covering_membership_compacts_only_redundant_descendants(){
+    for selected in [true,false]{
+        for (folder,alias,other) in [("/media/TV","/media/TV","/media/TV2"),
+            ("D:/Media","d:/MEDIA","D:/Media2"),
+            ("//SERVER/Share/TV","//server/share/tv","//server/share/TV2")]{
+            let first=format!("{alias}/First");
+            let second=format!("{alias}/Second");
+            let contrary=format!("{alias}/Contrary");
+            let restored=format!("{contrary}/Restored");
+            let third=format!("{folder}/Third");
+            let mut rules=HierarchyRules::new(!selected);
+            rules.set_parent(7,None,selected);
+            rules.set_parent(8,None,selected);
+            for p in [&first,&second]{rules.set_path(7,p,selected);}
+            rules.set_path(7,&contrary,!selected);
+            rules.set_path(7,&restored,selected);
+            rules.set_path(7,other,selected);
+            rules.set_path(8,&first,selected);
+            assert_eq!(rules.paths.get(&7).unwrap().len(),5);
+            rules.set_listed_root(&third,selected,[(7,folder)]);
+            let paths=rules.paths.get(&7).unwrap();
+            assert_eq!(paths.len(),4);
+            assert!(paths.contains_key(folder));
+            assert!(!paths.contains_key(&first));
+            assert!(!paths.contains_key(&second));
+            assert_eq!(paths.get(&contrary),Some(&!selected));
+            assert_eq!(paths.get(&restored),Some(&selected));
+            assert_eq!(paths.get(other),Some(&selected));
+            assert_eq!(rules.paths.get(&8).unwrap().get(&first),Some(&selected));
+            rules.validate().unwrap();
+            let mut reopened:HierarchyRules=serde_json::from_slice(&serde_json::to_vec(&rules).unwrap()).unwrap();
+            reopened.set_root(&first,!selected,&[]);
+            assert_eq!(reopened.path_selected(7,&first),!selected);
+            assert_eq!(reopened.path_selected(7,&second),selected);
+            assert_eq!(reopened.path_selected(7,&contrary),!selected);
+            assert_eq!(reopened.path_selected(7,&restored),selected);
+            assert_eq!(reopened.path_selected(7,other),selected);
+            reopened.set_root(&first,selected,&[]);
+            assert_eq!(reopened.paths.get(&7).unwrap().len(),4);
+            reopened.validate().unwrap();
         }
     }
 }
