@@ -108,9 +108,13 @@ impl HierarchyRules{
         // Only effective descendant changes count as mixed. A root rule
         // can be completely masked by a more specific per-parent path rule,
         // including a rule at this very node.
-        let differs=|p:&str|path_within(p,path).unwrap_or(false)&&!same_root(p,path).unwrap_or(false)&&self.path_selected(id,p)!=effective;
-        self.paths.get(&id).is_some_and(|rules|rules.keys().any(|p|differs(p)))||
-        (!self.parents.contains_key(&id)&&self.roots.keys().any(|p|differs(p)))
+        let strict_descendant=|p:&str|path_within(p,path).unwrap_or(false)&&!same_root(p,path).unwrap_or(false);
+        // Validated owner paths have unique normalized identity, so their
+        // exact stored values win without another full owner-rule lookup.
+        self.paths.get(&id).is_some_and(|rules|rules.iter().any(|(p,value)|
+            *value!=effective&&strict_descendant(p)))||
+        (!self.parents.contains_key(&id)&&self.roots.keys().any(|p|
+            strict_descendant(p)&&self.path_selected(id,p)!=effective))
     }
     pub fn set_root(&mut self,path:&str,selected:bool,descendants:&[u64]){
         self.roots.retain(|p,_|!path_within(p,path).unwrap_or(false));
@@ -1322,6 +1326,39 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
         rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_folder_partial_matches_reference_for_exact_descendant_rules(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        rules.set_parent(7,Some("/media/Show"),selected);
+        for n in 0..512{
+            rules.paths.entry(7).or_default().insert(format!("/media/Show/Season{n:04}"),selected);
+        }
+        rules.set_path(7,"/media/Show2/Season",!selected);
+        rules.validate().unwrap();
+        assert!(!rules.path_partial(7,"/media/Show"));
+        rules.set_path(7,"/media/Show/Season0256/Extra",!selected);
+        assert!(rules.path_partial(7,"/media/Show"));
+        assert!(rules.path_partial(7,"/media/Show/Season0256"));
+        assert!(!rules.path_partial(7,"/media/Show/Season0257"));
+        rules.set_root("//server/share/TV",selected,&[]);
+        rules.set_root("//server/share/TV/Season",!selected,&[]);
+        rules.set_path(8,"//SERVER/SHARE/TV/Season",selected);
+        assert!(!rules.path_partial(8,"//server/share/TV"));
+        assert!(rules.path_partial(9,"//server/share/TV"));
+        rules.validate().unwrap();
+        for (id,path) in [(7,"/media/Show"),(7,"/media/Show/Season0256"),
+            (7,"/media/Show2"),(7,"/media/show"),(8,"//server/share/TV"),(9,"//server/share/TV")]{
+            let effective=rules.path_selected(id,path);
+            let differs=|p:&str|path_within(p,path).unwrap_or(false)&&
+                !same_root(p,path).unwrap_or(false)&&rules.path_selected(id,p)!=effective;
+            let expected=rules.paths.get(&id).is_some_and(|paths|paths.keys().any(|p|differs(p)))||
+                (!rules.parents.contains_key(&id)&&rules.roots.keys().any(|p|differs(p)));
+            assert_eq!(rules.path_partial(id,path),expected,"{id}: {path}");
+        }
     }
 }
 #[cfg(test)]
