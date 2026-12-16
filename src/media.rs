@@ -189,7 +189,8 @@ impl HierarchyRules{
             if path_within(folder,path).unwrap_or(false){descendants.push(id);}
             else if path_within(path,folder).unwrap_or(false){covering.push((id,folder));}
         }
-        self.set_root(path,selected,&descendants);
+        // Establish membership before the reset. Existing root processing
+        // can then prune and resolve every overlapping owner in one pass.
         for (id,folder) in covering{
             // The advertised covering folder proves membership across
             // sibling roots. Retain its owner-wide default only when no
@@ -201,10 +202,8 @@ impl HierarchyRules{
                     self.paths.entry(id).or_default().insert(folder.to_owned(),default);
                 }
             }
-            if self.parents.contains_key(&id)||self.path_selected(id,path)!=selected{
-                self.set_path(id,path,selected);
-            }
         }
+        self.set_root(path,selected,&descendants);
     }
     /// Compare effective owner path values against the root checkbox value.
     /// Include ancestor exceptions that cover the root, even for unlisted owners.
@@ -1452,6 +1451,55 @@ fn hierarchy_shared_root_checkbox_state_covers_all_exception_sources(){
         rules.set_path(7,"/media/TV/Show",selected);
         assert_eq!(check(&rules,"/media/TV"),(selected,false));
         rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_listed_root_single_reset_matches_previous_two_pass_selection(){
+    // Reference the previous implementation, including its second owner reset.
+    fn reference(rules:&mut HierarchyRules,root:&str,selected:bool,owners:&[(u64,&str)]){
+        let mut descendants=Vec::new();
+        let mut covering=Vec::new();
+        for &(id,folder) in owners{
+            if path_within(folder,root).unwrap_or(false){descendants.push(id);}
+            else if path_within(root,folder).unwrap_or(false){covering.push((id,folder));}
+        }
+        rules.set_root(root,selected,&descendants);
+        for (id,folder) in covering{
+            if let Some(default)=rules.parents.get(&id).copied(){
+                let known=rules.paths.get(&id).is_some_and(|paths|
+                    paths.keys().any(|p|path_within(folder,p).unwrap_or(false)));
+                if !known{rules.paths.entry(id).or_default().insert(folder.to_owned(),default);}
+            }
+            if rules.parents.contains_key(&id)||rules.path_selected(id,root)!=selected{
+                rules.set_path(id,root,selected);
+            }
+        }
+    }
+    for selected in [true,false]{
+        for folder in ["/media/TV","D:/Media","//server/share/TV"]{
+            let root=format!("{folder}/Season");
+            let sibling=format!("{folder}/Other");
+            let inner=format!("{root}/Extra");
+            let owners=[(7,folder),(8,folder),(9,inner.as_str()),(10,sibling.as_str()),(11,folder)];
+            let mut rules=HierarchyRules::new(!selected);
+            rules.set_parent(7,None,!selected);
+            rules.set_parent(8,Some(folder),selected);
+            rules.set_path(8,&inner,!selected);
+            rules.set_parent(9,Some(&inner),!selected);
+            rules.set_parent(10,None,!selected);
+            rules.set_root(&inner,selected,&[]);
+            rules.set_path(11,&sibling,selected);
+            let mut expected=rules.clone();
+            for choice in [selected,!selected,selected]{
+                reference(&mut expected,&root,choice,&owners);
+                rules.set_listed_root(&root,choice,owners.iter().copied());
+                assert_eq!(rules,expected);
+                rules.validate().unwrap();
+            }
+            let restored:HierarchyRules=serde_json::from_slice(&serde_json::to_vec(&rules).unwrap()).unwrap();
+            assert_eq!(restored,expected);
+        }
     }
 }
 #[cfg(test)]
