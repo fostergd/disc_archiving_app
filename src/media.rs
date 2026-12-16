@@ -56,7 +56,20 @@ impl HierarchyRules{
         rules.validate().ok()?;Some(rules)
     }
     fn nearest(rules:&std::collections::BTreeMap<String,bool>,path:&str,default:bool)->bool{
-        rules.iter().filter(|(p,_)|path_within(path,p).unwrap_or(false)).max_by_key(|(p,_)|remote(p).map(|(_,parts,_)|parts.len()).unwrap_or(0)).map(|(_,v)|*v).unwrap_or(default)
+        // Parse the lookup target once, including for large disjoint rule
+        // collections. Preserve longest-component matching and the existing
+        // last-key tie behavior for any duplicate normalized paths.
+        let Ok((prefix,parts,fold))=remote(path) else{return default;};
+        let mut best:Option<(usize,bool)>=None;
+        for (p,value) in rules{
+            let Ok((other,components,other_fold))=remote(p) else{continue;};
+            if prefix==other&&fold==other_fold&&components.len()<=parts.len()&&
+                components.iter().zip(&parts).all(|(a,b)|equal(a,b,fold)){
+                let depth=components.len();
+                if best.map_or(true,|(previous,_)|depth>=previous){best=Some((depth,*value));}
+            }
+        }
+        best.map(|(_,value)|value).unwrap_or(default)
     }
     pub fn root_selected(&self,path:&str)->bool{Self::nearest(&self.roots,path,self.all)}
     pub fn parent_selected(&self,id:u64,path:Option<&str>)->bool{self.parents.get(&id).copied().unwrap_or_else(||path.map(|p|self.root_selected(p)).unwrap_or(self.all))}
@@ -1300,6 +1313,37 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
         rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_nearest_matches_reference_across_large_mixed_rule_sets(){
+    for selected in [true,false]{
+        let mut rules=std::collections::BTreeMap::new();
+        for n in 0..1024{
+            rules.insert(format!("/media/Show{n:04}"),selected);
+            rules.insert(format!("/media/Show{n:04}/Season"),!selected);
+        }
+        rules.insert("/".into(),!selected);
+        rules.insert("/media".into(),selected);
+        rules.insert("/media/show0001".into(),!selected);
+        rules.insert(r"\\server\share\TV".into(),selected);
+        rules.insert("//SERVER/SHARE/tv/Season".into(),!selected);
+        rules.insert("//server/share/TV2".into(),selected);
+        rules.insert("C:/Media".into(),selected);
+        rules.insert("c:/media/Show".into(),!selected);
+        rules.insert("relative/invalid".into(),selected);
+        for path in ["/media/Show0001/Season/file.mkv","/media/Show0001/Other/file.mkv",
+            "/media/show0001/file.mkv","/media/Show1024/file.mkv","/outside/file.mkv",
+            "//server/share/TV/Season/file.mkv","//SERVER/SHARE/TV/Other/file.mkv",
+            "//server/share/TV2/file.mkv","//server/share/TV3/file.mkv",
+            "C:/MEDIA/SHOW/file.mkv","c:/media/Other/file.mkv","D:/media/file.mkv",
+            "relative/invalid","/"]{
+            let expected=rules.iter().filter(|(p,_)|path_within(path,p).unwrap_or(false))
+                .max_by_key(|(p,_)|remote(p).map(|(_,parts,_)|parts.len()).unwrap_or(0))
+                .map(|(_,v)|*v).unwrap_or(!selected);
+            assert_eq!(HierarchyRules::nearest(&rules,path,!selected),expected,"{path}");
+        }
     }
 }
 #[cfg(test)]
