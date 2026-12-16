@@ -174,7 +174,19 @@ impl HierarchyRules{
     /// Root checkbox state must compare the effective folder, not the
     /// underlying owner-wide default.
     pub fn root_has_listed_owner_exception(&self,id:u64,folder:&str,root:&str)->bool{
-        path_within(folder,root).unwrap_or(false)&&self.path_selected(id,folder)!=self.root_selected(root)
+        self.root_has_listed_owner_exceptions(root,std::iter::once((id,folder)))
+    }
+    /// Evaluate a root's listed owners without repeatedly resolving the
+    /// same root selection or parsing its path for each advertised folder.
+    pub fn root_has_listed_owner_exceptions<'a>(&self,root:&str,owners:impl IntoIterator<Item=(u64,&'a str)>)->bool{
+        let Ok((prefix,parts,fold))=remote(root) else{return false;};
+        let effective=self.root_selected(root);
+        owners.into_iter().any(|(id,folder)|{
+            let Ok((other,components,other_fold))=remote(folder) else{return false;};
+            prefix==other&&fold==other_fold&&parts.len()<=components.len()&&
+                parts.iter().zip(&components).all(|(a,b)|equal(a,b,fold))&&
+                self.path_selected(id,folder)!=effective
+        })
     }
     pub fn root_has_path_exceptions(&self,path:&str)->bool{
         let effective=self.root_selected(path);
@@ -1330,6 +1342,42 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/explicit/new.mkv"),!selected);
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_listed_owner_batch_matches_individual_root_checks(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(selected);
+        let mut owners=Vec::new();
+        for id in 1..=512{
+            let folder=format!("/media/TV/Show{id:04}");
+            rules.set_parent(id,Some(&folder),selected);
+            owners.push((id,folder));
+        }
+        rules.set_parent(513,Some("//server/share/TV"),!selected);
+        owners.push((513,"//SERVER/SHARE/tv".into()));
+        rules.set_parent(514,Some("/media/TV2"),!selected);
+        owners.push((514,"/media/TV2".into()));
+        owners.push((515,"relative/invalid".into()));
+        let check=|rules:&HierarchyRules,root:&str|{
+            let effective=rules.root_selected(root);
+            let expected=owners.iter().any(|(id,folder)|
+                path_within(folder,root).unwrap_or(false)&&rules.path_selected(*id,folder)!=effective);
+            assert_eq!(rules.root_has_listed_owner_exceptions(root,
+                owners.iter().map(|(id,folder)|(*id,folder.as_str()))),expected,"{root}");
+            expected
+        };
+        assert!(!check(&rules,"/media/TV"));
+        assert!(check(&rules,"/media/TV2"));
+        assert!(check(&rules,"//server/share/TV"));
+        rules.set_parent(512,Some("/media/TV/Show0512"),!selected);
+        assert!(check(&rules,"/media/TV"));
+        rules.set_path(512,"/media/TV/Show0512",selected);
+        assert!(!check(&rules,"/media/TV"));
+        assert!(!check(&rules,"/media/tv"));
+        assert!(!check(&rules,"relative/invalid"));
         rules.validate().unwrap();
     }
 }

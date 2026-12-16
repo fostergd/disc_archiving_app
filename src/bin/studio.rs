@@ -286,7 +286,7 @@ impl InlineTree{
                             if ui.small_button(if self.roots.contains(&group){">"}else{"v"}).clicked(){if !self.roots.remove(&group){self.roots.insert(group);}rebuild=true;}
                             if let Some(root)=library.roots.get(group){
                                 let effective=rules.root_selected(root);
-                                let partial=rules.root_has_path_exceptions(root)||rules.roots.iter().any(|(p,v)|*v!=effective&&disc_archive::media::path_within(p,root).unwrap_or(false))||library.parents.iter().any(|item|item.path.as_deref().is_some_and(|p|rules.root_has_listed_owner_exception(item.id,p,root)));
+                                let partial=rules.root_has_path_exceptions(root)||rules.roots.iter().any(|(p,v)|*v!=effective&&disc_archive::media::path_within(p,root).unwrap_or(false))||rules.root_has_listed_owner_exceptions(root,library.parents.iter().filter_map(|item|item.path.as_deref().map(|p|(item.id,p))));
                                 let mut checked=effective&&!partial;
                                 let label=picker_label(ui,root,32.);let response=ui.add(egui::Checkbox::new(&mut checked,label).indeterminate(partial)).on_hover_text(root);if response.changed(){
                                     let descendants:Vec<_>=library.parents.iter().filter(|item|item.path.as_ref().is_some_and(|p|disc_archive::media::path_within(p,root).unwrap_or(false))).map(|item|item.id).collect();
@@ -3389,7 +3389,7 @@ impl Studio{
                             if ui.small_button(if self.media_library_collapsed.contains(&group){">"}else{"v"}).clicked(){if !self.media_library_collapsed.remove(&group){self.media_library_collapsed.insert(group);}rebuild=true;}
                             if let Some(root)=library.roots.get(group){
                                 let effective=rules.root_selected(root);
-                                let partial=rules.root_has_path_exceptions(root)||rules.roots.iter().any(|(p,v)|*v!=effective&&disc_archive::media::path_within(p,root).unwrap_or(false))||library.parents.iter().any(|item|item.path.as_deref().is_some_and(|p|rules.root_has_listed_owner_exception(item.id,p,root)));
+                                let partial=rules.root_has_path_exceptions(root)||rules.roots.iter().any(|(p,v)|*v!=effective&&disc_archive::media::path_within(p,root).unwrap_or(false))||rules.root_has_listed_owner_exceptions(root,library.parents.iter().filter_map(|item|item.path.as_deref().map(|p|(item.id,p))));
                                 let mut checked=effective&&!partial;
                                 if ui.add(egui::Checkbox::new(&mut checked,root).indeterminate(partial)).changed(){
                                     let descendants:Vec<_>=library.parents.iter().filter(|item|item.path.as_ref().is_some_and(|p|disc_archive::media::path_within(p,root).unwrap_or(false))).map(|item|item.id).collect();
