@@ -103,10 +103,26 @@ impl HierarchyRules{
         // Remember owners with proven overlapping path rules before pruning.
         // An unlisted owner-wide policy can otherwise mask the reset after
         // its last in-root exception has been removed.
-        let covered:Vec<_>=self.paths.iter().filter(|(_,rules)|rules.keys().any(|p|
-            path_within(path,p).unwrap_or(false)||path_within(p,path).unwrap_or(false))).map(|(&id,_)|id).collect();
-        self.paths.retain(|_,rules|{
-            rules.retain(|p,_|!path_within(p,path).unwrap_or(false));
+        // Parse the reset root once and collect overlap while pruning.
+        // Large libraries need not traverse and parse every owner path
+        // in two separate passes.
+        let target=remote(path).ok();
+        let mut covered=Vec::new();
+        self.paths.retain(|id,rules|{
+            let mut overlaps=false;
+            rules.retain(|p,_|{
+                let (within,covers)=match (target.as_ref(),remote(p).ok()){
+                    (Some((prefix,parts,fold)),Some((other,components,other_fold)))
+                        if prefix==&other&&*fold==other_fold=>{
+                        let common=parts.iter().zip(&components).all(|(a,b)|equal(a,b,*fold));
+                        (common&&parts.len()<=components.len(),common&&components.len()<=parts.len())
+                    }
+                    _=>(false,false),
+                };
+                overlaps|=within||covers;
+                !within
+            });
+            if overlaps{covered.push(*id);}
             !rules.is_empty()
         });
         // Override surviving ancestor or owner policy at this root only.
@@ -1283,6 +1299,33 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/explicit/new.mkv"),!selected);
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
+        rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_root_reset_preserves_large_disjoint_owner_membership(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        for id in 1..=512{
+            let folder=format!("/media/Show{id:04}");
+            rules.set_parent(id,Some(&folder),selected);
+            rules.set_path(id,&format!("{folder}/Season"),!selected);
+            rules.set_path(id,&format!("/other/Show{id:04}"),selected);
+        }
+        rules.set_parent(513,Some(r"\\server\share\TV"),selected);
+        rules.set_path(513,"//server/share/TV/Season",!selected);
+        rules.set_parent(514,Some("//server/share/TV2"),selected);
+        rules.set_root("/media/Show0001",!selected,&[]);
+        assert_eq!(rules.path_selected(1,"/media/Show0001/New/file.mkv"),!selected);
+        assert_eq!(rules.path_selected(1,"/other/Show0001/file.mkv"),selected);
+        for id in 2..=512{
+            assert_eq!(rules.path_selected(id,&format!("/media/Show{id:04}/New/file.mkv")),selected);
+            assert_eq!(rules.path_selected(id,&format!("/media/Show{id:04}/Season/file.mkv")),!selected);
+        }
+        rules.set_root("//SERVER/SHARE/tv/Season",selected,&[]);
+        assert_eq!(rules.path_selected(513,"//server/share/TV/Season/file.mkv"),selected);
+        assert_eq!(rules.path_selected(514,"//server/share/TV2/file.mkv"),selected);
         rules.validate().unwrap();
     }
 }
