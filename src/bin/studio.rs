@@ -77,6 +77,8 @@ fn media_path_rows<'a>(paths:impl IntoIterator<Item=&'a str>)->Vec<(String,bool)
     let mut rows=std::collections::BTreeMap::<String,(String,bool)>::new();
     for path in paths{
         let path=path.replace('\\',"/");
+        // A trailing separator is an identity alias, not an extra tree level.
+        let path=path.trim_end_matches('/').to_owned();
         let key=owner_expansion_key(&path);
         rows.entry(key).and_modify(|entry|entry.1=false).or_insert((path.clone(),false));
         let mut current=path.as_str();
@@ -7280,6 +7282,24 @@ fn media_tree_ownership_conflicts_use_same_identity_as_visible_rows(){
     let branch=build_parent_trees(vec![(2,"/tv/show/one.mkv".into())]).unwrap();
     merge_parent_branch(&mut trees,2,branch).unwrap();
     assert_eq!(trees.len(),2);
+}
+#[cfg(test)]
+#[test]
+fn media_tree_trailing_separator_aliases_remain_visible(){
+    for (file,alias) in [("D:/TV/Show/one.mkv","D:/TV/Show/one.mkv/"),
+        ("//SERVER/Share/TV/one.mkv","//SERVER/Share/TV/one.mkv/"),
+        ("/tv/Show/one.mkv","/tv/Show/one.mkv/")]{
+        let expected=media_path_rows([file]);
+        for rows in [media_path_rows([alias]),media_path_rows([alias,file]),media_path_rows([file,alias])]{
+            assert_eq!(rows,expected);
+            let visible=visible_media_rows(&rows,&Default::default());
+            assert_eq!(visible.len(),rows.len());
+            assert_eq!(visible.iter().filter(|(i,_)|!rows[*i].1).count(),1);
+            let directory=rows.iter().find(|(_,d)|*d).unwrap().0.clone();
+            let collapsed=std::collections::BTreeSet::from([directory]);
+            assert!(!visible_media_rows(&rows,&collapsed).iter().any(|(i,_)|!rows[*i].1));
+        }
+    }
 }
 #[cfg(test)]
 #[test]
