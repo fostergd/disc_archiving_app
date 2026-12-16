@@ -108,12 +108,22 @@ fn visible_media_rows_by(rows:&[(String,bool)],is_collapsed:impl Fn(&str)->bool)
 }
 type ParentTrees=std::collections::BTreeMap<u64,Vec<(String,bool)>>;
 type OwnerPathCollapse=std::collections::BTreeMap<u64,std::collections::BTreeSet<String>>;
+// Expansion identity follows the backend path semantics across browse
+// replacements: Windows/UNC spelling changes must not reopen a folder.
+fn owner_expansion_key(path:&str)->String{
+    let normalized=path.replace('\\',"/");
+    let trimmed=normalized.trim_end_matches('/');
+    if normalized.starts_with("//")||normalized.as_bytes().get(1)==Some(&b':'){
+        trimmed.to_lowercase()
+    }else{trimmed.to_owned()}
+}
 fn owner_path_collapsed(state:&OwnerPathCollapse,id:u64,path:&str)->bool{
-    state.get(&id).is_some_and(|paths|paths.contains(path))
+    state.get(&id).is_some_and(|paths|paths.contains(&owner_expansion_key(path)))
 }
 fn toggle_owner_path(state:&mut OwnerPathCollapse,id:u64,path:&str){
     let paths=state.entry(id).or_default();
-    if !paths.remove(path){paths.insert(path.to_owned());}
+    let key=owner_expansion_key(path);
+    if !paths.remove(&key){paths.insert(key);}
     if paths.is_empty(){state.remove(&id);}
 }
 #[derive(Clone,Copy,Hash)]
@@ -7249,6 +7259,30 @@ fn expanded_tree_has_stable_depth_and_collapses_exact_subtree(){
     println!("MEDIA_TREE_MEASUREMENT rows={} elapsed_ms={}",visible.len(),start.elapsed().as_millis());
 }
 
+#[cfg(test)]
+#[test]
+fn unified_tree_expansion_survives_windows_alias_refresh_without_posix_case_coupling(){
+    use disc_archive::media_api::{LibraryDiscovery,LibraryItem,Version};
+    let library=LibraryDiscovery{version:Version{application:"Sonarr".into(),version:"4.0.0".into(),api:"v3".into()},
+        roots:vec!["D:/TV".into()],parents:vec![LibraryItem{id:1,path:Some("D:/TV/Show".into()),title:"Show".into()}]};
+    let groups=vec![vec![0],vec![]];
+    let original=build_parent_trees(vec![(1,"D:/TV/Show/Season/one.mkv".into())]).unwrap();
+    let refreshed=build_parent_trees(vec![(1,"d:/tv/show/season/one.mkv".into())]).unwrap();
+    let mut collapsed=OwnerPathCollapse::default();
+    toggle_owner_path(&mut collapsed,1,"D:/TV/Show/Season");
+    for trees in [&original,&refreshed]{
+        assert_eq!(unified_library_rows(&library,&groups,trees,&Default::default(),&Default::default(),&collapsed).len(),3);
+    }
+    toggle_owner_path(&mut collapsed,1,"d:/tv/show/season/");
+    assert_eq!(unified_library_rows(&library,&groups,&refreshed,&Default::default(),&Default::default(),&collapsed).len(),4);
+    assert!(collapsed.is_empty());
+    toggle_owner_path(&mut collapsed,1,"//SERVER/Share/TV/Season");
+    assert!(owner_path_collapsed(&collapsed,1,"//server/share/tv/season/"));
+    assert!(!owner_path_collapsed(&collapsed,2,"//server/share/tv/season"));
+    toggle_owner_path(&mut collapsed,1,"/tv/Show/Season");
+    assert!(!owner_path_collapsed(&collapsed,1,"/tv/show/Season"));
+    assert!(!owner_path_collapsed(&collapsed,1,"/tv/Show/Season2"));
+}
 #[cfg(test)]
 #[test]
 fn unified_tree_hidden_ancestor_collapse_cannot_hide_owner_descendants(){
