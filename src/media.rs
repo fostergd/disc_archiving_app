@@ -187,10 +187,20 @@ impl HierarchyRules{
         let mut covering=Vec::new();
         for (id,folder) in owners{
             if path_within(folder,path).unwrap_or(false){descendants.push(id);}
-            else if path_within(path,folder).unwrap_or(false){covering.push(id);}
+            else if path_within(path,folder).unwrap_or(false){covering.push((id,folder));}
         }
         self.set_root(path,selected,&descendants);
-        for id in covering{
+        for (id,folder) in covering{
+            // The advertised covering folder proves membership across
+            // sibling roots. Retain its owner-wide default only when no
+            // existing path policy covers it; never overwrite exceptions.
+            if let Some(default)=self.parents.get(&id).copied(){
+                let known=self.paths.get(&id).is_some_and(|rules|
+                    rules.keys().any(|p|path_within(folder,p).unwrap_or(false)));
+                if !known{
+                    self.paths.entry(id).or_default().insert(folder.to_owned(),default);
+                }
+            }
             if self.parents.contains_key(&id)||self.path_selected(id,path)!=selected{
                 self.set_path(id,path,selected);
             }
@@ -1442,6 +1452,33 @@ fn hierarchy_shared_root_checkbox_state_covers_all_exception_sources(){
         rules.set_path(7,"/media/TV/Show",selected);
         assert_eq!(check(&rules,"/media/TV"),(selected,false));
         rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_listed_covering_owner_retains_advertised_membership_across_sibling_resets(){
+    for selected in [true,false]{
+        for (folder,first,second,other) in [("/media/TV","/media/TV/Season1","/media/TV/Season2","/media/TV2"),
+            ("D:/Media","d:/media/Season1","D:/MEDIA/Season2","D:/Media2"),
+            ("//SERVER/Share/TV","//server/share/tv/Season1","//SERVER/SHARE/TV/Season2","//server/share/TV2")]{
+            let mut rules=HierarchyRules::new(!selected);
+            rules.set_parent(7,None,selected);
+            rules.set_parent(8,None,selected);
+            rules.set_listed_root(first,selected,[(7,folder)]);
+            assert_eq!(rules.paths.get(&7).unwrap().len(),1);
+            rules.set_listed_root(second,selected,[(7,folder)]);
+            assert_eq!(rules.paths.get(&7).unwrap().len(),1);
+            rules.validate().unwrap();
+            let mut restored:HierarchyRules=serde_json::from_slice(&serde_json::to_vec(&rules).unwrap()).unwrap();
+            restored.set_root(second,!selected,&[]);
+            assert_eq!(restored.path_selected(7,second),!selected);
+            assert_eq!(restored.path_selected(7,first),selected);
+            assert_eq!(restored.path_selected(7,other),selected);
+            assert_eq!(restored.path_selected(8,second),selected);
+            restored.set_root(second,selected,&[]);
+            assert_eq!(restored.paths.get(&7).unwrap().len(),1);
+            restored.validate().unwrap();
+        }
     }
 }
 #[cfg(test)]
