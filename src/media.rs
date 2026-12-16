@@ -94,7 +94,9 @@ impl HierarchyRules{
     pub fn parent_partial(&self,id:u64,path:Option<&str>)->bool{
         let effective=self.parent_selected(id,path);
         let differs=|p:&str|self.path_selected(id,p)!=effective;
-        if self.paths.get(&id).is_some_and(|rules|rules.keys().any(|p|differs(p))){
+        // Each stored path is an exact match and therefore wins over
+        // its ancestors. Validated rules cannot contain equivalent aliases.
+        if self.paths.get(&id).is_some_and(|rules|rules.values().any(|value|*value!=effective)){
             return true;
         }
         if self.parents.contains_key(&id){return false;}
@@ -1320,6 +1322,35 @@ fn hierarchy_root_reset_preserves_listed_owner_outside_path_exceptions(){
         assert_eq!(rules.path_selected(7,"/other/ordinary/new.mkv"),selected);
         assert!(!rules.root_has_path_exceptions("/tv"));
         rules.validate().unwrap();
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_owner_partial_matches_reference_for_large_exact_path_rules(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(!selected);
+        rules.set_parent(7,Some("/media/Show"),selected);
+        for n in 0..1024{
+            rules.set_path(7,&format!("/other/Show{n:04}"),selected);
+        }
+        rules.validate().unwrap();
+        assert!(!rules.parent_partial(7,Some("/media/Show")));
+        rules.set_path(7,"/other/Show0512/Season",!selected);
+        assert!(rules.parent_partial(7,Some("/media/Show")));
+        rules.set_path(7,"/other/Show0512/Season",selected);
+        assert!(!rules.parent_partial(7,Some("/media/Show")));
+        rules.set_parent(8,Some("//server/share/TV"),selected);
+        rules.set_path(8,"//SERVER/SHARE/TV/Season",!selected);
+        rules.validate().unwrap();
+        assert!(rules.parent_partial(8,Some("//server/share/TV")));
+        for (id,path) in [(7,Some("/media/Show")),(8,Some("//server/share/TV")),(9,None)]{
+            let effective=rules.parent_selected(id,path);
+            let differs=|p:&str|rules.path_selected(id,p)!=effective;
+            let expected=rules.paths.get(&id).is_some_and(|paths|paths.keys().any(|p|differs(p)))||
+                (!rules.parents.contains_key(&id)&&path.is_some_and(|folder|differs(folder)||
+                    rules.roots.keys().any(|p|path_within(p,folder).unwrap_or(false)&&differs(p))));
+            assert_eq!(rules.parent_partial(id,path),expected);
+        }
     }
 }
 #[cfg(test)]
