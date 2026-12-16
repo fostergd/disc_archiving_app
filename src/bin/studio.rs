@@ -325,8 +325,7 @@ impl InlineTree{
                                 let (effective,partial)=rules.root_checkbox_state(root,library.parents.iter().filter_map(|item|item.path.as_deref().map(|p|(item.id,p))));
                                 let mut checked=effective&&!partial;
                                 let label=picker_label(ui,root,32.);let response=ui.add(egui::Checkbox::new(&mut checked,label).indeterminate(partial)).on_hover_text(root);if response.changed(){
-                                    let descendants:Vec<_>=library.parents.iter().filter(|item|item.path.as_ref().is_some_and(|p|disc_archive::media::path_within(p,root).unwrap_or(false))).map(|item|item.id).collect();
-                                    changed=true;rules.set_root(root,checked,&descendants);
+                                    changed=true;rules.set_listed_root(root,checked,library.parents.iter().filter_map(|item|item.path.as_deref().map(|p|(item.id,p))));
                                 }
                             }else{ui.label("Other / unadvertised root");}
                         }
@@ -3428,8 +3427,7 @@ impl Studio{
                                 let (effective,partial)=rules.root_checkbox_state(root,library.parents.iter().filter_map(|item|item.path.as_deref().map(|p|(item.id,p))));
                                 let mut checked=effective&&!partial;
                                 if ui.add(egui::Checkbox::new(&mut checked,root).indeterminate(partial)).changed(){
-                                    let descendants:Vec<_>=library.parents.iter().filter(|item|item.path.as_ref().is_some_and(|p|disc_archive::media::path_within(p,root).unwrap_or(false))).map(|item|item.id).collect();
-                                    rules.set_root(root,checked,&descendants);
+                                    rules.set_listed_root(root,checked,library.parents.iter().filter_map(|item|item.path.as_deref().map(|p|(item.id,p))));
                                 }
                             }else{ui.label("Other / unadvertised root");}
                         }
