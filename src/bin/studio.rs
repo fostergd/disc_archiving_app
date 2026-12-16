@@ -137,8 +137,7 @@ fn build_parent_trees(records:Vec<(u64,String)>)->anyhow::Result<ParentTrees>{
     let mut grouped:std::collections::BTreeMap<u64,Vec<String>>=Default::default();
     let mut seen=std::collections::HashMap::new();
     for (id,path) in records{
-        let normalized=path.replace('\\',"/");
-        let key=if normalized.starts_with("//")||normalized.as_bytes().get(1)==Some(&b':'){normalized.to_lowercase()}else{normalized};
+        let key=owner_expansion_key(&path);
         if seen.insert(key,id).is_some_and(|previous|previous!=id){anyhow::bail!("A media file path is shared by multiple library IDs; narrow the browse scope before selecting paths");}
         grouped.entry(id).or_default().push(path);
     }
@@ -159,7 +158,7 @@ fn merge_parent_branch(current:&mut ParentTrees,id:u64,mut branch:ParentTrees)->
     let rows=branch.remove(&id).unwrap_or_default();
     let total=current.iter().filter(|(k,_)|**k!=id).map(|(_,v)|v.len()).sum::<usize>().saturating_add(rows.len());
     if total>500_000{anyhow::bail!("Media tree exceeds 500000 cached rows");}
-    let identity=|p:&str|{let p=p.replace('\\',"/");if p.starts_with("//")||p.as_bytes().get(1)==Some(&b':'){p.to_lowercase()}else{p}};
+    let identity=owner_expansion_key;
     let paths:std::collections::HashSet<_>=rows.iter().filter(|(_,directory)|!*directory).map(|(p,_)|identity(p)).collect();
     if current.iter().filter(|(k,_)|**k!=id).any(|(_,rows)|rows.iter().any(|(p,directory)|!*directory&&paths.contains(&identity(p)))){
         anyhow::bail!("A file path is shared by multiple library IDs; retain previous loaded branches");
@@ -7264,6 +7263,24 @@ fn expanded_tree_has_stable_depth_and_collapses_exact_subtree(){
     println!("MEDIA_TREE_MEASUREMENT rows={} elapsed_ms={}",visible.len(),start.elapsed().as_millis());
 }
 
+#[cfg(test)]
+#[test]
+fn media_tree_ownership_conflicts_use_same_identity_as_visible_rows(){
+    for (first,alias) in [("D:/TV/Show/one.mkv","d:/tv/show/ONE.MKV/"),
+        ("//SERVER/Share/TV/one.mkv","//server/share/tv/ONE.MKV/"),
+        ("/tv/Show/one.mkv","/tv/Show/one.mkv/")]{
+        assert!(build_parent_trees(vec![(1,first.into()),(2,alias.into())]).is_err());
+        let mut trees=build_parent_trees(vec![(1,first.into())]).unwrap();
+        let before=trees.clone();
+        let branch=build_parent_trees(vec![(2,alias.into())]).unwrap();
+        assert!(merge_parent_branch(&mut trees,2,branch).is_err());
+        assert_eq!(trees,before);
+    }
+    let mut trees=build_parent_trees(vec![(1,"/tv/Show/one.mkv".into())]).unwrap();
+    let branch=build_parent_trees(vec![(2,"/tv/show/one.mkv".into())]).unwrap();
+    merge_parent_branch(&mut trees,2,branch).unwrap();
+    assert_eq!(trees.len(),2);
+}
 #[cfg(test)]
 #[test]
 fn media_tree_coalesces_windows_directory_aliases_without_merging_posix_case(){
