@@ -197,9 +197,11 @@ impl HierarchyRules{
         let Ok((prefix,parts,fold))=remote(root) else{return false;};
         owners.into_iter().any(|(id,folder)|{
             let Ok((other,components,other_fold))=remote(folder) else{return false;};
-            prefix==other&&fold==other_fold&&parts.len()<=components.len()&&
+            // A listed owner can also cover a nested advertised root.
+            // Evaluate the intersection, not the owner's out-of-root default.
+            prefix==other&&fold==other_fold&&
                 parts.iter().zip(&components).all(|(a,b)|equal(a,b,fold))&&
-                self.path_selected(id,folder)!=effective
+                self.path_selected(id,if parts.len()<=components.len(){folder}else{root})!=effective
         })
     }
     pub fn root_has_path_exceptions(&self,path:&str)->bool{
@@ -1428,6 +1430,27 @@ fn hierarchy_shared_root_checkbox_state_covers_all_exception_sources(){
 }
 #[cfg(test)]
 #[test]
+fn hierarchy_nested_root_detects_covering_listed_owner_without_saved_path(){
+    for selected in [true,false]{
+        for (folder,root,sibling) in [("/media/TV","/media/TV/Season","/media/TV2"),
+            ("D:/Media","d:/media/Season","D:/Media2"),
+            ("//SERVER/Share/TV","//server/share/tv/Season","//server/share/TV2")]{
+            let mut rules=HierarchyRules::new(selected);
+            rules.set_parent(7,None,!selected);
+            assert!(rules.root_has_listed_owner_exception(7,folder,root));
+            assert_eq!(rules.root_checkbox_state(root,[(7,folder)]),(selected,true));
+            assert_eq!(rules.root_checkbox_state(sibling,[(7,folder)]),(selected,false));
+            assert_eq!(rules.root_checkbox_state(root,[(8,folder)]),(selected,false));
+            rules.set_path(7,root,selected);
+            assert_eq!(rules.root_checkbox_state(root,[(7,folder)]),(selected,false));
+            rules.validate().unwrap();
+            let restored:HierarchyRules=serde_json::from_slice(&serde_json::to_vec(&rules).unwrap()).unwrap();
+            assert_eq!(restored.root_checkbox_state(root,[(7,folder)]),(selected,false));
+        }
+    }
+}
+#[cfg(test)]
+#[test]
 fn hierarchy_listed_owner_batch_matches_individual_root_checks(){
     for selected in [true,false]{
         let mut rules=HierarchyRules::new(selected);
@@ -1445,7 +1468,9 @@ fn hierarchy_listed_owner_batch_matches_individual_root_checks(){
         let check=|rules:&HierarchyRules,root:&str|{
             let effective=rules.root_selected(root);
             let expected=owners.iter().any(|(id,folder)|
-                path_within(folder,root).unwrap_or(false)&&rules.path_selected(*id,folder)!=effective);
+                if path_within(folder,root).unwrap_or(false){rules.path_selected(*id,folder)!=effective}
+                else if path_within(root,folder).unwrap_or(false){rules.path_selected(*id,root)!=effective}
+                else{false});
             assert_eq!(rules.root_has_listed_owner_exceptions(root,
                 owners.iter().map(|(id,folder)|(*id,folder.as_str()))),expected,"{root}");
             expected
