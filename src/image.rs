@@ -239,6 +239,39 @@ fn project_image_destination_and_recovery_are_non_destructive(){
 }
 #[cfg(test)]
 #[test]
+fn managed_recovery_rejects_valid_metadata_for_different_assignment(){
+    let t=tempfile::tempdir().unwrap();
+    let project=t.path().join("recovery.json.das");
+    let mut p=crate::project::Project::default();
+    let entry=Entry{source:"offline".into(),archive:"file.bin".into(),bytes:1,sha256:None};
+    p.plan=Some(plan_mixed(&[entry],&p.capacities,p.reserve,p.strategy).unwrap());
+    let token=crate::project::save_new_revision(&project,&p).unwrap();
+    let path=project_image_path(&project,&p,1).unwrap();
+    std::fs::write(&path,vec![0u8;2048]).unwrap();
+    let d=&p.plan.as_ref().unwrap().discs[0];
+    let mut record=ManagedImageRecord{managed_image_version:1,
+        manifest:PreparedDisc{number:d.number,label:d.label.clone(),capacity:d.capacity,estimated_used:d.estimated_used,reserve:p.reserve,
+            files:vec![PreparedFile{source:"offline".into(),archive:"other.bin".into(),bytes:1,sha256:"a".repeat(64)}]},
+        image_receipt:ImageReceipt{number:d.number,label:d.label.clone(),bytes:2048,sha256:"b".repeat(64),filesystem:"UDF 2.01".into(),output:path.canonicalize().unwrap(),verified_files:1}};
+    let sidecar=managed_manifest_path(&path).unwrap();
+    std::fs::write(&sidecar,serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(load_managed_evidence(&path).unwrap().is_some());
+    let before=std::fs::read(&sidecar).unwrap();
+    let project_before=std::fs::read(&project).unwrap();
+    assert!(prepare_project_image(&project,&token,1).is_err());
+    assert_eq!(std::fs::read(&sidecar).unwrap(),before);
+    assert_eq!(std::fs::read(&project).unwrap(),project_before);
+    record.manifest.files[0].archive="file.bin".into();
+    std::fs::write(&sidecar,serde_json::to_vec(&record).unwrap()).unwrap();
+    let (receipt,manifest,recovered)=prepare_project_image(&project,&token,1).unwrap();
+    assert!(recovered);
+    assert_eq!(receipt.number,1);
+    assert_eq!(manifest.canonicalize().unwrap(),sidecar.canonicalize().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(),vec![0u8;2048]);
+    assert_eq!(std::fs::read(&project).unwrap(),project_before);
+}
+#[cfg(test)]
+#[test]
 fn managed_evidence_binds_receipt_and_manifest_in_one_validated_snapshot(){
     let t=tempfile::tempdir().unwrap();
     let image=t.path().join("fixture.iso");
@@ -355,13 +388,14 @@ pub fn prepare_project_image(project:&Path,expected_revision:&str,number:usize)-
             let sidecar=managed_manifest_path(&path)?;
             let meta=std::fs::symlink_metadata(&sidecar).context("Existing ISO has no recoverable metadata; retain it and use manual image verification")?;
             if !meta.is_file()||crate::redirected(&meta){bail!("Existing image manifest is not a regular file");}
-            let (receipt,manifest)=load_managed_image(&path)?.context("Existing ISO has no managed receipt")?;
-            let m:PreparedDisc=serde_json::from_reader(std::io::BufReader::new(File::open(&manifest)?))?;
-            check_planned_manifest(plan,&m)?;
-            if receipt.number!=number||assignment_receipt(&m,&path,&receipt.sha256)?.is_none(){
+            // Recover receipt and assignment from the same validated record.
+            // Reopening the sidecar could mix different observations.
+            let (record,manifest)=load_managed_snapshot(&path)?.context("Existing ISO has no managed receipt")?;
+            check_planned_manifest(plan,&record.manifest)?;
+            if record.image_receipt.number!=number{
                 bail!("Existing ISO metadata does not match this planned disc; original files retained");
             }
-            Ok((receipt,manifest,true))
+            Ok((record.image_receipt,manifest,true))
         }
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
             let (receipt,manifest)=create_udf_managed(plan,number,&path)?;
