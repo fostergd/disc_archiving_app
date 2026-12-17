@@ -170,7 +170,9 @@ impl HierarchyRules{
                 !within
             });
             if overlaps{covered.push(*id);}
-            !rules.is_empty()
+            // An unrelated malformed empty map remains a validation error.
+            // Only remove maps emptied by this reset.
+            !overlaps||!rules.is_empty()
         });
         // Override surviving ancestor or owner policy at this root only.
         // Preserve owner-wide selection and unrelated sibling paths.
@@ -1546,6 +1548,28 @@ fn hierarchy_listed_root_single_reset_matches_previous_two_pass_selection(){
             }
             let restored:HierarchyRules=serde_json::from_slice(&serde_json::to_vec(&rules).unwrap()).unwrap();
             assert_eq!(restored,expected);
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_root_reset_does_not_hide_unrelated_empty_owner_map(){
+    for selected in [true,false]{
+        for (folder,child,other) in [
+            ("/media/TV","/media/TV/Child","/media/TV2"),
+            ("D:/Media","d:/MEDIA/Child","E:/Media"),
+            ("//Server/Share/TV","//server/share/tv/Child","//Server/Share2/TV")]{
+            let mut rules=HierarchyRules::new(selected);
+            rules.set_path(7,child,!selected);
+            rules.set_path(8,other,!selected);
+            rules.paths.insert(9,Default::default());
+            rules.set_root(folder,selected,&[]);
+            assert!(!rules.paths.contains_key(&7));
+            assert_eq!(rules.path_selected(8,other),!selected);
+            assert!(rules.paths.get(&9).unwrap().is_empty());
+            assert!(rules.validate().is_err());
+            rules.paths.remove(&9);
+            rules.validate().unwrap();
         }
     }
 }
