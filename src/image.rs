@@ -137,21 +137,28 @@ impl ManagedImageRecord{
 }
 /// Discover the automatically saved manifest and expected SHA-256 without
 /// reading the image payload. Existing full burn preflight still validates it.
+// Read-only sidecar parsing; the native boundary arms only while the
+// parser is reading this file. Cancellation takes precedence over parse errors.
+fn read_managed_record(input:File)->Result<ManagedImageRecord>{
+    let record=progress::native_read_boundary(||serde_json::from_reader(std::io::BufReader::new(input)))??;
+    Ok(record)
+}
 pub fn load_managed_image(image:&Path)->Result<Option<(ImageReceipt,PathBuf)>>{
-    let image=image.canonicalize()?;
+    let image=progress::io_boundary(||image.canonicalize())??;
     let path=managed_manifest_path(&image)?;
-    let input=match File::open(&path){
+    let input=match progress::io_boundary(||File::open(&path))?{
         Ok(f)=>f,
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
         Err(e)=>return Err(e.into()),
     };
-    let record:ManagedImageRecord=serde_json::from_reader(std::io::BufReader::new(input))?;
+    let record=read_managed_record(input)?;
     record.validate()?;
-    let meta=std::fs::metadata(&image)?;
+    let meta=progress::io_boundary(||std::fs::metadata(&image))??;
     if !meta.is_file()||meta.len()!=record.image_receipt.bytes
         ||record.image_receipt.output!=image{
         bail!("Managed receipt does not match this image path and size");
     }
+    progress::checkpoint()?;
     Ok(Some((record.image_receipt,path)))
 }
 
@@ -161,7 +168,7 @@ pub fn load_managed_image(image:&Path)->Result<Option<(ImageReceipt,PathBuf)>>{
 pub(crate) fn assignment_receipt(manifest:&PreparedDisc,image:&Path,approved:&str)->Result<Option<ImageReceipt>>{
     validate_manifest(manifest)?;
     let Some((receipt,path))=load_managed_image(image)? else{return Ok(None);};
-    let saved:ManagedImageRecord=serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?;
+    let saved=read_managed_record(progress::io_boundary(||File::open(path))??)?;
     saved.validate()?;
     if serde_json::to_value(&saved.manifest)?!=serde_json::to_value(manifest)?
         ||!receipt.sha256.eq_ignore_ascii_case(approved)
@@ -225,6 +232,33 @@ fn project_image_destination_and_recovery_are_non_destructive(){
     assert_eq!(std::fs::read(&sidecar).unwrap(),manifest_before);
     assert!(prepare_project_image(&project,&token,1).unwrap().2);
     assert_eq!(std::fs::read(&path).unwrap(),vec![0u8;2048]);
+}
+#[cfg(test)]
+#[test]
+fn managed_image_metadata_read_preserves_cancellation_and_missing_sidecar(){
+    use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    let t=tempfile::tempdir().unwrap();
+    let image=t.path().join("fixture.iso");
+    let missing=t.path().join("missing.iso");
+    std::fs::write(&image,vec![0u8;2048]).unwrap();
+    let flag=Arc::new(AtomicBool::new(true));
+    progress::cancellable(flag.clone(),||{
+        assert!(load_managed_image(&missing).unwrap_err().to_string().contains("cancelled"));
+        assert!(load_managed_image(&image).unwrap_err().to_string().contains("cancelled"));
+    });
+    flag.store(false,Ordering::Relaxed);
+    progress::cancellable(flag.clone(),||{
+        assert!(load_managed_image(&missing).is_err());
+        assert!(load_managed_image(&image).unwrap().is_none());
+        let sidecar=managed_manifest_path(&image.canonicalize().unwrap()).unwrap();
+        std::fs::write(&sidecar,b"invalid JSON").unwrap();
+        assert!(load_managed_image(&image).is_err());
+        let input=File::open(&sidecar).unwrap();
+        flag.store(true,Ordering::Relaxed);
+        assert!(read_managed_record(input).unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(std::fs::read(&sidecar).unwrap(),b"invalid JSON");
+    });
+    assert_eq!(std::fs::read(&image).unwrap(),vec![0u8;2048]);
 }
 #[cfg(test)]
 #[test]
