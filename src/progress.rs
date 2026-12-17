@@ -205,7 +205,10 @@ impl Snapshot{
     }
     pub fn fraction(&self)->Option<f32>{
         let total=self.event.total.filter(|&n|n>0)?;
-        Some((self.event.done as f64/total as f64).clamp(0.0,1.0) as f32)
+        // Rounding a large incomplete count to 1.0 would advertise
+        // completion before the last byte or file has been processed.
+        let fraction=(self.event.done as f64/total as f64).clamp(0.0,1.0) as f32;
+        Some(if self.event.done<total{fraction.min(0.999_499_9)}else{fraction})
     }
     pub fn byte_rate(&self,now:Instant)->Option<f64>{
         // File-count stages can provide ETA too, but must never be
@@ -346,6 +349,20 @@ mod tests{
         assert!(s.remaining(now+Duration::from_secs(17)).is_none());
         s.observe(Event{stage:"Files",done:1,total:Some(2),unit:Unit::Files},now+Duration::from_secs(18));
         assert!(s.remaining(now+Duration::from_secs(20)).is_none());
+    }
+    #[test]fn incomplete_progress_never_rounds_to_displayed_completion(){
+        let now=Instant::now();
+        for unit in [Unit::Bytes,Unit::Files]{
+            for total in [100_000_u64,50_000_000_000,u64::MAX]{
+                let event=Event{stage:"Fixture",done:total-1,total:Some(total),unit};
+                let mut meter=Snapshot::new(event,now);
+                let fraction=meter.fraction().unwrap();
+                assert!(fraction<1.0);
+                assert_ne!(format!("{:.1}",fraction*100.0),"100.0");
+                meter.observe(Event{done:total,..event},now+Duration::from_secs(1));
+                assert_eq!(meter.fraction(),Some(1.0));
+            }
+        }
     }
     #[test]fn file_count_eta_uses_file_rate_without_claiming_byte_throughput(){
         let now=Instant::now();
