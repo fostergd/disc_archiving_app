@@ -162,15 +162,11 @@ pub struct PhysicalSourceSummary{
 /// Explicit metadata-only root resolution. Attribute saved canonical entry
 /// paths, never guess when multiple roots or unavailable roots could match.
 pub fn physical_source_summary(project:&Path,revision:&str)->Result<PhysicalSourceSummary>{
+    progress::checkpoint()?;
     let (p,actual)=crate::project::load_revision(project)?;
     if actual!=revision{bail!("Saved project changed");}
     let inventory=p.inventory.as_ref().context("No saved inventory")?;
-    let resolve=|path:&Path|->Option<PathBuf>{
-        let m=std::fs::symlink_metadata(path).ok()?;
-        if redirected(&m){return None;}
-        path.canonicalize().ok()
-    };
-    let roots:Vec<_>=p.sources.iter().map(|path|resolve(path)).collect();
+    let roots:Vec<_>=p.sources.iter().map(|path|resolve_attribution_root(path)).collect::<Result<_>>()?;
     let incomplete=roots.iter().any(Option::is_none);
     let active=crate::media_append::active_entries(&p.media_appended,&p.media_relocations)?;
     let media:HashMap<_,_>=active.iter().map(|e|(&e.archive,e)).collect();
@@ -188,10 +184,18 @@ pub fn physical_source_summary(project:&Path,revision:&str)->Result<PhysicalSour
     }
     for (path,root) in p.sources.iter().zip(&roots){
         progress::checkpoint()?;
-        if resolve(path)!=*root{bail!("Source root identity changed during attribution");}
+        if resolve_attribution_root(path)?!=*root{bail!("Source root identity changed during attribution");}
     }
     if crate::project::saved_revision_token(project)?!=revision{bail!("Saved project changed during attribution");}
+    progress::checkpoint()?;
     Ok(summary)
+}
+fn resolve_attribution_root(path:&Path)->Result<Option<PathBuf>>{
+    let metadata=progress::io_boundary(||std::fs::symlink_metadata(path))?;
+    match metadata{
+        Ok(m) if !redirected(&m)=>Ok(progress::io_boundary(||path.canonicalize())?.ok()),
+        _=>Ok(None),
+    }
 }
 fn overlaps(a:&Path,b:&Path)->bool{
     let a=PathBuf::from(key(a));let b=PathBuf::from(key(b));
@@ -580,6 +584,22 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
 mod tests{
     use super::*;
     fn put(root:&Path,name:&str,data:&[u8]){std::fs::write(root.join(name),data).unwrap();}
+    #[test]
+    fn physical_attribution_root_resolution_preserves_cancellation(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        let t=tempfile::tempdir().unwrap();
+        let missing=t.path().join("missing");
+        let flag=Arc::new(AtomicBool::new(true));
+        progress::cancellable(flag.clone(),||{
+            assert!(resolve_attribution_root(&missing).unwrap_err().to_string().contains("cancelled"));
+            assert!(physical_source_summary(&missing,"unused").unwrap_err().to_string().contains("cancelled"));
+        });
+        flag.store(false,Ordering::Relaxed);
+        progress::cancellable(flag,||{
+            assert_eq!(resolve_attribution_root(&missing).unwrap(),None);
+            assert_eq!(resolve_attribution_root(t.path()).unwrap(),Some(t.path().canonicalize().unwrap()));
+        });
+    }
     #[test]
     fn refresh_identity_checks_distinguish_cancellation_from_unavailable_source(){
         use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
