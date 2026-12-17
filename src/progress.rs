@@ -208,7 +208,13 @@ impl Snapshot{
         Some((self.event.done as f64/total as f64).clamp(0.0,1.0) as f32)
     }
     pub fn byte_rate(&self,now:Instant)->Option<f64>{
-        if self.event.unit!=Unit::Bytes||now.saturating_duration_since(self.updated)>Duration::from_secs(10){return None;}
+        // File-count stages can provide ETA too, but must never be
+        // represented as byte throughput.
+        if self.event.unit!=Unit::Bytes{return None;}
+        self.unit_rate(now)
+    }
+    fn unit_rate(&self,now:Instant)->Option<f64>{
+        if now.saturating_duration_since(self.updated)>Duration::from_secs(10){return None;}
         let elapsed=self.updated.saturating_duration_since(self.first).as_secs_f64();
         let delta=self.event.done.checked_sub(self.initial)?;
         if elapsed<2.0||delta==0{return None;}
@@ -217,7 +223,7 @@ impl Snapshot{
     pub fn remaining(&self,now:Instant)->Option<Duration>{
         let left=self.event.total?.checked_sub(self.event.done)?;
         if left==0{return None;}
-        let seconds=left as f64/self.byte_rate(now)?;
+        let seconds=left as f64/self.unit_rate(now)?;
         if !seconds.is_finite()||seconds>365.0*86400.0{return None;}
         Some(Duration::from_secs_f64(seconds))
     }
@@ -340,6 +346,25 @@ mod tests{
         assert!(s.remaining(now+Duration::from_secs(17)).is_none());
         s.observe(Event{stage:"Files",done:1,total:Some(2),unit:Unit::Files},now+Duration::from_secs(18));
         assert!(s.remaining(now+Duration::from_secs(20)).is_none());
+    }
+    #[test]fn file_count_eta_uses_file_rate_without_claiming_byte_throughput(){
+        let now=Instant::now();
+        let e=Event{stage:"Scan",done:0,total:Some(100),unit:Unit::Files};
+        let mut s=Snapshot::new(e,now);
+        assert!(s.remaining(now).is_none());
+        s.observe(Event{done:10,..e},now+Duration::from_secs(1));
+        assert!(s.remaining(now+Duration::from_secs(1)).is_none());
+        s.observe(Event{done:25,..e},now+Duration::from_secs(5));
+        assert_eq!(s.remaining(now+Duration::from_secs(5)),Some(Duration::from_secs(15)));
+        assert!(s.byte_rate(now+Duration::from_secs(5)).is_none());
+        assert!(s.remaining(now+Duration::from_secs(16)).is_none());
+        s.observe(Event{done:100,..e},now+Duration::from_secs(17));
+        assert!(s.remaining(now+Duration::from_secs(17)).is_none());
+        s.observe(Event{done:0,total:None,..e},now+Duration::from_secs(18));
+        s.observe(Event{done:10,total:None,..e},now+Duration::from_secs(23));
+        assert!(s.remaining(now+Duration::from_secs(23)).is_none());
+        s.observe(Event{stage:"Verify",done:0,unit:Unit::Bytes,..e},now+Duration::from_secs(24));
+        assert!(s.remaining(now+Duration::from_secs(24)).is_none());
     }
     #[test]fn pass_samples_keep_repeated_reads_separate(){
         let start=Instant::now();let mut samples=Vec::new();
