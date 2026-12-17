@@ -244,6 +244,11 @@ pub fn record_pass(samples:&mut Vec<PassSample>,event:Event,now:Instant){
             last.event=event;last.elapsed=now.saturating_duration_since(last.started);return;
         }
     }
+    begin_pass(samples,event,now);
+}
+/// Start a distinct measurement after an explicit interruption, even when
+/// the next event has the same label, total and nondecreasing count.
+pub fn begin_pass(samples:&mut Vec<PassSample>,event:Event,now:Instant){
     samples.push(PassSample{event,elapsed:Duration::ZERO,started:now});
 }
 // The optional telemetry line parser accepts exactly two nonnegative integers.

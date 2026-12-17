@@ -1124,10 +1124,12 @@ impl Studio{
         self.media_cancel=Some(flag.clone());
         self.spawn_named(ctx,name,move||disc_archive::progress::cancellable(flag,f));
     }
-    fn poll(&mut self){
+    fn poll_burn_progress(&mut self){
         if let Some(rx)=&self.burn_progress{for (id,stage,observed) in rx.try_iter(){
             if let disc_archive::optical::BurnStage::Activity(event)=stage{
-                disc_archive::progress::record_pass(self.burn_passes.entry(id.clone()).or_default(),event,observed);
+                let passes=self.burn_passes.entry(id.clone()).or_default();
+                if self.burn_meters.contains_key(&id){disc_archive::progress::record_pass(passes,event,observed);}
+                else{disc_archive::progress::begin_pass(passes,event,observed);}
                 self.burn_meters.entry(id.clone()).and_modify(|m|m.observe(event,observed)).or_insert_with(||disc_archive::progress::Snapshot::new(event,observed));
                 self.burn_stages.insert(id,stage);continue;
             }
@@ -1135,15 +1137,24 @@ impl Studio{
                 if let Some((done,total))=written_sectors.checked_mul(2048).zip(total_sectors.checked_mul(2048))
                     .filter(|(done,total)|*total>0&&done<=total){
                     let e=disc_archive::progress::Event{stage:"Writing disc data",done,total:Some(total),unit:disc_archive::progress::Unit::Bytes};
-                    disc_archive::progress::record_pass(self.burn_passes.entry(id.clone()).or_default(),e,observed);
+                    let passes=self.burn_passes.entry(id.clone()).or_default();
+                    if self.burn_meters.contains_key(&id){disc_archive::progress::record_pass(passes,e,observed);}
+                    else{disc_archive::progress::begin_pass(passes,e,observed);}
                     self.burn_meters.entry(id.clone()).and_modify(|m|m.observe(e,observed)).or_insert_with(||disc_archive::progress::Snapshot::new(e,observed));
                 }else{self.burn_meters.remove(&id);}
             }else{self.burn_meters.remove(&id);}
             self.burn_stages.insert(id,stage);
         }}
+    }
+    fn poll(&mut self){
+        self.poll_burn_progress();
         let event=match self.worker.as_ref().map(|r|r.try_recv()){
             Some(Ok(v))=>Some(v),Some(Err(mpsc::TryRecvError::Disconnected))=>Some(Work::Error("Worker stopped unexpectedly".into())),_=>None};
         if let Some(event)=event{
+            // The producer may have queued its final telemetry between the
+            // first drain and delivery of the worker result. Drain again
+            // before apply_work drops the receiver.
+            self.poll_burn_progress();
             self.worker=None;self.activity=None;self.activity_started=None;self.media_cancel=None;self.burn_meters.clear();
             if self.wizard_saving{
                 self.wizard_saving=false;
@@ -5112,6 +5123,44 @@ fn render_activity(ui:&mut egui::Ui,m:disc_archive::progress::Snapshot,now:std::
         else{ui.weak("Stage ETA unavailable");}
     });
     ui.weak("Estimates apply to the current stage only; final verification and completion are separate.");
+}
+#[cfg(test)]
+#[test]
+fn recording_measurements_keep_interrupted_passes_separate(){
+    use disc_archive::optical::BurnStage;
+    use disc_archive::progress::{Event,Unit};
+    use std::time::{Duration,Instant};
+    let mut studio=Studio::default();
+    let (tx,rx)=mpsc::channel();
+    studio.burn_progress=Some(rx);
+    let start=Instant::now()-Duration::from_secs(20);
+    let activity=|done|BurnStage::Activity(Event{stage:"Checksum",done,total:Some(100),unit:Unit::Bytes});
+    for (id,at,stage) in [
+        ("A",0,activity(0)),("B",0,activity(0)),
+        ("A",3,activity(25)),("A",4,BurnStage::CheckingMedia),
+        ("A",9,activity(25)),("B",10,activity(50)),
+        ("A",12,activity(50)),
+        ("A",13,BurnStage::WritingProgress{written_sectors:101,total_sectors:100}),
+        ("A",15,activity(50)),("A",18,activity(75))]{
+        tx.send((id.into(),stage,start+Duration::from_secs(at))).unwrap();
+    }
+    studio.poll_burn_progress();
+    let a=&studio.burn_passes["A"];
+    assert_eq!(a.len(),3);
+    assert_eq!(a.iter().map(|p|p.elapsed.as_secs()).collect::<Vec<_>>(),vec![3,3,3]);
+    assert_eq!(a.iter().map(|p|p.event.done).collect::<Vec<_>>(),vec![25,50,75]);
+    assert_eq!(studio.burn_passes["B"].len(),1);
+    assert_eq!(studio.burn_passes["B"][0].elapsed,Duration::from_secs(10));
+    assert_eq!(studio.burn_meters["A"].remaining(start+Duration::from_secs(20)),Some(Duration::from_secs(3)));
+    // A result must retain queued final measurements before dropping progress.
+    let (finish,worker)=mpsc::channel();
+    studio.worker=Some(worker);
+    tx.send(("A".into(),activity(100),start+Duration::from_secs(20))).unwrap();
+    finish.send(Work::Error("Synthetic worker completion".into())).unwrap();
+    studio.poll();
+    assert_eq!(studio.burn_passes["A"][2].event.done,100);
+    assert!(studio.burn_progress.is_none());
+    assert!(studio.burn_meters.is_empty());
 }
 #[cfg(test)]
 #[test]
