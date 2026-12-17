@@ -1133,12 +1133,13 @@ impl Studio{
                 self.burn_stages.insert(id,stage);continue;
             }
             if let disc_archive::optical::BurnStage::WritingProgress{written_sectors,total_sectors}=stage{
-                if let Some((done,total))=written_sectors.checked_mul(2048).zip(total_sectors.checked_mul(2048)){
+                if let Some((done,total))=written_sectors.checked_mul(2048).zip(total_sectors.checked_mul(2048))
+                    .filter(|(done,total)|*total>0&&done<=total){
                     let e=disc_archive::progress::Event{stage:"Writing disc data",done,total:Some(total),unit:disc_archive::progress::Unit::Bytes};
                     let now=std::time::Instant::now();
                     disc_archive::progress::record_pass(self.burn_passes.entry(id.clone()).or_default(),e,now);
                     self.burn_meters.entry(id.clone()).and_modify(|m|m.observe(e,now)).or_insert_with(||disc_archive::progress::Snapshot::new(e,now));
-                }
+                }else{self.burn_meters.remove(&id);}
             }else{self.burn_meters.remove(&id);}
             self.burn_stages.insert(id,stage);
         }}
@@ -5034,8 +5035,9 @@ impl Studio{
                 ui.label(id);
                 match stage{
                     disc_archive::optical::BurnStage::WritingProgress{written_sectors,total_sectors}=>{
-                        let fraction=utilization(*written_sectors as u128,*total_sectors as u128);
-                        ui.add(egui::ProgressBar::new(fraction).text(format!("Data written: {:.1}% (finalization and verification separate)",fraction*100.0)));
+                        if let Some(fraction)=disc_archive::progress::display_fraction(*written_sectors,*total_sectors){
+                            ui.add(egui::ProgressBar::new(fraction).text(format!("Data written: {:.1}% (finalization and verification separate)",fraction*100.0)));
+                        }else{ui.weak("Data-writing progress unavailable");}
                         if let Some(meter)=self.burn_meters.get(id){
                             if let Some(eta)=meter.remaining(std::time::Instant::now()){ui.label(format!("Estimated data-writing time remaining: {}",elapsed_text(eta)));}
                         }

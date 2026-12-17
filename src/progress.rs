@@ -204,11 +204,8 @@ impl Snapshot{
         }
     }
     pub fn fraction(&self)->Option<f32>{
-        let total=self.event.total.filter(|&n|n>0)?;
-        // Rounding a large incomplete count to 1.0 would advertise
-        // completion before the last byte or file has been processed.
-        let fraction=(self.event.done as f64/total as f64).clamp(0.0,1.0) as f32;
-        Some(if self.event.done<total{fraction.min(0.999_499_9)}else{fraction})
+        display_fraction(self.event.done,self.event.total?)
+
     }
     pub fn byte_rate(&self,now:Instant)->Option<f64>{
         // File-count stages can provide ETA too, but must never be
@@ -230,6 +227,13 @@ impl Snapshot{
         if !seconds.is_finite()||seconds>365.0*86400.0{return None;}
         Some(Duration::from_secs_f64(seconds))
     }
+}
+/// Shared display fraction for measured stages, including recording sectors.
+/// Invalid counters are not evidence of completion.
+pub fn display_fraction(done:u64,total:u64)->Option<f32>{
+    if total==0||done>total{return None;}
+    let fraction=(done as f64/total as f64) as f32;
+    Some(if done<total{fraction.min(0.999_499_9)}else{1.0})
 }
 /// Local telemetry summary; not evidence of successful verification.
 #[derive(Debug,Clone)]
@@ -349,6 +353,19 @@ mod tests{
         assert!(s.remaining(now+Duration::from_secs(17)).is_none());
         s.observe(Event{stage:"Files",done:1,total:Some(2),unit:Unit::Files},now+Duration::from_secs(18));
         assert!(s.remaining(now+Duration::from_secs(20)).is_none());
+    }
+    #[test]fn shared_display_fraction_rejects_invalid_counters(){
+        assert_eq!(display_fraction(0,0),None);
+        assert_eq!(display_fraction(101,100),None);
+        assert_eq!(display_fraction(0,100),Some(0.0));
+        assert_eq!(display_fraction(100,100),Some(1.0));
+        for total in [100_000,25_000_000,u64::MAX]{
+            assert_ne!(format!("{:.1}",display_fraction(total-1,total).unwrap()*100.0),"100.0");
+        }
+        let now=Instant::now();
+        let meter=Snapshot::new(Event{stage:"Invalid",done:101,total:Some(100),unit:Unit::Bytes},now);
+        assert_eq!(meter.fraction(),None);
+        assert_eq!(meter.remaining(now),None);
     }
     #[test]fn incomplete_progress_never_rounds_to_displayed_completion(){
         let now=Instant::now();
