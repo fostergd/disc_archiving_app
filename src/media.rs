@@ -358,7 +358,9 @@ impl HierarchyRules{
             (!self.parents.contains_key(&id)&&self.roots.keys().any(|p|
                 path_within(p,path).unwrap_or(false)&&self.path_selected(id,p)!=selected));
         if inherited_differs||retained_association{self.paths.entry(id).or_default().insert(path.into(),selected);}
-        self.paths.retain(|_,rules|!rules.is_empty());
+        // Only this owner's rules can become empty during a path edit.
+        // Avoid a full scan of the other owners for every checkbox change.
+        if self.paths.get(&id).is_some_and(|rules|rules.is_empty()){self.paths.remove(&id);}
     }
     pub fn validate(&self)->Result<()>{
         if self.roots.len()>4096||self.parents.len()>20_000||self.paths.len()>20_000||self.paths.values().map(|r|r.len()).sum::<usize>()>20_000||self.parents.contains_key(&0)||self.paths.contains_key(&0){bail!("Hierarchical selection exceeds limits");}
@@ -1545,6 +1547,32 @@ fn hierarchy_listed_root_single_reset_matches_previous_two_pass_selection(){
             let restored:HierarchyRules=serde_json::from_slice(&serde_json::to_vec(&rules).unwrap()).unwrap();
             assert_eq!(restored,expected);
         }
+    }
+}
+#[cfg(test)]
+#[test]
+fn hierarchy_path_edit_removes_only_edited_empty_owner_map(){
+    for selected in [true,false]{
+        let mut rules=HierarchyRules::new(selected);
+        for id in 1..=2048{
+            rules.set_path(id,&format!("/media/Owner{id}"),!selected);
+        }
+        let before=rules.paths.clone();
+        rules.set_path(7,"/media/Owner7",selected);
+        assert!(!rules.paths.contains_key(&7));
+        assert_eq!(rules.paths.len(),2047);
+        for (id,paths) in &before{
+            if *id!=7{assert_eq!(rules.paths.get(id),Some(paths));}
+        }
+        rules.set_path(7,"/media/Owner7",!selected);
+        assert_eq!(rules.paths,before);
+        rules.validate().unwrap();
+        // An unrelated invalid empty map must not be silently repaired by
+        // editing a different owner. Validation should still reject it.
+        rules.paths.insert(2049,Default::default());
+        rules.set_path(7,"/media/Owner7",selected);
+        assert!(rules.paths.get(&2049).unwrap().is_empty());
+        assert!(rules.validate().is_err());
     }
 }
 #[cfg(test)]
