@@ -404,7 +404,7 @@ struct Studio {
     scope_comparison:Option<(PathBuf,String,disc_archive::media::ConnectionSettings,disc_archive::media::Scope,disc_archive::media_api::ScopeComparison)>,
     physical_summary:Option<(String,disc_archive::refresh::PhysicalSourceSummary)>,
     global_registry:Option<disc_archive::media::ServiceRegistry>, legacy_review:Option<(disc_archive::media::LegacyMigrationReview,Vec<String>)>, global_draft:Option<disc_archive::media::ConnectionSettings>, global_edit_id:Option<String>, global_http:bool, global_selected:std::collections::BTreeSet<String>, global_whole:std::collections::BTreeSet<String>, global_selection_dirty:bool, global_provider_expanded:bool, global_registry_attempted:bool, library_inline_id:Option<String>, global_remove_confirm:bool, 
-    burn_requests:Vec<disc_archive::batch::Request>, burn_previews:Vec<disc_archive::optical::BurnPreview>, burn_confirm:bool, burn_progress:Option<Receiver<(String,disc_archive::optical::BurnStage)>>, burn_stages:std::collections::BTreeMap<String,disc_archive::optical::BurnStage>, burn_outcomes:Vec<disc_archive::batch::Outcome>,
+    burn_requests:Vec<disc_archive::batch::Request>, burn_previews:Vec<disc_archive::optical::BurnPreview>, burn_confirm:bool, burn_progress:Option<Receiver<(String,disc_archive::optical::BurnStage,std::time::Instant)>>, burn_stages:std::collections::BTreeMap<String,disc_archive::optical::BurnStage>, burn_outcomes:Vec<disc_archive::batch::Outcome>,
     drives:Option<disc_archive::optical::Discovery>,
     storage:disc_archive::storage::Settings, planning_recorder:Option<String>, storage_report:Option<String>,
     follow_media:bool, auto_replan_media:bool, media_checked:Option<std::time::Instant>, media_message:String,
@@ -1125,20 +1125,18 @@ impl Studio{
         self.spawn_named(ctx,name,move||disc_archive::progress::cancellable(flag,f));
     }
     fn poll(&mut self){
-        if let Some(rx)=&self.burn_progress{for (id,stage) in rx.try_iter(){
+        if let Some(rx)=&self.burn_progress{for (id,stage,observed) in rx.try_iter(){
             if let disc_archive::optical::BurnStage::Activity(event)=stage{
-                let now=std::time::Instant::now();
-                disc_archive::progress::record_pass(self.burn_passes.entry(id.clone()).or_default(),event,now);
-                self.burn_meters.entry(id.clone()).and_modify(|m|m.observe(event,now)).or_insert_with(||disc_archive::progress::Snapshot::new(event,now));
+                disc_archive::progress::record_pass(self.burn_passes.entry(id.clone()).or_default(),event,observed);
+                self.burn_meters.entry(id.clone()).and_modify(|m|m.observe(event,observed)).or_insert_with(||disc_archive::progress::Snapshot::new(event,observed));
                 self.burn_stages.insert(id,stage);continue;
             }
             if let disc_archive::optical::BurnStage::WritingProgress{written_sectors,total_sectors}=stage{
                 if let Some((done,total))=written_sectors.checked_mul(2048).zip(total_sectors.checked_mul(2048))
                     .filter(|(done,total)|*total>0&&done<=total){
                     let e=disc_archive::progress::Event{stage:"Writing disc data",done,total:Some(total),unit:disc_archive::progress::Unit::Bytes};
-                    let now=std::time::Instant::now();
-                    disc_archive::progress::record_pass(self.burn_passes.entry(id.clone()).or_default(),e,now);
-                    self.burn_meters.entry(id.clone()).and_modify(|m|m.observe(e,now)).or_insert_with(||disc_archive::progress::Snapshot::new(e,now));
+                    disc_archive::progress::record_pass(self.burn_passes.entry(id.clone()).or_default(),e,observed);
+                    self.burn_meters.entry(id.clone()).and_modify(|m|m.observe(e,observed)).or_insert_with(||disc_archive::progress::Snapshot::new(e,observed));
                 }else{self.burn_meters.remove(&id);}
             }else{self.burn_meters.remove(&id);}
             self.burn_stages.insert(id,stage);
@@ -1836,7 +1834,7 @@ impl Studio{
             self.spawn_named(ctx,"Running authorized recording batch",move||{
                 let saved=disc_archive::project::load(&saved_path)?;
                 if serde_json::to_value(&saved)?!=serde_json::to_value(&current)?{anyhow::bail!("Saved project differs from current project; save and validate a new revision before recording");}
-                let outcomes=batch::execute_project(requests,&saved,"WRITE-ONCE",|id,stage|{let _=tx.send((id.to_owned(),stage));repaint.request_repaint();})?;
+                let outcomes=batch::execute_project(requests,&saved,"WRITE-ONCE",|id,stage|{let _=tx.send((id.to_owned(),stage,std::time::Instant::now()));repaint.request_repaint();})?;
                 Ok(Work::BatchDone(outcomes,history_update(link.snapshot()?)))
             });
         }
@@ -5114,6 +5112,31 @@ fn render_activity(ui:&mut egui::Ui,m:disc_archive::progress::Snapshot,now:std::
         else{ui.weak("Stage ETA unavailable");}
     });
     ui.weak("Estimates apply to the current stage only; final verification and completion are separate.");
+}
+#[cfg(test)]
+#[test]
+fn queued_recording_progress_uses_producer_timestamps(){
+    use disc_archive::optical::BurnStage;
+    use std::time::{Duration,Instant};
+    let mut studio=Studio::default();
+    let (tx,rx)=mpsc::channel();
+    studio.burn_progress=Some(rx);
+    let start=Instant::now()-Duration::from_secs(8);
+    for (id,at,done,total) in [("A",0,0,100),("B",1,0,200),("A",5,25,100),("B",5,100,200)]{
+        tx.send((id.into(),BurnStage::WritingProgress{written_sectors:done,total_sectors:total},start+Duration::from_secs(at))).unwrap();
+    }
+    studio.poll();
+    let now=start+Duration::from_secs(8);
+    assert_eq!(studio.burn_meters["A"].remaining(now),Some(Duration::from_secs(15)));
+    assert_eq!(studio.burn_meters["B"].remaining(now),Some(Duration::from_secs(4)));
+    assert_eq!(studio.burn_passes["A"][0].elapsed,Duration::from_secs(5));
+    assert_eq!(studio.burn_passes["B"][0].elapsed,Duration::from_secs(4));
+    assert!(studio.burn_meters["A"].remaining(start+Duration::from_secs(16)).is_none());
+    tx.send(("A".into(),BurnStage::WritingProgress{written_sectors:101,total_sectors:100},now)).unwrap();
+    studio.poll();
+    assert!(!studio.burn_meters.contains_key("A"));
+    assert!(studio.burn_meters.contains_key("B"));
+    assert!(studio.worker.is_none());
 }
 #[cfg(test)]
 #[test]
