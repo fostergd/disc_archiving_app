@@ -252,6 +252,16 @@ fn inspect_revision_snapshot(path:&Path,expected:&str,p:&Project)->Result<Report
 }
 // Preserve cancellation as an error, while ordinary unavailable metadata
 // remains a conservative refresh hold rather than a missing-file result.
+// A missing output directory is allowed; an inaccessible or redirected
+// directory is not evidence that a new image destination is safe.
+fn validate_append_image_directory(path:&Path)->Result<()>{
+    match progress::io_boundary(||std::fs::symlink_metadata(path))?{
+        Ok(meta) if meta.is_dir()&&!redirected(&meta)=>Ok(()),
+        Ok(_)=>bail!("Project image directory is redirected or invalid"),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+        Err(e)=>Err(e.into()),
+    }
+}
 fn refresh_directory_available(path:&Path)->Result<bool>{
     Ok(progress::io_boundary(||std::fs::symlink_metadata(path))?.ok().is_some_and(|m|m.is_dir()&&!redirected(&m)))
 }
@@ -489,7 +499,7 @@ pub(crate) fn append_plan(path:&Path,p:&Project,history:&crate::jobs::Snapshot,a
     let pattern=&p.naming_pattern;
     if !pattern.contains("{n}")&&!pattern.contains("{n:03}")&&!pattern.contains("{n:04}"){bail!("Invalid disc naming pattern");}
     let dir=crate::image::project_image_directory(path,&p.storage)?;
-    if let Ok(meta)=std::fs::symlink_metadata(&dir){if !meta.is_dir()||redirected(&meta){bail!("Project image directory is redirected or invalid");}}
+    validate_append_image_directory(&dir)?;
     for d in &mut next.discs{
         number=number.checked_add(1).context("Disc number overflow")?;
         d.number=number;
@@ -584,6 +594,27 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
 mod tests{
     use super::*;
     fn put(root:&Path,name:&str,data:&[u8]){std::fs::write(root.join(name),data).unwrap();}
+    #[test]
+    fn append_image_directory_validation_preserves_cancellation_and_identity(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        let t=tempfile::tempdir().unwrap();
+        let missing=t.path().join("missing");
+        let file=t.path().join("file");
+        std::fs::write(&file,b"existing").unwrap();
+        let flag=Arc::new(AtomicBool::new(true));
+        progress::cancellable(flag.clone(),||{
+            assert!(validate_append_image_directory(&missing).unwrap_err().to_string().contains("cancelled"));
+            assert!(validate_append_image_directory(t.path()).unwrap_err().to_string().contains("cancelled"));
+        });
+        flag.store(false,Ordering::Relaxed);
+        progress::cancellable(flag,||{
+            assert!(validate_append_image_directory(&missing).is_ok());
+            assert!(validate_append_image_directory(t.path()).is_ok());
+            assert!(validate_append_image_directory(&file).is_err());
+            assert!(!missing.exists());
+            assert_eq!(std::fs::read(&file).unwrap(),b"existing");
+        });
+    }
     #[test]
     fn physical_attribution_root_resolution_preserves_cancellation(){
         use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
