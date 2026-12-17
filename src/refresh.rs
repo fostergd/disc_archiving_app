@@ -246,6 +246,15 @@ fn inspect_revision_snapshot(path:&Path,expected:&str,p:&Project)->Result<Report
     progress::checkpoint()?;
     Ok(report)
 }
+// Preserve cancellation as an error, while ordinary unavailable metadata
+// remains a conservative refresh hold rather than a missing-file result.
+fn refresh_directory_available(path:&Path)->Result<bool>{
+    Ok(progress::io_boundary(||std::fs::symlink_metadata(path))?.ok().is_some_and(|m|m.is_dir()&&!redirected(&m)))
+}
+fn refresh_root_matches(source:&Path,root:&Path)->Result<bool>{
+    Ok(progress::io_boundary(||std::fs::symlink_metadata(source))?.ok().is_some_and(|m|!redirected(&m))
+        &&progress::io_boundary(||source.canonicalize())?.ok().as_deref()==Some(root))
+}
 pub fn inspect(p:&Project)->Result<Report>{
     progress::checkpoint()?;
     p.validate()?;
@@ -316,7 +325,7 @@ pub fn inspect(p:&Project)->Result<Report>{
             for part in rule.relative.components(){
                 progress::checkpoint()?;
                 path.push(part.as_os_str());
-                if !std::fs::symlink_metadata(&path).ok().is_some_and(|m|m.is_dir()&&!redirected(&m)){
+                if !refresh_directory_available(&path)?{
                     unavailable=true;break;
                 }
             }
@@ -332,8 +341,7 @@ pub fn inspect(p:&Project)->Result<Report>{
             Ok(current) if current.errors.is_empty()=>{
                 // scan can exclude redirected roots rather than error; verify root
                 // identity again before interpreting absence as a missing file.
-                let same=std::fs::symlink_metadata(source).ok().is_some_and(|m|!redirected(&m))
-                    &&source.canonicalize().ok().as_ref()==Some(root);
+                let same=refresh_root_matches(source,root)?;
                 if !same{report.warnings.push(format!("Source changed during refresh: {}",source.display()));continue;}
                 completed.push((root.clone(),policy,selection));candidates.extend(current.files);
             }
@@ -572,6 +580,31 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
 mod tests{
     use super::*;
     fn put(root:&Path,name:&str,data:&[u8]){std::fs::write(root.join(name),data).unwrap();}
+    #[test]
+    fn refresh_identity_checks_distinguish_cancellation_from_unavailable_source(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("source");
+        let child=root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let canonical=root.canonicalize().unwrap();
+        let missing=root.join("missing");
+        let flag=Arc::new(AtomicBool::new(true));
+        progress::cancellable(flag.clone(),||{
+            assert!(refresh_directory_available(&missing).unwrap_err().to_string().contains("cancelled"));
+            assert!(refresh_root_matches(&missing,&canonical).unwrap_err().to_string().contains("cancelled"));
+        });
+        flag.store(false,Ordering::Relaxed);
+        progress::cancellable(flag,||{
+            assert!(refresh_directory_available(&child).unwrap());
+            assert!(!refresh_directory_available(&missing).unwrap());
+            assert!(refresh_root_matches(&root,&canonical).unwrap());
+            assert!(!refresh_root_matches(&missing,&canonical).unwrap());
+            assert!(!refresh_root_matches(&child,&canonical).unwrap());
+            std::fs::remove_dir(&child).unwrap();
+            assert!(!refresh_directory_available(&child).unwrap());
+        });
+    }
     #[test]
     fn selected_scan_and_folder_browse_honor_cancellation_before_io_and_during_walk(){
         use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
