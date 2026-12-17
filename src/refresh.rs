@@ -479,9 +479,7 @@ pub(crate) fn append_plan(path:&Path,p:&Project,history:&crate::jobs::Snapshot,a
     // Unknown/missing metadata prevents a safe update, rather than guessing.
     let mut prepared_sources=HashSet::new();let mut prepared_names=HashSet::new();let mut prepared_hashes=HashSet::new();
     for image in &p.prepared_images{
-        let (receipt,manifest)=crate::image::load_managed_image(image)?.context("Prepared image metadata unavailable; recover it before updating plan")?;
-        let m:crate::image::PreparedDisc=serde_json::from_reader(std::io::BufReader::new(File::open(manifest)?))?;
-        crate::image::validate_manifest(&m)?;
+        let (receipt,m)=crate::image::load_managed_evidence(image)?.context("Prepared image metadata unavailable; recover it before updating plan")?;
         number=number.max(receipt.number);labels.insert(receipt.label.to_ascii_lowercase());
         for f in m.files{prepared_sources.insert(key(&f.source));prepared_names.insert(f.archive.to_lowercase());prepared_hashes.insert((f.bytes,f.sha256.to_ascii_lowercase()));}
     }

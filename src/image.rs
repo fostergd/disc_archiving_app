@@ -144,6 +144,13 @@ fn read_managed_record(input:File)->Result<ManagedImageRecord>{
     Ok(record)
 }
 pub fn load_managed_image(image:&Path)->Result<Option<(ImageReceipt,PathBuf)>>{
+    Ok(load_managed_snapshot(image)?.map(|(record,path)|(record.image_receipt,path)))
+}
+/// One validated sidecar observation for callers requiring both receipt and manifest.
+pub(crate) fn load_managed_evidence(image:&Path)->Result<Option<(ImageReceipt,PreparedDisc)>>{
+    Ok(load_managed_snapshot(image)?.map(|(record,_)|(record.image_receipt,record.manifest)))
+}
+fn load_managed_snapshot(image:&Path)->Result<Option<(ManagedImageRecord,PathBuf)>>{
     let image=progress::io_boundary(||image.canonicalize())??;
     let path=managed_manifest_path(&image)?;
     let input=match progress::io_boundary(||File::open(&path))?{
@@ -159,7 +166,7 @@ pub fn load_managed_image(image:&Path)->Result<Option<(ImageReceipt,PathBuf)>>{
         bail!("Managed receipt does not match this image path and size");
     }
     progress::checkpoint()?;
-    Ok(Some((record.image_receipt,path)))
+    Ok(Some((record,path)))
 }
 
 /// A matching sidecar can provide a cheap assignment preview, but it is
@@ -167,12 +174,9 @@ pub fn load_managed_image(image:&Path)->Result<Option<(ImageReceipt,PathBuf)>>{
 /// or missing sidecar cannot qualify for the metadata-only preview.
 pub(crate) fn assignment_receipt(manifest:&PreparedDisc,image:&Path,approved:&str)->Result<Option<ImageReceipt>>{
     validate_manifest(manifest)?;
-    let Some((receipt,path))=load_managed_image(image)? else{return Ok(None);};
-    let saved=read_managed_record(progress::io_boundary(||File::open(path))??)?;
-    saved.validate()?;
-    if serde_json::to_value(&saved.manifest)?!=serde_json::to_value(manifest)?
-        ||!receipt.sha256.eq_ignore_ascii_case(approved)
-        ||serde_json::to_value(&saved.image_receipt)?!=serde_json::to_value(&receipt)?{
+    let Some((receipt,saved_manifest))=load_managed_evidence(image)? else{return Ok(None);};
+    if serde_json::to_value(&saved_manifest)?!=serde_json::to_value(manifest)?
+        ||!receipt.sha256.eq_ignore_ascii_case(approved){
         bail!("Managed image metadata differs from the selected manifest or approved checksum");
     }
     Ok(Some(receipt))
@@ -232,6 +236,32 @@ fn project_image_destination_and_recovery_are_non_destructive(){
     assert_eq!(std::fs::read(&sidecar).unwrap(),manifest_before);
     assert!(prepare_project_image(&project,&token,1).unwrap().2);
     assert_eq!(std::fs::read(&path).unwrap(),vec![0u8;2048]);
+}
+#[cfg(test)]
+#[test]
+fn managed_evidence_binds_receipt_and_manifest_in_one_validated_snapshot(){
+    let t=tempfile::tempdir().unwrap();
+    let image=t.path().join("fixture.iso");
+    std::fs::write(&image,vec![0u8;2048]).unwrap();
+    let image=image.canonicalize().unwrap();
+    let sidecar=managed_manifest_path(&image).unwrap();
+    assert!(load_managed_evidence(&image).unwrap().is_none());
+    let mut record=ManagedImageRecord{managed_image_version:1,
+        manifest:PreparedDisc{number:1,label:"DISC_001".into(),capacity:50_000_000_000,reserve:50_000_000,estimated_used:100_000_000,
+            files:vec![PreparedFile{source:"offline.bin".into(),archive:"fixture.bin".into(),bytes:1,sha256:"a".repeat(64)}]},
+        image_receipt:ImageReceipt{number:1,label:"DISC_001".into(),bytes:2048,sha256:"b".repeat(64),filesystem:"UDF 2.01".into(),output:image.clone(),verified_files:1}};
+    std::fs::write(&sidecar,serde_json::to_vec(&record).unwrap()).unwrap();
+    let (receipt,manifest)=load_managed_evidence(&image).unwrap().unwrap();
+    assert_eq!(receipt.number,manifest.number);
+    assert_eq!(receipt.label,manifest.label);
+    assert_eq!(manifest.files[0].archive,"fixture.bin");
+    assert!(assignment_receipt(&manifest,&image,&receipt.sha256).unwrap().is_some());
+    assert!(assignment_receipt(&manifest,&image,&"c".repeat(64)).is_err());
+    record.manifest.label="DISC_002".into();
+    std::fs::write(&sidecar,serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(load_managed_evidence(&image).is_err());
+    assert!(assignment_receipt(&manifest,&image,&receipt.sha256).is_err());
+    assert_eq!(std::fs::read(&image).unwrap(),vec![0u8;2048]);
 }
 #[cfg(test)]
 #[test]
