@@ -85,13 +85,14 @@ impl SelectionIndex{
 /// Retain the original scanner's root naming and glob behavior. When rules
 /// exist, reject ambiguous overlapping canonical roots instead of guessing.
 pub fn scan_selected(sources:&[PathBuf],options:&ScanOptions,rules:&[SourceSelectionRule])->Result<Inventory>{
+    progress::checkpoint()?;
     validate_selection(sources,rules)?;
     if rules.is_empty(){return scan(sources,options);}
     let mut roots:Vec<(PathBuf,SelectionIndex)>=Vec::new();
     for source in sources{
-        let meta=std::fs::symlink_metadata(source)?;
+        let meta=progress::io_boundary(||std::fs::symlink_metadata(source))??;
         if redirected(&meta){bail!("Redirected selected source");}
-        let root=source.canonicalize()?;
+        let root=progress::io_boundary(||source.canonicalize())??;
         if roots.iter().any(|(other,_)|overlaps(&root,other)){bail!("Overlapping source roots require explicit reconciliation before using subtree selections");}
         roots.push((root,SelectionIndex::new(source,rules)));
     }
@@ -100,29 +101,30 @@ pub fn scan_selected(sources:&[PathBuf],options:&ScanOptions,rules:&[SourceSelec
         roots.iter().any(|(root,index)|path.strip_prefix(root).ok().is_some_and(|rel|index.visit(rel,dir)))
     })?;
     for (source,(root,_)) in sources.iter().zip(&roots){
-        if redirected(&std::fs::symlink_metadata(source)?)||source.canonicalize()?!=*root{bail!("Source identity changed during scan");}
+        if redirected(&progress::io_boundary(||std::fs::symlink_metadata(source))??)||progress::io_boundary(||source.canonicalize())??!=*root{bail!("Source identity changed during scan");}
     }
+    progress::checkpoint()?;
     Ok(inventory)
 }
 /// Explicit folder-policy discovery only, not a refresh or inventory observation.
 pub fn browse_subfolders(source:&Path)->Result<Vec<PathBuf>>{
-    let metadata=std::fs::symlink_metadata(source)?;
+    let metadata=progress::io_boundary(||std::fs::symlink_metadata(source))??;
     if redirected(&metadata)||!metadata.is_dir(){bail!("Select a regular directory source");}
-    let root=source.canonicalize()?;
+    let root=progress::io_boundary(||source.canonicalize())??;
     let mut rows=Vec::new();
     let mut walk=WalkDir::new(&root).follow_links(false).sort_by_file_name().into_iter();
-    while let Some(item)=walk.next(){
-        progress::checkpoint()?;
+    while let Some(item)=progress::native_read_boundary(||walk.next())?{
         let item=item?;
         if !item.file_type().is_dir(){continue;}
-        let metadata=std::fs::symlink_metadata(item.path())?;
+        let metadata=progress::io_boundary(||std::fs::symlink_metadata(item.path()))??;
         if redirected(&metadata){walk.skip_current_dir();continue;}
         if item.depth()==0{continue;}
         if rows.len()>=100_000{bail!("Folder browser exceeds 100000 directories; select a smaller source");}
         rows.push(item.path().strip_prefix(&root)?.to_owned());
         progress::report("Browsing source directories",rows.len() as u64,None,progress::Unit::Files);
     }
-    if source.canonicalize()?!=root||redirected(&std::fs::symlink_metadata(source)?){bail!("Source identity changed during browsing");}
+    if progress::io_boundary(||source.canonicalize())??!=root||redirected(&progress::io_boundary(||std::fs::symlink_metadata(source))??){bail!("Source identity changed during browsing");}
+    progress::checkpoint()?;
     Ok(rows)
 }
 pub fn folder_refresh_state(source:&Path,relative:&Path,default:bool,rules:&[SubtreePolicy])->bool{
@@ -570,6 +572,36 @@ pub fn apply_saved(path:&Path,expected:&str,proposal:&Proposal)->Result<String>{
 mod tests{
     use super::*;
     fn put(root:&Path,name:&str,data:&[u8]){std::fs::write(root.join(name),data).unwrap();}
+    #[test]
+    fn selected_scan_and_folder_browse_honor_cancellation_before_io_and_during_walk(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        let t=tempfile::tempdir().unwrap();
+        let missing=t.path().join("missing");
+        let rules=[SourceSelectionRule{source:missing.clone(),relative:"excluded".into(),include:false}];
+        let flag=Arc::new(AtomicBool::new(true));
+        progress::cancellable(flag.clone(),||{
+            assert!(scan_selected(std::slice::from_ref(&missing),&ScanOptions::default(),&rules).unwrap_err().to_string().contains("cancelled"));
+            assert!(browse_subfolders(&missing).unwrap_err().to_string().contains("cancelled"));
+        });
+        assert!(browse_subfolders(&missing).is_err());
+        let root=t.path().join("source");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        put(&root.join("a"),"one.bin",b"one");
+        put(&root.join("b"),"two.bin",b"two");
+        let rules=[SourceSelectionRule{source:root.clone(),relative:"b".into(),include:false}];
+        flag.store(false,Ordering::Relaxed);
+        let cancel=flag.clone();
+        let cancelled=progress::cancellable(flag.clone(),||progress::scoped(move|event|{
+            if event.stage=="Browsing source directories"{cancel.store(true,Ordering::Relaxed);}
+        },||browse_subfolders(&root)));
+        assert!(cancelled.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(browse_subfolders(&root).unwrap().len(),2);
+        let inventory=scan_selected(std::slice::from_ref(&root),&ScanOptions::default(),&rules).unwrap();
+        assert_eq!(inventory.files.len(),1);
+        assert!(inventory.errors.is_empty());
+        assert!(inventory.files[0].source.ends_with("a/one.bin"));
+    }
     #[test]
     fn repeated_refresh_evidence_retains_conflict_and_recorded_flags(){
         let mut index=Index::default();
