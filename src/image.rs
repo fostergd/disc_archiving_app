@@ -599,6 +599,26 @@ mod native_tests{
         assert_eq!(std::fs::read(&src).unwrap(),b"data");
     }
     #[test]
+    fn native_verification_preflight_honors_cancellation(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        let t=tempfile::tempdir().unwrap();
+        let src=t.path().join("source.bin");
+        std::fs::write(&src,b"data").unwrap();
+        let p=plan(&[Entry{source:src.clone(),archive:"source.bin".into(),bytes:4,sha256:None}],64*1024*1024,1024*1024,Strategy::Sequential).unwrap();
+        let manifest=prepare(&p,1).unwrap();
+        let missing=t.path().join("missing.iso");
+        let flag=Arc::new(AtomicBool::new(true));
+        let error=progress::cancellable(flag.clone(),||verify_udf(&manifest,&missing)).unwrap_err();
+        assert!(format!("{error:#}").contains("cancelled"));
+        let error=progress::cancellable(flag.clone(),||prepare_udf_for_native_write(&manifest,&missing)).unwrap_err();
+        assert!(format!("{error:#}").contains("cancelled"));
+        flag.store(false,Ordering::Relaxed);
+        let error=progress::cancellable(flag,||verify_udf(&manifest,&missing)).unwrap_err();
+        assert!(!format!("{error:#}").contains("cancelled"));
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read(&src).unwrap(),b"data");
+    }
+    #[test]
     fn native_udf_image_smoke(){
         let tmp=tempfile::tempdir().unwrap();
         let src=tmp.path().join("source.bin");
@@ -712,13 +732,15 @@ pub(crate) fn validate_manifest(p:&PreparedDisc)->Result<()>{
 }
 #[cfg(windows)]
 pub fn verify_udf(p:&PreparedDisc,image:&Path)->Result<VerificationReceipt>{
+    progress::checkpoint()?;
     validate_manifest(p)?;
-    let image=image.canonicalize()?;
+    let image=progress::io_boundary(||image.canonicalize())??;
     let bytes=checked_image_size(p,&image)?;
     let sha256=digest_stage(&image,"Hashing image before verification",bytes)?;
     verify_mounted_files(p,&image)?;
     if digest_stage(&image,"Hashing image after verification",bytes)?!=sha256{bail!("Image changed during verification");}
     let payload_bytes=p.files.iter().try_fold(0u64,|sum,f|sum.checked_add(f.bytes).context("Payload size overflow"))?;
+    progress::checkpoint()?;
     Ok(VerificationReceipt{files:p.files.len(),payload_bytes,image_bytes:bytes,sha256})
 }
 /// Mounted contents only. Native writer must compare approved raw ISO
@@ -726,17 +748,19 @@ pub fn verify_udf(p:&PreparedDisc,image:&Path)->Result<VerificationReceipt>{
 #[cfg(windows)]
 pub(crate) fn prepare_udf_for_native_write(p:&PreparedDisc,image:&Path)->Result<(u64,File,PathBuf)>{
     use std::os::windows::fs::OpenOptionsExt;
+    progress::checkpoint()?;
     validate_manifest(p)?;
-    let image=image.canonicalize()?;
-    let guard=std::fs::OpenOptions::new().read(true).share_mode(1).open(&image)?;
+    let image=progress::io_boundary(||image.canonicalize())??;
+    let guard=progress::io_boundary(||std::fs::OpenOptions::new().read(true).share_mode(1).open(&image))??;
     let bytes=checked_image_size(p,&image)?;
     verify_mounted_files(p,&image)?;
-    if guard.metadata()?.len()!=bytes{bail!("Guarded image length changed");}
+    if progress::io_boundary(||guard.metadata())??.len()!=bytes{bail!("Guarded image length changed");}
+    progress::checkpoint()?;
     Ok((bytes,guard,image))
 }
 #[cfg(windows)]
 fn checked_image_size(p:&PreparedDisc,image:&Path)->Result<u64>{
-    let meta=std::fs::metadata(image)?;
+    let meta=progress::io_boundary(||std::fs::metadata(image))??;
     let bytes=meta.len();
     if !meta.is_file()||bytes==0||bytes%2048!=0||bytes>p.capacity-p.reserve{bail!("Invalid image size");}
     Ok(bytes)

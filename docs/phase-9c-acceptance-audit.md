@@ -714,3 +714,8 @@ Exact parent 90babab9d121a7605aedfa80a5647101902aacf8 CI 50234586881/job 1549324
 ### Honor cancellation during native UDF staging and before image publication
 
 Exact parent 89f2bfd36dcececdd85dbf5560157056c2baa63f CI 50242156120/job 154957060458: 597038 actual log characters; 254 core +104 GUI +1 dedicated account =359 PASS, fixture cleanup, 350 notices and publication denial verified. Native staging previously opened and read sources without read-only cancellation boundaries and could proceed to final image publication after cancellation. Add cancellable output inspection, parent canonicalization and staging source open/read, checkpoints before staging allocation, each file, target creation and final publication. Do not arm writes or interrupt the ISO/sidecar publication pair. Regression cancels at entry and after staging payload progress, requiring no final ISO or sidecar and unchanged source. Expected 360 pending Windows CI; actual blocked SMB behavior and historical reconciliation remain open. No physical recording, release publication, implicit refresh or acceptance acceleration.
+
+
+### Native verification preflight cancellation (2026-12-18)
+
+Parent `34d46c2254a1722e32581ef623fdea0381f0cac8`: Windows CI 50260380271, job 155017293851, 360 passing tests (255 core, 104 GUI, 1 distinct account), publication blocked. Candidate routes verification and native-write read-only canonicalization, guarded open and metadata through cancellation boundaries, with entry/return checkpoints. Regression `native_verification_preflight_honors_cancellation` covers both entry paths and ordinary missing-image error. Candidate CI pending; no physical recording or publication authorized.
