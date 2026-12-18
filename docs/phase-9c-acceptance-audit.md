@@ -719,3 +719,8 @@ Exact parent 89f2bfd36dcececdd85dbf5560157056c2baa63f CI 50242156120/job 1549570
 ### Native verification preflight cancellation (2026-12-18)
 
 Parent `34d46c2254a1722e32581ef623fdea0381f0cac8`: Windows CI 50260380271, job 155017293851, 360 passing tests (255 core, 104 GUI, 1 distinct account), publication blocked. Candidate routes verification and native-write read-only canonicalization, guarded open and metadata through cancellation boundaries, with entry/return checkpoints. Regression `native_verification_preflight_honors_cancellation` covers both entry paths and ordinary missing-image error. Candidate CI pending; no physical recording or publication authorized.
+
+
+### Cancellable generated image metadata (2026-12-18)
+
+Exact parent 71022ec2854d079c2c9b0c14e962c9ecebef03c2 CI 50269124399/job 155046659027: 597463 actual log characters; 256 core +104 GUI +1 distinct account =361 PASS, fixture cleanup, 350 notices and publication denial verified. Route project image directory metadata and both generated image size observations through read-only cancellation boundaries. Shared generated_image_size regression verifies cancellation precedence for existing and missing paths, ordinary NotFound and unchanged image bytes. Preserve short-circuit size comparison, directory validation and publication pair. Expected 362 pending Windows CI. Directory creation is not interrupted or rolled back; blocked SMB and historical reconciliation remain open. No recording, release publication or implicit refresh.

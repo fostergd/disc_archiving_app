@@ -412,7 +412,7 @@ fn project_image_path(project:&Path,p:&crate::project::Project,number:usize)->Re
         Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
         Err(e)=>return Err(e.into()),
     }
-    let meta=std::fs::symlink_metadata(&dir)?;
+    let meta=progress::io_boundary(||std::fs::symlink_metadata(&dir))??;
     if !meta.is_dir()||crate::redirected(&meta){bail!("Project image directory is not a regular directory");}
     Ok(dir.join(name))
 }
@@ -472,6 +472,10 @@ pub fn create_udf_managed(p:&Plan,number:usize,output:&Path)->Result<(ImageRecei
 #[cfg(not(windows))]
 pub fn create_udf_managed(_p:&Plan,_number:usize,_output:&Path)->Result<(ImageReceipt,PathBuf)>{
     bail!("Native IMAPI image creation requires Windows");
+}
+#[cfg(windows)]
+fn generated_image_size(image:&Path)->Result<u64>{
+    Ok(progress::io_boundary(||std::fs::metadata(image))??.len())
 }
 #[cfg(windows)]
 fn create_udf_inner(p:&Plan,number:usize,output:&Path,managed:bool)->Result<(ImageReceipt,Option<PathBuf>)>{
@@ -534,7 +538,7 @@ fn create_udf_inner(p:&Plan,number:usize,output:&Path,managed:bool)->Result<(Ima
         .env("DAS_STAGE",crate::storage::legacy_helper_path(&stage)).env("DAS_IMAGE",crate::storage::legacy_helper_path(&image)).env("DAS_STASH",crate::storage::legacy_helper_path(&stash))
         .env("DAS_LABEL",&prepared.label).env("DAS_MAX_BLOCKS",(usable/2048).to_string()),"DAS_IMAGE_PROGRESS ","Writing UDF image",progress::Unit::Bytes).context("Starting Windows IMAPI image helper")?;
     if !status.success(){bail!("IMAPI image generation failed: {}",String::from_utf8_lossy(&stderr));}
-    let bytes=std::fs::metadata(&image)?.len();
+    let bytes=generated_image_size(&image)?;
     if bytes==0||bytes%2048!=0||bytes>usable{bail!("Generated image has invalid size or exceeds usable capacity: {bytes}");}
     // A hard link publishes the already flushed image without a second full copy.
     // Windows CreateHardLink fails if the destination exists. Unsupported
@@ -543,7 +547,7 @@ fn create_udf_inner(p:&Plan,number:usize,output:&Path,managed:bool)->Result<(Ima
     // content verification and requires the hashes to match. Use its receipt
     // rather than surrounding that check with two more complete image reads.
     let verified=verify_udf(&prepared,&image)?;
-    if verified.image_bytes!=bytes||std::fs::metadata(&image)?.len()!=bytes{
+    if verified.image_bytes!=bytes||generated_image_size(&image)?!=bytes{
         bail!("Generated image size changed during verification");
     }
     let receipt=ImageReceipt{number,label:prepared.label.clone(),bytes,sha256:verified.sha256,filesystem:"UDF 2.01".into(),output:final_path.clone(),verified_files:verified.files};
@@ -597,6 +601,24 @@ mod native_tests{
         assert!(!output.exists());
         assert!(!sidecar.exists());
         assert_eq!(std::fs::read(&src).unwrap(),b"data");
+    }
+    #[test]
+    fn generated_image_size_preserves_cancellation_and_io_errors(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        let t=tempfile::tempdir().unwrap();
+        let image=t.path().join("image.iso");
+        let missing=t.path().join("missing.iso");
+        std::fs::write(&image,vec![0u8;2048]).unwrap();
+        let flag=Arc::new(AtomicBool::new(true));
+        for path in [&image,&missing]{
+            let error=progress::cancellable(flag.clone(),||generated_image_size(path)).unwrap_err();
+            assert!(format!("{error:#}").contains("cancelled"));
+        }
+        flag.store(false,Ordering::Relaxed);
+        assert_eq!(progress::cancellable(flag.clone(),||generated_image_size(&image)).unwrap(),2048);
+        let error=progress::cancellable(flag,||generated_image_size(&missing)).unwrap_err();
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(),std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read(&image).unwrap(),vec![0u8;2048]);
     }
     #[test]
     fn native_verification_preflight_honors_cancellation(){
