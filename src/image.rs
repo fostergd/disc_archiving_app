@@ -213,7 +213,7 @@ fn checked_output_path(parent:&Path,output:&Path)->Result<PathBuf>{
     let filename=output.file_name().and_then(|n|n.to_str()).context("Invalid image filename")?;
     if !safe_component(filename){bail!("Unsafe image output filename");}
     let path=parent.join(filename);
-    match std::fs::symlink_metadata(&path){
+    match progress::io_boundary(||std::fs::symlink_metadata(&path))?{
         Ok(_)=>bail!("Image output already exists"),
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(path),
         Err(e)=>Err(e).context("Inspecting image output path"),
@@ -477,9 +477,9 @@ pub fn create_udf_managed(_p:&Plan,_number:usize,_output:&Path)->Result<(ImageRe
 fn create_udf_inner(p:&Plan,number:usize,output:&Path,managed:bool)->Result<(ImageReceipt,Option<PathBuf>)>{
     use std::io::Write;
     use std::process::Command;
-    if output.exists(){bail!("Image output already exists");}
+    progress::checkpoint()?;
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let parent=parent.canonicalize()?;
+    let parent=progress::io_boundary(||parent.canonicalize())??;
     let final_path=checked_output_path(&parent,output)?;
     let managed_path=if managed{
         Some(checked_output_path(&parent,&managed_manifest_path(&final_path)?)?)
@@ -489,6 +489,7 @@ fn create_udf_inner(p:&Plan,number:usize,output:&Path,managed:bool)->Result<(Ima
     let payload=prepared.files.iter().try_fold(0u64,|sum,f|sum.checked_add(f.bytes).context("Payload size overflow"))?;
     let scratch=crate::storage::scratch_root(&parent)?;
     crate::storage::check_image_space(&scratch,&parent,payload,usable)?;
+    progress::checkpoint()?;
     let work=tempfile::Builder::new().prefix("das-stage-").tempdir_in(&scratch)?;
     let output_work=tempfile::Builder::new().prefix("das-image-").tempdir_in(&parent)?;
     let stash=work.path().join("stash");
@@ -498,15 +499,17 @@ fn create_udf_inner(p:&Plan,number:usize,output:&Path,managed:bool)->Result<(Ima
     let mut staged=0u64;
     progress::report("Staging source files",0,Some(payload),progress::Unit::Bytes);
     for f in &prepared.files{
+        progress::checkpoint()?;
         let dest=stage.join(f.archive.replace('/',"\\"));
         std::fs::create_dir_all(dest.parent().context("Invalid staging path")?)?;
-        let mut input=File::open(&f.source)?;
+        let mut input=progress::io_boundary(||File::open(&f.source))??;
+        progress::checkpoint()?;
         let mut target=File::options().write(true).create_new(true).open(&dest)?;
         let mut hash=Sha256::new();
         let mut copied=0u64;
         let mut buf=vec![0u8;1024*1024];
         loop{
-            let n=input.read(&mut buf)?;
+            let n=progress::io_boundary(||input.read(&mut buf))??;
             if n==0{break;}
             copied=copied.checked_add(n as u64).context("Size overflow")?;
             if copied>f.bytes{bail!("Source grew during staging: {}",f.archive);}
@@ -557,6 +560,7 @@ fn create_udf_inner(p:&Plan,number:usize,output:&Path,managed:bool)->Result<(Ima
         Some(temp)
     }else{None};
     progress::stage("Publishing verified image");
+    progress::checkpoint()?;
     publish_image(&image,&final_path)?;
     if let (Some(temp),Some(path))=(metadata,managed_path.as_ref()){
         temp.persist_noclobber(path).map_err(|e|e.error)
@@ -572,6 +576,28 @@ pub fn create_udf(_p:&Plan,_number:usize,_output:&Path)->Result<ImageReceipt>{
 #[cfg(all(test,windows))]
 mod native_tests{
     use super::*;
+    #[test]
+    fn native_udf_staging_cancellation_retains_no_output(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        let t=tempfile::tempdir().unwrap();
+        let src=t.path().join("source.bin");
+        std::fs::write(&src,b"data").unwrap();
+        let p=plan(&[Entry{source:src.clone(),archive:"source.bin".into(),bytes:4,sha256:None}],64*1024*1024,1024*1024,Strategy::Sequential).unwrap();
+        let output=t.path().join("cancel.iso");
+        let sidecar=managed_manifest_path(&output).unwrap();
+        let flag=Arc::new(AtomicBool::new(true));
+        let error=progress::cancellable(flag.clone(),||create_udf_managed(&p,1,&output)).unwrap_err();
+        assert!(format!("{error:#}").contains("cancelled"));
+        flag.store(false,Ordering::Relaxed);
+        let cancel=flag.clone();
+        let result=progress::cancellable(flag,||progress::scoped(move|event|{
+            if event.stage=="Staging source files"&&event.done==4{cancel.store(true,Ordering::Relaxed);}
+        },||create_udf_managed(&p,1,&output)));
+        assert!(format!("{:#}",result.unwrap_err()).contains("cancelled"));
+        assert!(!output.exists());
+        assert!(!sidecar.exists());
+        assert_eq!(std::fs::read(&src).unwrap(),b"data");
+    }
     #[test]
     fn native_udf_image_smoke(){
         let tmp=tempfile::tempdir().unwrap();
