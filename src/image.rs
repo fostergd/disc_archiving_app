@@ -57,6 +57,7 @@ pub fn check_planned_manifest(p:&Plan,m:&PreparedDisc)->Result<()>{
     Ok(())
 }
 pub fn prepare(p:&Plan,number:usize)->Result<PreparedDisc>{
+    progress::checkpoint()?;
     editing::validate(p)?;
     let d=p.discs.iter().find(|d|d.number==number).context("Disc not found")?;
     if d.files.is_empty(){bail!("Cannot prepare an empty disc");}
@@ -66,20 +67,44 @@ pub fn prepare(p:&Plan,number:usize)->Result<PreparedDisc>{
     let mut hashed=0u64;
     progress::report("Hashing source files",0,Some(total),progress::Unit::Bytes);
     for f in &d.files {
-        let before=std::fs::symlink_metadata(&f.source).with_context(||format!("Source unavailable: {}",f.source.display()))?;
+        let before=progress::io_boundary(||std::fs::symlink_metadata(&f.source))?.with_context(||format!("Source unavailable: {}",f.source.display()))?;
         if redirected(&before)||!before.is_file()||before.len()!=f.bytes{bail!("Source type or size changed: {}",f.archive);}
         let before_time=before.modified()?;
         let sha256=digest_counted(&f.source,|n|{hashed=hashed.saturating_add(n);progress::report("Hashing source files",hashed,Some(total),progress::Unit::Bytes);}).with_context(||format!("Hashing {}",f.archive))?;
-        let after=std::fs::symlink_metadata(&f.source)?;
+        let after=progress::io_boundary(||std::fs::symlink_metadata(&f.source))??;
         if redirected(&after)||!after.is_file()||after.len()!=f.bytes||after.modified()?!=before_time{bail!("Source changed during hashing: {}",f.archive);}
         if let Some(expected)=&f.sha256{if !expected.eq_ignore_ascii_case(&sha256){bail!("Source checksum changed: {}",f.archive);}}
         files.push(PreparedFile{source:f.source.clone(),archive:f.archive.clone(),bytes:f.bytes,sha256});
     }
+    progress::checkpoint()?;
     Ok(PreparedDisc{number:d.number,label:d.label.clone(),capacity:d.capacity,estimated_used:d.estimated_used,reserve:p.reserve,files})
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn image_preflight_honors_cancellation_and_preserves_source_errors(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        let t=tempfile::tempdir().unwrap();
+        let src=t.path().join("fixture.bin");
+        let entry=Entry{source:src.clone(),archive:"fixture.bin".into(),bytes:4,sha256:None};
+        let p=plan(&[entry],50000,0,Strategy::Sequential).unwrap();
+        let flag=Arc::new(AtomicBool::new(true));
+        let error=progress::cancellable(flag.clone(),||prepare(&p,1)).unwrap_err();
+        assert!(format!("{error:#}").contains("cancelled"));
+        flag.store(false,Ordering::Relaxed);
+        let error=progress::cancellable(flag.clone(),||prepare(&p,1)).unwrap_err();
+        assert!(format!("{error:#}").contains("Source unavailable"));
+        std::fs::write(&src,b"data").unwrap();
+        let cancel=flag.clone();
+        let cancelled=progress::cancellable(flag.clone(),||progress::scoped(move|event|{
+            if event.stage=="Hashing source files"&&event.done==4{cancel.store(true,Ordering::Relaxed);}
+        },||prepare(&p,1)));
+        assert!(format!("{:#}",cancelled.unwrap_err()).contains("cancelled"));
+        flag.store(false,Ordering::Relaxed);
+        let prepared=progress::cancellable(flag,||prepare(&p,1)).unwrap();
+        assert_eq!(prepared.files[0].sha256,digest(&src).unwrap());
+        assert_eq!(std::fs::read(&src).unwrap(),b"data");
+    }
     #[test]fn preflight_hashes_and_detects_changes(){
         let tmp=tempfile::tempdir().unwrap();let src=tmp.path().join("movie.mkv");
         std::fs::write(&src,b"abcd").unwrap();
