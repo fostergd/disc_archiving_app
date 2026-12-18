@@ -264,6 +264,30 @@ fn project_image_destination_and_recovery_are_non_destructive(){
 }
 #[cfg(test)]
 #[test]
+fn project_image_preflight_cancel_does_not_create_destination(){
+    use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    let t=tempfile::tempdir().unwrap();
+    let project=t.path().join("cancel.json.das");
+    let mut p=crate::project::Project::default();
+    let entry=Entry{source:"offline".into(),archive:"file.bin".into(),bytes:1,sha256:None};
+    p.plan=Some(plan_mixed(&[entry],&p.capacities,p.reserve,p.strategy).unwrap());
+    let token=crate::project::save_new_revision(&project,&p).unwrap();
+    let dir=project_image_directory(&project,&p.storage).unwrap();
+    assert!(!dir.exists());
+    let before=std::fs::read(&project).unwrap();
+    let flag=Arc::new(AtomicBool::new(true));
+    let error=progress::cancellable(flag.clone(),||prepare_project_image(&project,&token,1)).unwrap_err();
+    assert!(format!("{error:#}").contains("cancelled"));
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read(&project).unwrap(),before);
+    flag.store(false,Ordering::Relaxed);
+    let error=progress::cancellable(flag,||prepare_project_image(&project,"stale",1)).unwrap_err();
+    assert!(format!("{error:#}").contains("Saved project changed"));
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read(&project).unwrap(),before);
+}
+#[cfg(test)]
+#[test]
 fn managed_recovery_rejects_valid_metadata_for_different_assignment(){
     let t=tempfile::tempdir().unwrap();
     let project=t.path().join("recovery.json.das");
@@ -396,6 +420,7 @@ fn project_image_path(project:&Path,p:&crate::project::Project,number:usize)->Re
 /// matching receipt after a crash before autosave. Recovery does not hash
 /// the ISO or imply present content integrity. Never replace either file.
 pub fn prepare_project_image(project:&Path,expected_revision:&str,number:usize)->Result<(ImageReceipt,PathBuf,bool)>{
+    progress::checkpoint()?;
     let (p,revision)=crate::project::load_revision(project)?;
     if revision!=expected_revision{bail!("Saved project changed; reopen before preparing images");}
     let plan=p.plan.as_ref().context("Saved project has no plan")?;
@@ -406,12 +431,13 @@ pub fn prepare_project_image(project:&Path,expected_revision:&str,number:usize)-
             bail!("Disc has recording history or conflicts; inspect the journal");
         }
     }
+    progress::checkpoint()?;
     let path=project_image_path(project,&p,number)?;
-    match std::fs::symlink_metadata(&path){
+    match progress::io_boundary(||std::fs::symlink_metadata(&path))?{
         Ok(meta)=>{
             if !meta.is_file()||crate::redirected(&meta){bail!("Existing image is not a regular file");}
             let sidecar=managed_manifest_path(&path)?;
-            let meta=std::fs::symlink_metadata(&sidecar).context("Existing ISO has no recoverable metadata; retain it and use manual image verification")?;
+            let meta=progress::io_boundary(||std::fs::symlink_metadata(&sidecar))?.context("Existing ISO has no recoverable metadata; retain it and use manual image verification")?;
             if !meta.is_file()||crate::redirected(&meta){bail!("Existing image manifest is not a regular file");}
             // Recover receipt and assignment from the same validated record.
             // Reopening the sidecar could mix different observations.
@@ -420,9 +446,11 @@ pub fn prepare_project_image(project:&Path,expected_revision:&str,number:usize)-
             if record.image_receipt.number!=number{
                 bail!("Existing ISO metadata does not match this planned disc; original files retained");
             }
+            progress::checkpoint()?;
             Ok((record.image_receipt,manifest,true))
         }
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+            progress::checkpoint()?;
             let (receipt,manifest)=create_udf_managed(plan,number,&path)?;
             Ok((receipt,manifest,false))
         }
