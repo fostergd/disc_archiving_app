@@ -31,8 +31,8 @@ pub fn scoped<T>(settings:Settings,f:impl FnOnce()->Result<T>)->Result<T>{
     f()
 }
 pub fn directory(path:&Path)->Result<PathBuf>{
-    let p=path.canonicalize().with_context(||format!("Storage folder unavailable: {}",path.display()))?;
-    if !p.is_dir(){bail!("Storage path is not a folder: {}",p.display());}
+    let p=crate::progress::io_boundary(||path.canonicalize())?.with_context(||format!("Storage folder unavailable: {}",path.display()))?;
+    if !crate::progress::io_boundary(||std::fs::metadata(&p))?.map(|m|m.is_dir()).unwrap_or(false){bail!("Storage path is not a folder: {}",p.display());}
     Ok(p)
 }
 pub fn scratch_root(fallback:&Path)->Result<PathBuf>{

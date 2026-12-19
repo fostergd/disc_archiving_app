@@ -724,3 +724,8 @@ Parent `34d46c2254a1722e32581ef623fdea0381f0cac8`: Windows CI 50260380271, job 1
 ### Cancellable generated image metadata (2026-12-18)
 
 Exact parent 71022ec2854d079c2c9b0c14e962c9ecebef03c2 CI 50269124399/job 155046659027: 597463 actual log characters; 256 core +104 GUI +1 distinct account =361 PASS, fixture cleanup, 350 notices and publication denial verified. Route project image directory metadata and both generated image size observations through read-only cancellation boundaries. Shared generated_image_size regression verifies cancellation precedence for existing and missing paths, ordinary NotFound and unchanged image bytes. Preserve short-circuit size comparison, directory validation and publication pair. Expected 362 pending Windows CI. Directory creation is not interrupted or rolled back; blocked SMB and historical reconciliation remain open. No recording, release publication or implicit refresh.
+
+
+### Cancellable project destination resolution (2026-12-18)
+
+Exact parent 73850114bb8d17e365c20ae0a9e4c99f3220823a CI 50297879164/job 155144149370: 597707 actual log characters; 257 core +104 GUI +1 dedicated account =362 PASS, fixture cleanup, 350 notices and publication denial verified. Route project and storage canonicalization and storage metadata through read-only cancellation boundaries; checkpoint before directory creation without arming or rolling back writes. Regression project_destination_resolution_honors_cancellation covers missing project, cancellation before directory creation, deterministic successful destination and unchanged project bytes. Expected 363 pending Windows CI. No physical recording, publication or implicit refresh.

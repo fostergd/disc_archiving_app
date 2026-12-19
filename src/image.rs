@@ -264,6 +264,33 @@ fn project_image_destination_and_recovery_are_non_destructive(){
 }
 #[cfg(test)]
 #[test]
+fn project_destination_resolution_honors_cancellation(){
+    use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    let t=tempfile::tempdir().unwrap();
+    let project=t.path().join("missing.das");
+    let settings=crate::storage::Settings::default();
+    let flag=Arc::new(AtomicBool::new(true));
+    let err=progress::cancellable(flag.clone(),||project_image_directory(&project,&settings)).unwrap_err();
+    assert!(format!("{err:#}").contains("cancelled"));
+    flag.store(false,Ordering::Relaxed);
+    assert!(progress::cancellable(flag.clone(),||project_image_directory(&project,&settings)).is_err());
+    std::fs::write(&project,b"fixture").unwrap();
+    let dir=project_image_directory(&project,&settings).unwrap();
+    assert!(!dir.exists());
+    let mut p=crate::project::Project::default();
+    let entry=Entry{source:"offline".into(),archive:"file.bin".into(),bytes:1,sha256:None};
+    p.plan=Some(plan_mixed(&[entry],&p.capacities,p.reserve,p.strategy).unwrap());
+    flag.store(true,Ordering::Relaxed);
+    let err=progress::cancellable(flag.clone(),||project_image_path(&project,&p,1)).unwrap_err();
+    assert!(format!("{err:#}").contains("cancelled"));
+    assert!(!dir.exists());
+    flag.store(false,Ordering::Relaxed);
+    let path=progress::cancellable(flag,||project_image_path(&project,&p,1)).unwrap();
+    assert_eq!(path.parent(),Some(dir.as_path()));
+    assert_eq!(std::fs::read(&project).unwrap(),b"fixture");
+}
+#[cfg(test)]
+#[test]
 fn project_image_preflight_cancel_does_not_create_destination(){
     use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
     let t=tempfile::tempdir().unwrap();
@@ -393,7 +420,7 @@ fn output_path_rejects_unsafe_names_and_existing_entries(){
 /// existing saved references remain intact. No media or source is read.
 pub fn project_image_directory(project:&Path,settings:&crate::storage::Settings)->Result<PathBuf>{
     settings.validate()?;
-    let project=project.canonicalize()?;
+    let project=progress::io_boundary(||project.canonicalize())??;
     let key=project.to_str().context("Non-Unicode project filename")?;
     #[cfg(windows)]
     let key=key.to_lowercase();
@@ -407,6 +434,7 @@ fn project_image_path(project:&Path,p:&crate::project::Project,number:usize)->Re
     let name=format!("{}.iso",d.label);
     if d.files.is_empty()||!safe_component(&name)||name.contains('/'){bail!("Empty disc or unsafe image filename");}
     let dir=project_image_directory(project,&p.storage)?;
+    progress::checkpoint()?;
     match std::fs::create_dir(&dir){
         Ok(())=>{},
         Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
