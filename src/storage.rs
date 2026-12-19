@@ -85,8 +85,10 @@ pub fn free_bytes(path:&Path)->Result<u64>{
     let mut available=0u64;
     // Directory is canonicalized; API reports free bytes available to caller,
     // including filesystem quotas. Other processes can still consume space.
-    let ok=unsafe{GetDiskFreeSpaceExW(wide.as_ptr(),&mut available,std::ptr::null_mut(),std::ptr::null_mut())};
-    if ok==0{return Err(std::io::Error::last_os_error()).context("Querying available storage");}
+    crate::progress::io_boundary(||{
+        let ok=unsafe{GetDiskFreeSpaceExW(wide.as_ptr(),&mut available,std::ptr::null_mut(),std::ptr::null_mut())};
+        if ok==0{Err(std::io::Error::last_os_error())}else{Ok(())}
+    })?.context("Querying available storage")?;
     Ok(available)
 }
 #[cfg(not(windows))]
@@ -99,8 +101,10 @@ fn volume_root(path:&Path)->Result<Vec<u16>>{
     let p=directory(path)?;
     let wide:Vec<u16>=p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let mut root=vec![0u16;32768];
-    let ok=unsafe{GetVolumePathNameW(wide.as_ptr(),root.as_mut_ptr(),root.len() as u32)};
-    if ok==0{return Err(std::io::Error::last_os_error()).context("Identifying storage volume");}
+    crate::progress::io_boundary(||{
+        let ok=unsafe{GetVolumePathNameW(wide.as_ptr(),root.as_mut_ptr(),root.len() as u32)};
+        if ok==0{Err(std::io::Error::last_os_error())}else{Ok(())}
+    })?.context("Identifying storage volume")?;
     root.truncate(root.iter().position(|&v|v==0).context("Invalid volume root")?);
     Ok(root)
 }
@@ -165,6 +169,21 @@ mod tests{
         assert_eq!(requirements(10,20,false).unwrap(),(30,20));
         assert_eq!(requirements(10,20,true).unwrap(),(50,0));
         assert!(requirements(u64::MAX,1,true).is_err());
+    }
+    #[cfg(windows)]
+    #[test]fn windows_space_probe_cancellation_and_errors(){
+        use std::sync::{Arc,atomic::AtomicBool};
+        let d=tempfile::tempdir().unwrap();
+        let missing=d.path().join("missing");
+        crate::progress::cancellable(Arc::new(AtomicBool::new(true)),||{
+            assert!(free_bytes(d.path()).unwrap_err().to_string().contains("cancelled"));
+            assert!(same_volume(d.path(),d.path()).unwrap_err().to_string().contains("cancelled"));
+        });
+        crate::progress::cancellable(Arc::new(AtomicBool::new(false)),||{
+            assert!(free_bytes(d.path()).unwrap()>0);
+            assert!(same_volume(d.path(),d.path()).unwrap());
+            assert!(free_bytes(&missing).unwrap_err().to_string().contains("Storage folder unavailable"));
+        });
     }
     #[cfg(windows)]
     #[test]fn windows_space_probe(){

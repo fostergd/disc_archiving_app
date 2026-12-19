@@ -734,3 +734,8 @@ Exact parent 73850114bb8d17e365c20ae0a9e4c99f3220823a CI 50297879164/job 1551441
 ### Repair Windows pending HTTP cancellation fixture (2026-12-18)
 
 Candidate 0fe9c53fd5b7dddf2860c84eb8f8dd92f2727c4e CI 50427609714/job 155592933648 failed: 433189 log characters, 256 core passed, two failed, one ignored. Pending send and headers fixtures encountered WouldBlock on accepted socket reads. Explicitly restore blocking mode and bound writes to five seconds, preserving all pending-stage, cancellation and close-drain assertions. Test-only repair; expected 363 passing tests remains unverified until new CI. No production transport changes or publication.
+
+
+### Windows storage query cancellation follow-on (candidate)
+
+Wrap read-only GetDiskFreeSpaceExW and GetVolumePathNameW in the existing synchronous I/O boundary, capturing last_os_error inside the closure before disarming. Preserve quota semantics and ordinary error context. Add windows_space_probe_cancellation_and_errors for pre-cancelled and uncancelled probes. Parent CI 50439846251: 363 passed; candidate Windows CI pending, expected 364. Native interruption depends on OS support; no recording, publication or acceptance implied.
