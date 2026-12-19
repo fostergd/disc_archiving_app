@@ -927,6 +927,9 @@ mod tests{
             let worker=std::thread::spawn(move||{
                 let start=Instant::now();
                 let (mut stream,_)=loop{match server.accept(){Ok(v)=>break v,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&start.elapsed()<Duration::from_secs(10)=>std::thread::sleep(Duration::from_millis(20)),Err(_)=>panic!("Loopback fixture accept failed")}};
+                // Windows accepted sockets may inherit nonblocking mode.
+                stream.set_nonblocking(false).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut request=Vec::new();let mut b=[0;1024];
                 let header_end=loop{

@@ -729,3 +729,8 @@ Exact parent 71022ec2854d079c2c9b0c14e962c9ecebef03c2 CI 50269124399/job 1550466
 ### Cancellable project destination resolution (2026-12-18)
 
 Exact parent 73850114bb8d17e365c20ae0a9e4c99f3220823a CI 50297879164/job 155144149370: 597707 actual log characters; 257 core +104 GUI +1 dedicated account =362 PASS, fixture cleanup, 350 notices and publication denial verified. Route project and storage canonicalization and storage metadata through read-only cancellation boundaries; checkpoint before directory creation without arming or rolling back writes. Regression project_destination_resolution_honors_cancellation covers missing project, cancellation before directory creation, deterministic successful destination and unchanged project bytes. Expected 363 pending Windows CI. No physical recording, publication or implicit refresh.
+
+
+### Repair Windows pending HTTP cancellation fixture (2026-12-18)
+
+Candidate 0fe9c53fd5b7dddf2860c84eb8f8dd92f2727c4e CI 50427609714/job 155592933648 failed: 433189 log characters, 256 core passed, two failed, one ignored. Pending send and headers fixtures encountered WouldBlock on accepted socket reads. Explicitly restore blocking mode and bound writes to five seconds, preserving all pending-stage, cancellation and close-drain assertions. Test-only repair; expected 363 passing tests remains unverified until new CI. No production transport changes or publication.
