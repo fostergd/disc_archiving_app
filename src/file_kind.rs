@@ -18,6 +18,18 @@ impl Kind{
         if name.as_encoded_bytes().last().is_some_and(|b|matches!(*b,b' '|b'.')){
             bail!("Filename must not end with a space or period");
         }
+        // Windows device names remain reserved even with an extension.
+        // Check the original basename before normalizing its typed suffix.
+        let text=name.to_string_lossy();
+        if text.chars().any(|c|c.is_ascii_control()||"<>:\"/\\|?*".contains(c)){
+            bail!("Filename contains an unsupported Windows character");
+        }
+        let device=text.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+        if ["CON","PRN","AUX","NUL","CONIN$","CONOUT$"].contains(&device.as_str())
+            ||device.strip_prefix("COM").or_else(||device.strip_prefix("LPT"))
+                .is_some_and(|n|["1","2","3","4","5","6","7","8","9","¹","²","³"].contains(&n)){
+            bail!("Filename uses a reserved Windows device name");
+        }
         let mut stem=Path::new(name);
         while let Some(ext)=stem.extension(){
             if Self::ALL.iter().any(|k|*k!=self&&ext.eq_ignore_ascii_case(k.suffix())){
@@ -51,6 +63,23 @@ mod tests{
             let expected=PathBuf::from(format!("folder/音楽 archive.v2.{}.{}",kind.format(),kind.suffix()));
             assert_eq!(kind.normalize(Path::new("folder/音楽 archive.v2")).unwrap(),expected);
             assert_eq!(kind.normalize(&expected).unwrap(),expected);
+        }
+    }
+    #[test]fn typed_filenames_reject_windows_devices_and_streams(){
+        for kind in Kind::ALL{
+            for base in ["CON","prn","Aux","nul","CONIN$","conout$","COM1","com9","LPT1","lpt9","COM¹","LPT²","COM³","NUL "]{
+                for suffix in ["".to_owned(),".txt".to_owned(),format!(".{}.{}",kind.format(),kind.suffix())]{
+                    let name=format!("{base}{suffix}");
+                    assert!(kind.normalize(&Path::new("folder").join(&name)).is_err(),"{kind:?}: {name}");
+                }
+            }
+            for name in ["archive:stream","archive?.txt","archive*.txt","archive|name","archive<name","archive>name","archive\"name","archive\u{0001}name"]{
+                assert!(kind.normalize(&Path::new("folder").join(name)).is_err(),"{kind:?}: {name:?}");
+            }
+            for name in ["CONcert","COM10","LPT0","音楽 archive.v2","auxiliary"]{
+                let expected=PathBuf::from(format!("folder/{name}.{}.{}",kind.format(),kind.suffix()));
+                assert_eq!(kind.normalize(&Path::new("folder").join(name)).unwrap(),expected);
+            }
         }
     }
     #[test]fn distinct_suffixes_and_normalization(){
