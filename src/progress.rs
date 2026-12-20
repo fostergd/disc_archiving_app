@@ -241,6 +241,7 @@ pub fn display_fraction(done:u64,total:u64)->Option<f32>{
 #[derive(Debug,Clone)]
 pub struct PassSample{pub event:Event,pub elapsed:Duration,started:Instant}
 pub fn record_pass(samples:&mut Vec<PassSample>,event:Event,now:Instant){
+    if event.total.is_some_and(|total|event.done>total){return;}
     if let Some(last)=samples.last_mut(){
         if last.event.stage==event.stage&&last.event.total==event.total&&last.event.unit==event.unit&&event.done>=last.event.done{
             last.event=event;last.elapsed=now.saturating_duration_since(last.started);return;
@@ -251,6 +252,7 @@ pub fn record_pass(samples:&mut Vec<PassSample>,event:Event,now:Instant){
 /// Start a distinct measurement after an explicit interruption, even when
 /// the next event has the same label, total and nondecreasing count.
 pub fn begin_pass(samples:&mut Vec<PassSample>,event:Event,now:Instant){
+    if event.total.is_some_and(|total|event.done>total){return;}
     samples.push(PassSample{event,elapsed:Duration::ZERO,started:now});
 }
 // The optional telemetry line parser accepts exactly two nonnegative integers.
@@ -417,6 +419,25 @@ mod tests{
         assert!(s.remaining(now+Duration::from_secs(23)).is_none());
         s.observe(Event{stage:"Verify",done:0,unit:Unit::Bytes,..e},now+Duration::from_secs(24));
         assert!(s.remaining(now+Duration::from_secs(24)).is_none());
+    }
+    #[test]fn malformed_pass_samples_preserve_valid_history(){
+        let start=Instant::now();let mut samples=Vec::new();
+        let e=Event{stage:"source",done:0,total:Some(100),unit:Unit::Bytes};
+        let invalid=Event{done:101,..e};
+        begin_pass(&mut samples,invalid,start);
+        assert!(samples.is_empty());
+        record_pass(&mut samples,e,start);
+        record_pass(&mut samples,Event{done:25,..e},start+Duration::from_secs(2));
+        record_pass(&mut samples,invalid,start+Duration::from_secs(3));
+        begin_pass(&mut samples,invalid,start+Duration::from_secs(4));
+        assert_eq!(samples.len(),1);
+        assert_eq!(samples[0].event.done,25);
+        assert_eq!(samples[0].elapsed,Duration::from_secs(2));
+        record_pass(&mut samples,Event{done:100,..e},start+Duration::from_secs(5));
+        assert_eq!(samples.len(),1);
+        assert_eq!(samples[0].elapsed,Duration::from_secs(5));
+        begin_pass(&mut samples,e,start+Duration::from_secs(6));
+        assert_eq!(samples.len(),2);
     }
     #[test]fn pass_samples_keep_repeated_reads_separate(){
         let start=Instant::now();let mut samples=Vec::new();

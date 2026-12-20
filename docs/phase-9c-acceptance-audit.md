@@ -744,3 +744,8 @@ Wrap read-only GetDiskFreeSpaceExW and GetVolumePathNameW in the existing synchr
 ### Reject malformed progress observations (2026-12-19)
 
 Parent a117b18a6e055498ceb825c83a2ac99c01473890 CI 50506370515/job 155840729398: 598089 log characters, 259 core +104 GUI +1 dedicated account =364 PASS; cleanup, 350 notices and publication denial verified. Snapshot::observe previously accepted out-of-range counters and reset subsequent valid rate measurements. Ignore malformed observations without changing valid stage state; regression malformed_observation_preserves_valid_measurement verifies retained ETA and subsequent recovery. Expected 365 pending Windows CI. No recording, publication or acceptance acceleration.
+
+
+### Reject malformed pass history observations (2026-12-19)
+
+Exact parent 93a3640abcb22f22234cf8603d7611fc748fafa5 CI 50560841032/job 156010809816: 598296 log characters; 260 core +104 GUI +1 dedicated account =365 PASS, cleanup, 350 notices and publication denial verified. Extend malformed counter rejection to record_pass and begin_pass so invalid samples cannot corrupt local telemetry history or create false passes. Regression malformed_pass_samples_preserve_valid_history covers empty history, retained valid measurement, recovery and explicit valid interruption. Expected 366 pending Windows CI. Owner-reset matrix reconciliation was already recorded in the earlier image preflight correction. No recording, publication or acceptance acceleration.
