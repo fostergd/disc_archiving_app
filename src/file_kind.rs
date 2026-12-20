@@ -12,6 +12,12 @@ impl Kind{
     pub fn format(self)->&'static str{match self{Self::Catalog|Self::Journal=>"sqlite",_=>"json"}}
     pub fn normalize(self,path:&Path)->Result<PathBuf>{
         let name=path.file_name().context("Choose a filename")?;
+        // Win32 may strip terminal ASCII spaces and dots. Do not turn
+        // an ambiguous typed filename into a different archive identity,
+        // or allow a foreign type suffix to hide behind those characters.
+        if name.as_encoded_bytes().last().is_some_and(|b|matches!(*b,b' '|b'.')){
+            bail!("Filename must not end with a space or period");
+        }
         let mut stem=Path::new(name);
         while let Some(ext)=stem.extension(){
             if Self::ALL.iter().any(|k|*k!=self&&ext.eq_ignore_ascii_case(k.suffix())){
@@ -31,6 +37,22 @@ impl Kind{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn ambiguous_terminal_characters_cannot_hide_typed_file_identity(){
+        for kind in Kind::ALL{
+            for other in Kind::ALL{
+                for ending in ["."," ",". "," .","..."]{
+                    let name=format!("archive.{}.{}{}",other.format(),other.suffix().to_ascii_uppercase(),ending);
+                    assert!(kind.normalize(&Path::new("folder").join(&name)).is_err(),"{kind:?}: {name}");
+                }
+            }
+            for name in ["archive.","archive ","archive.v2. "]{
+                assert!(kind.normalize(Path::new(name)).is_err(),"{kind:?}: {name}");
+            }
+            let expected=PathBuf::from(format!("folder/音楽 archive.v2.{}.{}",kind.format(),kind.suffix()));
+            assert_eq!(kind.normalize(Path::new("folder/音楽 archive.v2")).unwrap(),expected);
+            assert_eq!(kind.normalize(&expected).unwrap(),expected);
+        }
+    }
     #[test]fn distinct_suffixes_and_normalization(){
         let mut suffixes=std::collections::HashSet::new();
         for kind in Kind::ALL{
