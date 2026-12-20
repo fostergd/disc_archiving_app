@@ -197,6 +197,8 @@ pub struct Snapshot{
 impl Snapshot{
     pub fn new(event:Event,now:Instant)->Self{Self{event,first:now,initial:event.done,updated:now}}
     pub fn observe(&mut self,event:Event,now:Instant){
+        // Reject malformed counters without resetting a valid measurement.
+        if event.total.is_some_and(|total|event.done>total){return;}
         if self.event.stage!=event.stage||self.event.total!=event.total||self.event.unit!=event.unit||event.done<self.event.done{
             *self=Self::new(event,now);
         }else if event.done>self.event.done{
@@ -358,6 +360,17 @@ mod tests{
         assert!(s.remaining(now+Duration::from_secs(17)).is_none());
         s.observe(Event{stage:"Files",done:1,total:Some(2),unit:Unit::Files},now+Duration::from_secs(18));
         assert!(s.remaining(now+Duration::from_secs(20)).is_none());
+    }
+    #[test]fn malformed_observation_preserves_valid_measurement(){
+        let now=Instant::now();
+        let event=Event{stage:"Copy",done:0,total:Some(1000),unit:Unit::Bytes};
+        let mut meter=Snapshot::new(event,now);
+        meter.observe(Event{done:250,..event},now+Duration::from_secs(5));
+        meter.observe(Event{done:1001,..event},now+Duration::from_secs(6));
+        assert_eq!(meter.event.done,250);
+        assert_eq!(meter.remaining(now+Duration::from_secs(6)),Some(Duration::from_secs(15)));
+        meter.observe(Event{done:500,..event},now+Duration::from_secs(10));
+        assert_eq!(meter.remaining(now+Duration::from_secs(10)),Some(Duration::from_secs(10)));
     }
     #[test]fn shared_display_fraction_rejects_invalid_counters(){
         assert_eq!(display_fraction(0,0),None);

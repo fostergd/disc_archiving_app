@@ -739,3 +739,8 @@ Candidate 0fe9c53fd5b7dddf2860c84eb8f8dd92f2727c4e CI 50427609714/job 1555929336
 ### Windows storage query cancellation follow-on (candidate)
 
 Wrap read-only GetDiskFreeSpaceExW and GetVolumePathNameW in the existing synchronous I/O boundary, capturing last_os_error inside the closure before disarming. Preserve quota semantics and ordinary error context. Add windows_space_probe_cancellation_and_errors for pre-cancelled and uncancelled probes. Parent CI 50439846251: 363 passed; candidate Windows CI pending, expected 364. Native interruption depends on OS support; no recording, publication or acceptance implied.
+
+
+### Reject malformed progress observations (2026-12-19)
+
+Parent a117b18a6e055498ceb825c83a2ac99c01473890 CI 50506370515/job 155840729398: 598089 log characters, 259 core +104 GUI +1 dedicated account =364 PASS; cleanup, 350 notices and publication denial verified. Snapshot::observe previously accepted out-of-range counters and reset subsequent valid rate measurements. Ignore malformed observations without changing valid stage state; regression malformed_observation_preserves_valid_measurement verifies retained ETA and subsequent recovery. Expected 365 pending Windows CI. No recording, publication or acceptance acceleration.
