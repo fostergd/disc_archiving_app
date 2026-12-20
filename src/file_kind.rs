@@ -11,6 +11,11 @@ impl Kind{
     }
     pub fn format(self)->&'static str{match self{Self::Catalog|Self::Journal=>"sqlite",_=>"json"}}
     pub fn normalize(self,path:&Path)->Result<PathBuf>{
+        // Path::file_name ignores trailing separators and final "." components.
+        // A directory-shaped input must not be silently rewritten as a sibling file.
+        if path.as_os_str().as_encoded_bytes().last().is_some_and(|b|matches!(*b,b'/'|b'\\'|b'.'|b' ')){
+            bail!("Choose an explicit filename without a trailing separator, space or period");
+        }
         let name=path.file_name().context("Choose a filename")?;
         // Win32 may strip terminal ASCII spaces and dots. Do not turn
         // an ambiguous typed filename into a different archive identity,
@@ -80,6 +85,16 @@ mod tests{
                 let expected=PathBuf::from(format!("folder/{name}.{}.{}",kind.format(),kind.suffix()));
                 assert_eq!(kind.normalize(&Path::new("folder").join(name)).unwrap(),expected);
             }
+        }
+    }
+    #[test]fn directory_shaped_typed_destinations_are_not_rewritten(){
+        for kind in Kind::ALL{
+            for name in ["folder/archive/","folder/archive/.","folder/archive//","folder/archive\\","folder/archive\\.","folder/archive.json/","folder/archive.json/."]{
+                assert!(kind.normalize(Path::new(name)).is_err(),"{kind:?}: {name}");
+            }
+            let expected=PathBuf::from(format!("folder/archive.v2.{}.{}",kind.format(),kind.suffix()));
+            assert_eq!(kind.normalize(Path::new("folder/archive.v2")).unwrap(),expected);
+            assert_eq!(kind.normalize(Path::new("folder/./archive.v2")).unwrap(),expected);
         }
     }
     #[test]fn distinct_suffixes_and_normalization(){
