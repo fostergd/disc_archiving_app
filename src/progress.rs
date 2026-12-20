@@ -193,12 +193,14 @@ pub struct Snapshot{
     first:Instant,
     initial:u64,
     updated:Instant,
+    observed:Instant,
 }
 impl Snapshot{
-    pub fn new(event:Event,now:Instant)->Self{Self{event,first:now,initial:event.done,updated:now}}
+    pub fn new(event:Event,now:Instant)->Self{Self{event,first:now,initial:event.done,updated:now,observed:now}}
     pub fn observe(&mut self,event:Event,now:Instant){
         // Reject malformed counters without resetting a valid measurement.
-        if event.total.is_some_and(|total|event.done>total){return;}
+        if now<self.observed||event.total.is_some_and(|total|event.done>total){return;}
+        self.observed=now;
         if self.event.stage!=event.stage||self.event.total!=event.total||self.event.unit!=event.unit||event.done<self.event.done{
             *self=Self::new(event,now);
         }else if event.done>self.event.done{
@@ -241,7 +243,7 @@ pub fn display_fraction(done:u64,total:u64)->Option<f32>{
 #[derive(Debug,Clone)]
 pub struct PassSample{pub event:Event,pub elapsed:Duration,started:Instant}
 pub fn record_pass(samples:&mut Vec<PassSample>,event:Event,now:Instant){
-    if event.total.is_some_and(|total|event.done>total){return;}
+    if event.total.is_some_and(|total|event.done>total)||samples.last().is_some_and(|last|now<last.started+last.elapsed){return;}
     if let Some(last)=samples.last_mut(){
         if last.event.stage==event.stage&&last.event.total==event.total&&last.event.unit==event.unit&&event.done>=last.event.done{
             last.event=event;last.elapsed=now.saturating_duration_since(last.started);return;
@@ -252,7 +254,7 @@ pub fn record_pass(samples:&mut Vec<PassSample>,event:Event,now:Instant){
 /// Start a distinct measurement after an explicit interruption, even when
 /// the next event has the same label, total and nondecreasing count.
 pub fn begin_pass(samples:&mut Vec<PassSample>,event:Event,now:Instant){
-    if event.total.is_some_and(|total|event.done>total){return;}
+    if event.total.is_some_and(|total|event.done>total)||samples.last().is_some_and(|last|now<last.started+last.elapsed){return;}
     samples.push(PassSample{event,elapsed:Duration::ZERO,started:now});
 }
 // The optional telemetry line parser accepts exactly two nonnegative integers.
@@ -292,6 +294,32 @@ pub(crate) fn run_helper(command:&mut std::process::Command,prefix:&str,name:&'s
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn stale_telemetry_cannot_rewind_measurements(){
+        let t=Instant::now();
+        let at=|seconds|t+Duration::from_secs(seconds);
+        let e=|done|Event{stage:"scan",done,total:Some(100),unit:Unit::Bytes};
+        let mut snap=Snapshot::new(e(0),t);
+        snap.observe(e(20),at(2));
+        snap.observe(e(20),at(4));
+        snap.observe(e(90),at(3));
+        snap.observe(Event{stage:"other",..e(0)},at(1));
+        assert_eq!(snap.event,e(20));
+        assert_eq!(snap.byte_rate(at(4)),Some(10.0));
+        snap.observe(e(50),at(5));
+        assert_eq!(snap.byte_rate(at(5)),Some(10.0));
+        let mut samples=Vec::new();
+        record_pass(&mut samples,e(0),t);
+        record_pass(&mut samples,e(20),at(4));
+        record_pass(&mut samples,e(90),at(3));
+        begin_pass(&mut samples,e(0),at(2));
+        assert_eq!(samples.len(),1);
+        assert_eq!(samples[0].event,e(20));
+        assert_eq!(samples[0].elapsed,Duration::from_secs(4));
+        begin_pass(&mut samples,e(20),at(4));
+        record_pass(&mut samples,e(50),at(5));
+        assert_eq!(samples.len(),2);
+        assert_eq!(samples[1].elapsed,Duration::from_secs(1));
+    }
     #[test]fn read_only_io_boundary_preserves_cancel_over_success_and_error(){
         use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
         for fail in [false,true]{
