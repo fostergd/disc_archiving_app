@@ -48,6 +48,19 @@ impl Kind{
         let mut name=stem.as_os_str().to_os_string();
         if name.is_empty(){bail!("Choose a filename");}
         name.push(format!(".{}.{}",self.format(),self.suffix()));
+        // Validate the generated component, not the full path. Adding a
+        // typed suffix can exceed the conventional Windows 255-WCHAR
+        // component limit even when the original filename fits.
+        #[cfg(windows)]
+        let units={
+            use std::os::windows::ffi::OsStrExt;
+            name.as_os_str().encode_wide().count()
+        };
+        #[cfg(not(windows))]
+        let units=name.to_string_lossy().encode_utf16().count();
+        if units>255{
+            bail!("Typed filename exceeds 255 UTF-16 units after adding its archive suffix; choose a shorter filename");
+        }
         Ok(path.with_file_name(name))
     }
 }
@@ -95,6 +108,25 @@ mod tests{
             let expected=PathBuf::from(format!("folder/archive.v2.{}.{}",kind.format(),kind.suffix()));
             assert_eq!(kind.normalize(Path::new("folder/archive.v2")).unwrap(),expected);
             assert_eq!(kind.normalize(Path::new("folder/./archive.v2")).unwrap(),expected);
+        }
+    }
+    #[test]fn typed_filename_limit_counts_final_utf16_component_not_full_path(){
+        let folder=PathBuf::from("long-directory".repeat(10)).join("another-directory".repeat(10));
+        for kind in Kind::ALL{
+            let suffix=format!(".{}.{}",kind.format(),kind.suffix());
+            let budget=255-suffix.encode_utf16().count();
+            for base in ["a".repeat(budget),format!("{}{}","音".repeat(budget-2),"😀")]{
+                let expected=folder.join(format!("{base}{suffix}"));
+                assert_eq!(expected.file_name().unwrap().to_string_lossy().encode_utf16().count(),255);
+                assert!(expected.as_os_str().to_string_lossy().encode_utf16().count()>260);
+                assert_eq!(kind.normalize(&folder.join(&base)).unwrap(),expected);
+                assert_eq!(kind.normalize(&expected).unwrap(),expected);
+                // Repeated typed suffixes are removed before applying the limit.
+                assert_eq!(kind.normalize(&folder.join(format!("{base}{suffix}{suffix}"))).unwrap(),expected);
+                for over in [format!("{base}a"),format!("{base}😀")]{
+                    assert!(kind.normalize(&folder.join(&over)).unwrap_err().to_string().contains("255 UTF-16"),"{kind:?}: {over}");
+                }
+            }
         }
     }
     #[test]fn distinct_suffixes_and_normalization(){
